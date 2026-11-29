@@ -1,0 +1,4 @@
+target/
+gen/
+installer/*.exe
+bin/cadmpeg.exe

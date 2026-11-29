@@ -1,0 +1,45 @@
+{
+  "productName": "Fusion to SolidCraft",
+  "mainBinaryName": "f3dconvert",
+  "version": "1.4.0",
+  "identifier": "com.ken.f3dconvert",
+  "build": {
+    "frontendDist": "ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "Fusion to SolidCraft",
+        "width": 980,
+        "height": 760,
+        "minWidth": 760,
+        "minHeight": 560,
+        "center": true,
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis"],
+    "publisher": "Ken Kroeker",
+    "copyright": "Ken Kroeker",
+    "category": "Utility",
+    "shortDescription": "Converts Fusion .f3d/.f3z files to SolidCraft designs",
+    "longDescription": "Batch conversion of Autodesk Fusion designs and assemblies to SolidCraft .sc designs. Parts machined from a block or bar are rebuilt as native SolidCraft features and checked against the original; others are imported.",
+    "icon": ["icons/32x32.png", "icons/128x128.png", "icons/icon.ico"],
+    "windows": {
+      "webviewInstallMode": { "type": "downloadBootstrapper", "silent": true },
+      "nsis": {
+        "installMode": "perMachine",
+        "installerIcon": "icons/icon.ico",
+        "displayLanguageSelector": false
+      }
+    }
+  }
+}

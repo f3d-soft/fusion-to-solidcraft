@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Fusion to SolidCraft</title>
+  <link rel="stylesheet" href="app.css">
+</head>
+<body>
+  <nav class="tabs">
+    <button class="tab on" data-page="convert">Convert Fusion files</button>
+    <button class="tab" data-page="fasteners">Make fasteners</button>
+  </nav>
+  <main id="page-convert" class="page">
+    <section class="panel files">
+      <div class="head">
+        <h2>Fusion files <span id="count" class="count"></span></h2>
+        <div class="tools">
+          <button id="add-files" title="Pick .f3d/.f3z files; use it again for files in other folders">Add files...</button>
+          <button id="add-folders" title="Pick one or more folders: every .f3d/.f3z in them is added">Add folders...</button>
+          <label class="check" title="Add folders with the files in their subfolders"><input type="checkbox" id="recurse"> Include subfolders</label>
+          <button id="remove" title="Remove the selected files from the list (Delete)">Remove</button>
+          <button id="clear">Clear</button>
+        </div>
+      </div>
+      <div id="drop" class="table-wrap" tabindex="0">
+        <table id="list">
+          <thead><tr><th class="c-name">File</th><th class="c-folder">Folder</th><th class="c-res">Result</th><th class="c-note">Notes</th></tr></thead>
+          <tbody></tbody>
+        </table>
+        <div id="empty" class="empty">Add files or folders, or drop them here.<br><span>Click, Ctrl-click and Shift-click select rows; double-click a converted file to show it.</span></div>
+      </div>
+    </section>
+
+    <section class="panel options">
+      <div class="opts">
+        <div class="col">
+          <h2>Save the .sc files</h2>
+          <label class="radio"><input type="radio" name="out" value="beside" checked> Next to each Fusion file</label>
+          <div class="row">
+            <label class="radio"><input type="radio" name="out" value="folder"> All in</label>
+            <input id="out-folder" class="grow" spellcheck="false" placeholder="a folder">
+            <button id="browse-out">Browse...</button>
+          </div>
+        </div>
+        <div class="col">
+          <h2>Options</h2>
+          <label class="check" title="A part machined from a block or bar is rebuilt from SolidCraft features you can edit, and checked against the original. Anything else, or a rebuild that doesn't match, is imported as a solid."><input type="checkbox" id="native"> Rebuild as native SolidCraft features where possible</label>
+          <label class="check" title="Deburring chamfers and rounds of 0.010 in (0.25 mm) or less, on outside edges and round the mouths of holes, have no bearing on the part. Left off, they don't stop a part being rebuilt as features; its edges there come out sharp."><input type="checkbox" id="ignore-breaks"> Leave off small edge breaks (0.010&Prime; or less)</label>
+          <label class="check"><input type="checkbox" id="preview"> Save a preview picture (.png)</label>
+          <label class="check"><input type="checkbox" id="timeline"> Save the Fusion timeline listing (.timeline.txt)</label>
+          <label class="check"><input type="checkbox" id="keep-step"> Keep the STEP file</label>
+          <label class="check"><input type="checkbox" id="overwrite"> Replace .sc files that are already there</label>
+        </div>
+      </div>
+    </section>
+
+    <div class="actions">
+      <button id="convert" class="primary">Convert</button>
+      <button id="stop" disabled>Stop</button>
+      <div class="grow">
+        <progress id="progress" value="0" max="1"></progress>
+        <div id="status" class="status">Ready.</div>
+      </div>
+      <button id="open-out" disabled title="Open the folder of the last converted file">Open folder</button>
+    </div>
+  </main>
+
+  <main id="page-fasteners" class="page" hidden>
+    <section class="panel files fpick">
+      <div class="fcol">
+        <h2>Fastener</h2>
+        <div class="seg" id="f-system"></div>
+        <div id="f-families" class="flist"></div>
+      </div>
+      <div class="fcol">
+        <div class="head"><h2>Sizes <span id="f-size-count" class="count"></span></h2>
+          <div class="tools"><button id="f-sizes-all">All</button><button id="f-sizes-none">None</button></div></div>
+        <div id="f-sizes" class="flist checks"></div>
+      </div>
+      <div class="fcol" id="f-len-col">
+        <div class="head"><h2>Lengths <span id="f-len-unit" class="count"></span></h2>
+          <div class="tools"><button id="f-lens-all">All</button><button id="f-lens-none">None</button></div></div>
+        <div id="f-lens" class="flist checks"></div>
+        <div class="row"><input id="f-custom" class="grow" spellcheck="false" placeholder="Other lengths, e.g. 17, 23.5"></div>
+      </div>
+    </section>
+    <section class="panel options">
+      <div class="opts">
+        <div class="col">
+          <h2>Save the .sc files in</h2>
+          <div class="row">
+            <input id="f-folder" class="grow" spellcheck="false" placeholder="a folder">
+            <button id="f-browse">Browse...</button>
+          </div>
+          <div class="hint">Every part is built from SolidCraft features: a turned profile, cut to its hex, socket or slot. Metric threads are added as cosmetic threads; UNC and BA threads are named on the part.</div>
+        </div>
+        <div class="col">
+          <h2>Options</h2>
+          <label class="check"><input type="checkbox" id="f-preview"> Save a preview picture (.png)</label>
+          <label class="check"><input type="checkbox" id="f-step"> Save a STEP file too</label>
+          <label class="check"><input type="checkbox" id="f-overwrite"> Replace .sc files that are already there</label>
+        </div>
+      </div>
+    </section>
+    <div class="actions">
+      <button id="f-make" class="primary">Make</button>
+      <button id="f-stop" disabled>Stop</button>
+      <div class="grow">
+        <progress id="f-progress" value="0" max="1"></progress>
+        <div id="f-status" class="status">Pick a fastener, its sizes and lengths.</div>
+      </div>
+      <button id="f-open" disabled title="Open the folder the parts went to">Open folder</button>
+    </div>
+  </main>
+
+  <details id="log-box">
+    <summary>Log <span id="setup" class="setup"></span></summary>
+    <textarea id="log" readonly wrap="off" spellcheck="false"></textarea>
+  </details>
+  <script src="app.js"></script>
+  <script src="fasteners.js"></script>
+</body>
+</html>

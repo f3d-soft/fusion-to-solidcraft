@@ -1,0 +1,126 @@
+//! Is the native rebuild the same part? Its faces are compared with the original's both
+//! ways: every cylinder (axis line and radius) and every flat face's plane (normal and
+//! position) of one must be in the other, apart from a modelled thread's own faces. The
+//! volume must agree too, allowing for thread grooves the rebuild doesn't cut, and the
+//! bounding box to 0.01 mm.
+
+use crate::brep::*;
+
+#[derive(Debug, Clone, Copy)]
+enum Sig {
+    Cyl { d: V3, f: V3, r: f64 },
+    Plane { n: V3, h: f64 },
+    /// apex, axis, half angle
+    Cone { p: V3, d: V3, half: f64 },
+    Torus { c: V3, d: V3, major: f64, minor: f64 },
+    Sphere { c: V3, r: f64 },
+}
+
+fn same(a: &Sig, b: &Sig) -> bool {
+    match (a, b) {
+        (Sig::Cyl { d, f, r }, Sig::Cyl { d: d2, f: f2, r: r2 }) => {
+            (r - r2).abs() < 0.002 && norm(sub(*d, *d2)) < 1e-3 && dist(*f, *f2) < 0.01
+        }
+        (Sig::Plane { n, h }, Sig::Plane { n: n2, h: h2 }) => norm(sub(*n, *n2)) < 1e-3 && (h - h2).abs() < 0.002,
+        (Sig::Cone { p, d, half }, Sig::Cone { p: p2, d: d2, half: h2 }) => dist(*p, *p2) < 0.01 && norm(sub(*d, *d2)) < 1e-3 && (half - h2).abs() < 1e-4,
+        (Sig::Torus { c, d, major, minor }, Sig::Torus { c: c2, d: d2, major: m2, minor: n2 }) => {
+            dist(*c, *c2) < 0.01 && norm(sub(*d, *d2)) < 1e-3 && (major - m2).abs() < 0.002 && (minor - n2).abs() < 0.002
+        }
+        (Sig::Sphere { c, r }, Sig::Sphere { c: c2, r: r2 }) => dist(*c, *c2) < 0.01 && (r - r2).abs() < 0.002,
+        _ => false,
+    }
+}
+
+fn describe(s: &Sig) -> String {
+    match s {
+        Sig::Cyl { d, f, r } => format!(
+            "cylinder r {:.3} along [{:.3}, {:.3}, {:.3}] through [{:.3}, {:.3}, {:.3}]",
+            r, d[0], d[1], d[2], f[0], f[1], f[2]
+        ),
+        Sig::Plane { n, h } => format!("flat face normal [{:.3}, {:.3}, {:.3}] at {:.3}", n[0], n[1], n[2], h),
+        Sig::Cone { p, half, .. } => format!("cone {:.1} deg, apex [{:.3}, {:.3}, {:.3}]", half.to_degrees() * 2.0, p[0], p[1], p[2]),
+        Sig::Torus { c, major, minor, .. } => format!("rounded edge r {:.3} on {:.3} at [{:.3}, {:.3}, {:.3}]", minor, major, c[0], c[1], c[2]),
+        Sig::Sphere { c, r } => format!("sphere r {:.3} at [{:.3}, {:.3}, {:.3}]", r, c[0], c[1], c[2]),
+    }
+}
+
+fn sigs(b: &Brep, skip: &[usize]) -> Vec<Sig> {
+    let mut out: Vec<Sig> = Vec::new();
+    for (i, f) in b.faces.iter().enumerate() {
+        if skip.contains(&i) {
+            continue;
+        }
+        let s = match f.surf {
+            Surf::Cyl { o, a, r } => {
+                let d = canon_dir(a);
+                Sig::Cyl { d, f: line_foot(o, d), r }
+            }
+            Surf::Plane { o, n } => {
+                let n = canon_dir(n);
+                Sig::Plane { n, h: dot(o, n) }
+            }
+            Surf::Cone { o, a, r, half } => {
+                // the apex, and the axis pointing away from it
+                let p = sub(o, mul(a, r / half.tan()));
+                Sig::Cone { p, d: a, half }
+            }
+            Surf::Torus { c, a, major, minor } => Sig::Torus { c, d: canon_dir(a), major, minor },
+            Surf::Sphere { c, r } => Sig::Sphere { c, r },
+            Surf::Other(_) => continue,
+        };
+        if !out.iter().any(|x| same(x, &s)) {
+            out.push(s);
+        }
+    }
+    out
+}
+
+pub struct Measure {
+    pub volume: f64,
+    pub bbox: [f64; 6],
+}
+
+/// Ok, or what differs.
+/// `thread_cyls`: (axis, foot, radius) of modelled threads: the rebuild's plain cylinder at
+/// a thread's major diameter stands for the thread's faces.
+/// `skip`: the original's faces the rebuild leaves out on purpose (a thread's own, edge
+/// breaks left off); `break_volume`: what those breaks took off, which the rebuild keeps.
+pub fn compare(orig: &Brep, skip: &[usize], orig_m: &Measure, native: &Brep, native_m: &Measure, thread_volume: f64, thread_cyls: &[(V3, V3, f64)], break_volume: f64, break_size: f64) -> Result<(), String> {
+    // (a modelled thread's helix doesn't fill the box its plain rebuild does, and its
+    // free-form faces may be boxed loosely: up to 0.5 mm either way then)
+    // (and a sharp corner left where a break was may stand out a little further, on a part
+    // that stands at an angle)
+    let tol = if thread_volume > 0.0 { 0.5 } else { 0.01 } + break_size;
+    for i in 0..6 {
+        if (orig_m.bbox[i] - native_m.bbox[i]).abs() > tol {
+            return Err(format!("the rebuild's size differs ({:.3} mm against {:.3} mm)", native_m.bbox[i], orig_m.bbox[i]));
+        }
+    }
+    // Every face of the original but a thread's own must be in the rebuild; every face of
+    // the rebuild must be in the original (a thread's tap-drill floor is, its grooves aren't).
+    let a = sigs(orig, skip);
+    let all = sigs(orig, &[]);
+    let b = sigs(native, &[]);
+    let missing: Vec<&Sig> = a.iter().filter(|s| !b.iter().any(|t| same(s, t))).collect();
+    let thread_sigs: Vec<Sig> = thread_cyls.iter().map(|(d, f, r)| Sig::Cyl { d: canon_dir(*d), f: line_foot(*f, canon_dir(*d)), r: *r }).collect();
+    let extra: Vec<&Sig> = b.iter().filter(|s| !all.iter().any(|t| same(s, t)) && !thread_sigs.iter().any(|t| same(s, t))).collect();
+    if !missing.is_empty() || !extra.is_empty() {
+        let mut why = Vec::new();
+        if let Some(m) = missing.first() {
+            why.push(format!("{} face(s) not rebuilt, e.g. {}", missing.len(), describe(m)));
+        }
+        if let Some(m) = extra.first() {
+            why.push(format!("{} face(s) not in the original, e.g. {}", extra.len(), describe(m)));
+        }
+        return Err(why.join("; "));
+    }
+    let diff = native_m.volume - orig_m.volume;
+    let slack = (orig_m.volume * 5e-4).max(0.02);
+    let allow = slack + thread_volume * 1.5 + break_volume * 1.5;
+    // the rebuild has no thread grooves, so it may hold a little more material, never less
+    // (a break left off adds material; an inside round left off takes a little away)
+    if diff < -slack - break_volume * 1.5 || diff > allow {
+        return Err(format!("volume {:.1} mm\u{b3} against {:.1} mm\u{b3}", native_m.volume, orig_m.volume));
+    }
+    Ok(())
+}

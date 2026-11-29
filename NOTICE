@@ -1,0 +1,23 @@
+Fusion to SolidCraft (f3dconvert)
+Copyright 2026 Ken Kroeker
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Written with Claude Code (Anthropic's AI coding assistant, Claude Opus).
+
+This product includes software developed as part of cadmpeg
+(https://github.com/cadmpeg/cadmpeg), licensed under the Apache License,
+Version 2.0. cadmpeg is linked into the application as the crates
+cadmpeg-registry, cadmpeg-core, cadmpeg-ir, cadmpeg-container and
+cadmpeg-measure (commit f752d32494bb7756b5575fa5ad1a3c7cf07c517f).
+
+src/fastener_data.json contains dimensions taken from the tables of the
+FreeCAD Fasteners workbench (https://github.com/shaise/FreeCAD_FastenersWB),
+licensed under the GNU Lesser General Public License, version 2.1. BA sizes
+follow BS 93:2008 (as tabulated by EICAC) and BS 57.
+
+The application is built with Tauri (https://tauri.app, MIT or Apache-2.0)
+and other Rust crates, each under its own license (see Cargo.lock).
+
+Autodesk and Fusion are trademarks of Autodesk, Inc. This project is not
+affiliated with or endorsed by Autodesk or by the makers of SolidCraft.

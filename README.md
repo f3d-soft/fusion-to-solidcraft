@@ -1,0 +1,237 @@
+# Fusion to SolidCraft (f3dconvert)
+
+A Windows app that turns Autodesk Fusion designs (`.f3d`) and assemblies (`.f3z`) into
+SolidCraft designs (`.sc`), many at a time, and wherever it can, rebuilds each part from
+SolidCraft's own features so the result can be edited, not just looked at.
+
+It is built for the kind of parts model engineers make: blocks and plates machined from
+stock, parts turned on a lathe, links and levers, nuts, bolts and studs, with their drilled,
+tapped and counterbored holes, pockets and slots.
+
+## What it does
+
+- **Converts in batches.** Add files or whole folders (or drop them on the window), press
+  Convert. Each file gets a `.sc`, and optionally a preview picture, a STEP and a listing of
+  its Fusion timeline. A CSV log records every run.
+- **Rebuilds parts as native SolidCraft features.** A plain import gives a solid you can
+  measure, export and print but not cut, join or change (SolidCraft's kernel refuses most
+  imported Fusion geometry for booleans). With *Rebuild as native SolidCraft features* on,
+  f3d2sc recognises each body's stock (a block at any angle, a turned profile, stacked plate
+  sections, a hex or square for fasteners) and its features (holes at any angle with their
+  counterbores, tapped holes, threads, pockets, slots, bosses, flats, chamfers and fillets)
+  and builds the body again from those.
+- **Checks every rebuilt body.** Each rebuild is compared face by face with the original:
+  size to 0.01 mm, volume to 0.05 %. Only bodies that pass replace their imports; the rest
+  stay imported, with the reason given. Each design is reported **Native**, **Partly
+  native** or **Imported**.
+- **Understands threads.** Fusion's modelled threads are read as threads: a tapped hole is
+  cut at its tap-drill size and named for the thread (`1/4-20 UNC tap drill`); a bolt's
+  shank is made at the thread's major diameter.
+- **Keeps assembly part names.** An `.f3z`'s linked parts get their Fusion names back.
+- **Makes standard fasteners** (second page of the window): metric ISO, inch ASME and BA
+  (BS 93) screws, bolts, nuts and washers, as native SolidCraft parts.
+- **Makes drawing sets** (`tools/drawings`, Python): fully dimensioned A4 sets of a
+  converted design, with GA sheets, parts list and a sheet per made part, at full size or
+  scaled (with BA threads re-called as UNC/UNF or metric). See
+  [tools/drawings/README.md](tools/drawings/README.md).
+
+## How it relates to cadmpeg
+
+[cadmpeg](https://github.com/cadmpeg/cadmpeg) (Apache-2.0) is an open-source reader and
+converter of native CAD files. f3d2sc could not exist without it: cadmpeg is what reads
+Fusion's own file format. f3d2sc builds on it and adds what is needed to land the result in
+SolidCraft as an editable design.
+
+**What f3d2sc takes from cadmpeg.** Five of its library crates, built into the app (no
+separate cadmpeg program is run), pinned to one commit (0.6.12, `f752d32`):
+
+| Crate | Used for |
+|---|---|
+| `cadmpeg-registry` (only its `f3d` and `step` codecs) | detecting and decoding Fusion `.f3d` files (and the designs inside an `.f3z`), writing STEP, reading STEP back |
+| `cadmpeg-core` | the decode context, limits and policies |
+| `cadmpeg-ir` | cadmpeg's neutral model (CADIR): bodies, faces, the Fusion timeline's feature order and named dimensions |
+| `cadmpeg-container` | reading the file's container (the detection prefix) |
+| `cadmpeg-measure` | measuring each face: its kind (plane, cylinder, cone...), axis, radius, area |
+
+**What f3d2sc adds.**
+
+- SolidCraft output: cadmpeg doesn't write `.sc`. f3d2sc drives SolidCraft's command-line
+  tool to import the STEP and to build the native features.
+- Feature recognition: cadmpeg gives faces and their measurements; f3d2sc works out from
+  them how the part would be made (stock, then holes, pockets, threads, chamfers and
+  fillets in the order they depend on each other) and writes that as a SolidCraft build.
+- Verification of each rebuild against cadmpeg's decode of the original.
+- Thread recognition and naming, edge-break handling, `.f3z` part names, batch runs, the
+  window, the log.
+- The fastener maker and the drawing tools, which don't use cadmpeg at all.
+
+**What neither does yet.** Fusion's sketches and feature history can't be replayed:
+cadmpeg reads the timeline's order and dimensions but not the sketch geometry, so the
+rebuild works from the finished shape, not from Fusion's history. A newer cadmpeg that
+reads more of Fusion's files can be taken by moving the pinned commit (see
+[cadmpeg](#cadmpeg) below).
+
+## Needs
+
+- Windows 10 or 11 (x64).
+- SolidCraft with its command-line tool
+  (`C:\Program Files\SolidCraft\solidcraft-cli.exe`, or set the path in the app).
+- To build: Rust (stable), the Tauri 2 prerequisites (WebView2, MSVC build tools), and
+  Node.js for the installer (`npx` fetches the Tauri command-line tool).
+  Cargo fetches cadmpeg from GitHub on the first build.
+- For the drawing tools: Python 3.
+
+Fusion and Autodesk are trademarks of Autodesk, Inc.; SolidCraft is named only for the file
+format and tool this app works with. This project is not affiliated with or endorsed by
+either.
+
+## License
+
+Apache License 2.0 (`LICENSE`); `NOTICE` lists the work this project includes and its licenses.
+`src/fastener_data.json` keeps the LGPL-2.1 credit of the FreeCAD Fasteners tables it comes from.
+
+## Credits
+
+Designed and directed by Ken Kroeker. The code, documentation and drawing tools were written
+with [Claude Code](https://claude.com/claude-code), Anthropic's AI coding assistant (Claude
+Opus), working with him session by session; commits carry a `Co-Authored-By: Claude` line.
+Fusion files are read by [cadmpeg](https://github.com/cadmpeg/cadmpeg); fastener dimensions
+come from the [FreeCAD Fasteners workbench](https://github.com/shaise/FreeCAD_FastenersWB)
+and BS 93 / BS 57.
+
+## How a conversion runs
+
+For each file:
+
+1. **cadmpeg** (an open-source reader of native CAD files, linked into the app) reads
+   the Fusion file and writes a STEP. An `.f3z`'s linked parts get their Fusion
+   names back from the archive's `DesignDescription.json`.
+2. **SolidCraft's command-line tool** (`C:\Program Files\SolidCraft\solidcraft-cli.exe`)
+   opens the STEP and saves it as an `.sc`: the **import**, a solid you can look at,
+   measure, export and print, but not cut or join (SolidCraft's kernel refuses most
+   Fusion geometry for booleans).
+3. With **Rebuild as native SolidCraft features** on, every body machined from a block or
+   turned on a lathe is rebuilt from SolidCraft's own features (`src/recognise.rs`):
+   - the stock: a block (square to the world or turned at any angle, as parts are in an
+     assembly), or a turned part, its half-profile (diameters, shoulders, chamfers, tapers,
+     rounded edges, domed ends, bores and drill points) drawn and revolved;
+   - fasteners and other flat-sided turned parts: a hex or square (a nut, a bolt head, a
+     hex standoff, a square nut), with corner chamfers, domed heads and rounded corners, is
+     revolved round and then cut to its flats; flats on a shaft are cut one by one; a
+     screwdriver slot is cut across the head down to its floor;
+   - rounded edges between two flat faces (outside, and inside ones on turned parts, such
+     as a slot's floor) are made sharp and then filleted at their radius; flat chamfers
+     likewise, then chamfered, in the order they depend on each other (corners first, then
+     a chamfer round the top that turns those corners);
+   - with **Leave off small edge breaks** on (the default; `--keep-breaks` on the command
+     line turns it off), deburring chamfers and rounds of 0.010 in (0.254 mm) or less, on
+     outside edges and round the mouths of holes, are left off: the rebuild is sharp there,
+     and the check leaves those faces out and allows for the material they took off;
+   - modelled threads on bolts, studs and rods (Fusion's free-form helix faces round the
+     axis): the shank is made at the thread's major diameter (a tapped bore in a turned
+     part at its tap drill), one thread per threaded length, and the check allows for the
+     grooves; a bolt or rod with no plain round face takes its axis from its end faces;
+   - plates, levers and links: flat sections stacked along one direction (outline of
+     straight and round walls, bosses, steps), each drawn and extruded, joined;
+   - every hole as a cylinder cut, at any angle, with its counterbores and steps;
+     Fusion's modelled threads are read as threads: the hole is cut at the tap-drill
+     size and named for the thread (`Hole 3 ⌀5.116 (1/4-20 UNC tap drill)`);
+   - every straight-walled pocket, slot or boss as a sketch (lines and arcs) extruded
+     into the stock.
+   Each body is built on its own in SolidCraft (each feature checked by its kernel as it
+   is made), exported and compared with the original (`src/verify.rs`): every face of the
+   one must be in the other, the size to 0.01 mm and the volume to 0.05 % (at least
+   0.02 mm³, allowing for thread grooves the rebuild doesn't cut). Bodies that pass take the
+   place of their imported ones (one Remove feature, then each rebuilt body, named
+   `<name> (native)`: SolidCraft keeps a removed body's name); the others stay imported,
+   with the assembly's components. The finished design must have as many bodies as the
+   import. Result: **Native** (every body), **Partly native**, or **Imported**, with the
+   reasons in the Notes column and the log.
+4. Optional: a preview picture (`.png`), the Fusion timeline listing (`.timeline.txt`:
+   every step in order with its named dimensions, from cadmpeg's decode of the design
+   history), and the STEP.
+
+A CSV log of every run goes next to the files (or in the output folder).
+
+## Make fasteners
+
+The window's second page makes standard screws, bolts, nuts and washers as native SolidCraft
+parts: pick a family, tick its sizes and lengths (only the lengths the standard gives each
+size are made; other lengths can be typed in), choose a folder, Make. Each part is one `.sc`
+named for it (`M8 x 30 Hex head screw (ISO 4017).sc`), with an optional picture and STEP.
+
+| System | Families |
+|---|---|
+| Metric | hex head screw ISO 4017, socket head cap screw ISO 4762, slotted cheese head screw ISO 1207, hex nut ISO 4032, plain washer ISO 7089 |
+| Inch (UNC) | hex cap screw ASME B18.2.1, socket head cap screw ASME B18.3, hex nut and hex machine screw nut ASME B18.2.2 |
+| BA | hex head bolt, socket head cap screw, full nut, small and large flat washers, BS 93 |
+
+Each is built as the converter rebuilds a fastener (`src/fasteners.rs`): the half-profile
+(head, its corner chamfer and washer face, the fillet under it, the shank with its end
+chamfered to the thread's minor diameter) revolved, then cut to its hex; a socket is a hex
+cut with a 118 degree drill point under it, a slot a cut across the head. Metric threads get
+a cosmetic thread (SolidCraft's Thread feature, `M8`); SolidCraft has no UNC or BA thread
+form, so those shanks are plain at the major diameter and the part is named for the size.
+
+Dimensions: `src/fastener_data.json`, made by `tools/make_fastener_data.py` from the tables
+of the FreeCAD Fasteners workbench (github.com/shaise/FreeCAD_FastenersWB, LGPL-2.1, data in
+mm) and, for BA, BS 93:2008 as tabulated by EICAC (hex heads, full nuts, socket caps,
+washers), with BS 57's diameters and pitches (pitch 0.9^n mm, diameter 6 p^1.2 mm, rounded
+as the standard tabulates them). EICAC prints the 4BA socket key as 1/16"; 3/32" is used
+(5BA and 3BA are 3/32" and 1/8"). Not made yet: countersunk, button and pan heads, thin and
+lock nuts, inch washers, modelled threads.
+
+Without the window: `f3dconvert --fastener <family id> <size> <length mm or -> <folder>`
+(family ids are in the data file, e.g. `iso4017 M8 30`, `ba_nut 8BA -`).
+
+What native mode doesn't do yet: hex sockets and cross-head recesses in a turned part,
+rounded edges that meet a curved face, inside rounded edges of a block's pockets other than
+their upright corners, plate walls that step between layers, a threaded length with two
+diameters, free-form surfaces, pockets at an angle to the stock or with floors at several
+depths, threads as cut grooves, patterns (each hole is its own feature) and named
+parameters for the dimensions. Rebuilt bodies of an assembly sit at the design's top level, not in their
+components. Fusion's sketches and feature history can't be replayed:
+cadmpeg reads the timeline's order and dimensions but not the sketch geometry yet.
+
+## Files
+
+- `src/main.rs` - the window's commands; `--cli` for runs without the window
+- `src/convert.rs` - one file start to finish
+- `src/cad.rs` - cadmpeg, linked in: reading Fusion and STEP files, writing STEP and CADIR
+  JSON, measuring faces (each on its own thread, with a time limit)
+- `src/brep.rs` - a solid's faces, from cadmpeg's CADIR JSON and face measurements
+- `src/recognise.rs` - native rebuild: stock, holes, threads, pockets -> a solidcraft-cli script
+- `src/verify.rs` - the comparison of rebuild and original
+- `src/tools.rs` - running solidcraft-cli (no console window, time limit)
+- `src/fasteners.rs`, `src/fastener_data.json` - the fastener maker and its tables (`tools/make_fastener_data.py`)
+- `ui/` - the window (plain HTML/CSS/JS); opened in a browser it shows sample data
+- `tools/f3d2sc.py` - the first, script-only converter (import only), kept for reference:
+  replaced by the app, it still runs cadmpeg's command-line program (`bin/cadmpeg.exe`, not
+  in the repository), which the app no longer uses
+
+## cadmpeg
+
+cadmpeg (github.com/cadmpeg/cadmpeg, Apache-2.0) is linked in as five of its crates
+(`cadmpeg-registry` with only its `f3d` and `step` codecs, `-core`, `-ir`, `-container`,
+`-measure`), pinned in `Cargo.toml` to one commit (0.6.12, `f752d32`); Cargo fetches them
+from GitHub on the first build. A newer cadmpeg reads more of Fusion's files; to take one,
+move the `rev` of all five in `Cargo.toml` and `CADMPEG_REV` in `build.rs` together, rebuild,
+and run the regression set. Until then nothing about cadmpeg changes.
+
+Settings: `%APPDATA%\Fusion to SolidCraft\config.ini`.
+
+## Build
+
+    powershell -ExecutionPolicy Bypass -File installer\build.ps1
+
+makes `installer\Fusion to SolidCraft_<version>_x64-setup.exe`, a per-machine installer that
+puts the app in `C:\Program Files\Fusion to SolidCraft`. The version is in both `Cargo.toml`
+and `tauri.conf.json`.
+
+Without the window (a debug build prints to its console):
+
+    target\debug\f3dconvert.exe --cli [--no-native] [--overwrite] [-o DIR] FILE|FOLDER...
+
+`F3DCONVERT_KEEP=1` keeps each file's work folder (the STEPs, the rebuild script
+`native.json`, cadmpeg's face lists); `f3dconvert --plan <work folder>` re-runs the
+recognition on one, and `F3DCONVERT_DEBUG=1` lists the hole groups it found.

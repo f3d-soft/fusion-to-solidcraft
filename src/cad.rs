@@ -1,0 +1,172 @@
+//! cadmpeg, linked in: the reading of Fusion (.f3d/.f3z) and STEP files, the STEP and
+//! CADIR JSON writers and the face measurements the converter needs, called directly
+//! instead of running the cadmpeg program. The crates are pinned to one cadmpeg commit
+//! (Cargo.toml), so a newer cadmpeg changes nothing until that pin is moved.
+//!
+//! Each call does what the cadmpeg command it replaces does:
+//! `convert X -o Y.step --reject-empty` -> `load` + `write`, `dump X.step` / `convert X
+//! --full-decode -o Y.cadir.json` -> `load` + `write(Format::Cadir)`, `measure X.step
+//! --faces --tsv` -> `load` + `face_table`.
+
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDepth, DecodePolicy, ResourceLimits, View};
+use cadmpeg_ir::codec::write::EncodeInput;
+use cadmpeg_ir::codec::DecodeOptions;
+use cadmpeg_ir::report::decode::DecodeReport;
+use cadmpeg_ir::{CadIr, SourceFidelity};
+use cadmpeg_registry::{build_encoder, Format, InputCatalog, ResolvedSource, DETECTION_PREFIX_LEN};
+
+
+/// The version and commit of the linked cadmpeg.
+pub const VERSION: &str = concat!("cadmpeg 0.6.12 (", env!("CADMPEG_REV"), ", linked)");
+
+/// A decoded file.
+pub struct Doc {
+    pub ir: CadIr,
+    fidelity: SourceFidelity,
+    report: DecodeReport,
+    input_bytes: u64,
+}
+
+fn options(depth: DecodeDepth) -> DecodeOptions {
+    DecodeOptions { depth, policy: DecodePolicy { limits: ResourceLimits::desktop() }, strictness: Default::default() }
+}
+
+/// The decode depth a writer needs (the CLI asks the encoder); `Full` for the timeline.
+pub fn depth_for(format: Format) -> DecodeDepth {
+    build_encoder(format).request()
+}
+
+/// Read a Fusion or STEP file.
+pub fn load(path: &Path, depth: DecodeDepth) -> Result<Doc, String> {
+    let catalog = InputCatalog::with_builtins();
+    let options = options(depth);
+    let arena = DecodeArena::new();
+    let ctx = DecodeContext::new(&arena, &options.policy, options.depth);
+    let mut file = File::open(path).map_err(|e| format!("can't open {}: {e}", path.display()))?;
+    let mut prefix = cadmpeg_container::compound::read_detection_prefix(&ctx, &mut file, DETECTION_PREFIX_LEN).map_err(|e| e.to_string())?;
+    let resolved = catalog
+        .resolve_seekable_source(&ctx, View::over_retained(&prefix), &mut file, None)
+        .map_err(|e| format!("{e}"))?;
+    let ResolvedSource::Native { codec, .. } = resolved else {
+        return Err(format!("{} is not a file cadmpeg reads", path.display()));
+    };
+    ctx.complete_input(&mut file, &mut prefix).map_err(|e| e.to_string())?;
+    let result = codec.decode_with_context(&ctx, View::over_retained(&prefix), &options.strictness);
+    ctx.finish_session().map_err(|e| e.to_string())?;
+    let result = result.map_err(|f| format!("{f:?}").chars().take(400).collect::<String>())?;
+    let (ir, report, fidelity) = result.into_parts();
+    Ok(Doc { ir, fidelity, report, input_bytes: cadmpeg_core::decode::u64_from_index(prefix.len()) })
+}
+
+impl Doc {
+    /// Write it as STEP or CADIR JSON; `reject_empty` refuses an output with no
+    /// geometry, as `--reject-empty` does.
+    pub fn write(&self, format: Format, out: &Path, reject_empty: bool) -> Result<(), String> {
+        let encoder = build_encoder(format);
+        let strict = if reject_empty {
+            cadmpeg_ir::report::strictness::Strictness::default().with_code("export:output.empty")
+        } else {
+            Default::default()
+        };
+        let plan = encoder
+            .plan(EncodeInput::new(&self.ir, Some(&self.fidelity)).with_limits(ResourceLimits::desktop()).with_strictness(&strict))
+            .map_err(|e| format!("cadmpeg could not plan the {} file: {e}", format.name()))?;
+        let tmp = out.with_extension("part");
+        {
+            let f = File::create(&tmp).map_err(|e| format!("can't write {}: {e}", tmp.display()))?;
+            let mut w = BufWriter::with_capacity(64 * 1024, f);
+            plan.write_to(&mut w).map_err(|e| format!("cadmpeg could not write the {} file: {e}", format.name()))?;
+            w.flush().map_err(|e| e.to_string())?;
+        }
+        std::fs::rename(&tmp, out).map_err(|e| format!("can't write {}: {e}", out.display()))
+    }
+
+    /// The faces' measurements as the converter's face table (the columns of `cadmpeg
+    /// measure --faces --tsv` that brep.rs reads).
+    pub fn face_table(&self) -> Result<String, String> {
+        use cadmpeg_measure::{MeasureInput, MeasureOptions, Measurer, Selection, WorkProfile};
+        let arena = DecodeArena::new();
+        let policy = DecodePolicy { limits: ResourceLimits::desktop() };
+        let ctx = DecodeContext::for_loaded_input(&arena, &policy, self.input_bytes).map_err(|e| e.to_string())?;
+        let input = MeasureInput { ir: &self.ir, fidelity: Some(&self.fidelity), geometry_transferred: self.report.geometry_transferred() };
+        let selection = Selection { all_faces: true, ..Default::default() };
+        let measured = Measurer::new(input, MeasureOptions { work: WorkProfile::Desktop, density: None, strictness: Default::default() }).measure(&ctx, &selection);
+        let _ = ctx.finish_session();
+        let report = measured.map_err(|e| format!("cadmpeg could not measure the faces: {e:?}").chars().take(300).collect::<String>())?;
+        let mut out = String::from(
+            "face\tspace\taxial_min_mm\taxial_max_mm\tangular_sweep_rad\tarea_mm2\tbbox_min_x_mm\tbbox_min_y_mm\tbbox_min_z_mm\tbbox_max_x_mm\tbbox_max_y_mm\tbbox_max_z_mm\n",
+        );
+        let num = |v: Option<f64>| v.filter(|x| x.is_finite()).map(|x| format!("{x}")).unwrap_or_default();
+        for face in report.faces() {
+            let m = face.measures();
+            let (a0, a1) = match m.axial_range().as_ref().and_then(|q| q.measured()) {
+                Some(r) => (Some(r.value().min.get()), Some(r.value().max.get())),
+                None => (None, None),
+            };
+            let sweep = m.angular_sweep().as_ref().and_then(|q| q.measured()).map(|s| s.value().value.get());
+            let area = m.area().measured().map(|a| a.value().value.get());
+            let mut row = vec![face.face().to_string(), "model".to_string(), num(a0), num(a1), num(sweep), num(area)];
+            match m.bbox().measured() {
+                Some(b) => {
+                    let (lo, hi) = (b.value().min.get(), b.value().max.get());
+                    for v in [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z] {
+                        row.push(num(Some(v)));
+                    }
+                }
+                None => row.extend(std::iter::repeat_n(String::new(), 6)),
+            }
+            out.push_str(&row.join("\t"));
+            out.push('\n');
+        }
+        Ok(out)
+    }
+}
+
+/// Run one cadmpeg job on its own thread (a large stack, as deep models need; a panic
+/// caught and reported), giving up after `timeout` as the separate program's time limit
+/// did. A job past its time is left to finish on its own; its result is dropped.
+fn guarded<T: Send + 'static>(timeout: std::time::Duration, f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().stack_size(64 << 20).spawn(move || {
+        let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| {
+            let m = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
+            Err(format!("cadmpeg failed ({m})"))
+        });
+        let _ = tx.send(r);
+    });
+    if let Err(e) = spawned {
+        return Err(format!("can't start cadmpeg: {e}"));
+    }
+    match rx.recv_timeout(timeout) {
+        Ok(r) => r,
+        Err(_) => Err(format!("cadmpeg took longer than {} s", timeout.as_secs())),
+    }
+}
+
+/// `cadmpeg convert src -o out.step --reject-empty`
+pub fn to_step(src: &Path, out: &Path, timeout: std::time::Duration) -> Result<(), String> {
+    let (src, out) = (src.to_path_buf(), out.to_path_buf());
+    guarded(timeout, move || load(&src, depth_for(Format::Step))?.write(Format::Step, &out, true))
+}
+
+/// `cadmpeg convert src -o out.cadir.json --full-decode`: the design history too.
+pub fn to_cadir_full(src: &Path, out: &Path, timeout: std::time::Duration) -> Result<(), String> {
+    let (src, out) = (src.to_path_buf(), out.to_path_buf());
+    guarded(timeout, move || load(&src, DecodeDepth::Full)?.write(Format::Cadir, &out, false))
+}
+
+/// `cadmpeg dump x.step -o cadir` and `cadmpeg measure x.step --faces --tsv > tsv`, from
+/// one read of the file.
+pub fn dump_and_measure(step: &Path, cadir: &Path, tsv: &Path, timeout: std::time::Duration) -> Result<(), String> {
+    let (step, cadir, tsv) = (step.to_path_buf(), cadir.to_path_buf(), tsv.to_path_buf());
+    guarded(timeout, move || {
+        let doc = load(&step, DecodeDepth::Full)?;
+        doc.write(Format::Cadir, &cadir, false)?;
+        let table = doc.face_table()?;
+        std::fs::write(&tsv, table).map_err(|e| e.to_string())
+    })
+}
