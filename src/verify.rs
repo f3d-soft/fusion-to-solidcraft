@@ -50,6 +50,13 @@ fn sigs(b: &Brep, skip: &[usize]) -> Vec<Sig> {
         if skip.contains(&i) {
             continue;
         }
+        // a sliver (a facet of a faceted curve, under 0.05 mm wide) has its plane set by
+        // two corners that close together, so too loosely to compare; it has no volume to
+        // speak of, which the volume check covers
+        let long = (0..3).map(|k| f.bbox[k + 3] - f.bbox[k]).fold(0.0, f64::max);
+        if f.area > 0.0 && long.is_finite() && long > 0.0 && f.area / long < 0.05 {
+            continue;
+        }
         let s = match f.surf {
             Surf::Cyl { o, a, r } => {
                 let d = canon_dir(a);

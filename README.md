@@ -126,7 +126,8 @@ For each file:
    - fasteners and other flat-sided turned parts: a hex or square (a nut, a bolt head, a
      hex standoff, a square nut), with corner chamfers, domed heads and rounded corners, is
      revolved round and then cut to its flats; flats on a shaft are cut one by one; a
-     screwdriver slot is cut across the head down to its floor;
+     screwdriver slot is cut across the head down to its floor; a hex or square socket is
+     cut down to its floor (flat, or a drill point inside the socket's flats);
    - rounded edges between two flat faces (outside, and inside ones on turned parts, such
      as a slot's floor) are made sharp and then filleted at their radius; flat chamfers
      likewise, then chamfered, in the order they depend on each other (corners first, then
@@ -192,7 +193,8 @@ lock nuts, inch washers, modelled threads.
 Without the window: `f3dconvert --fastener <family id> <size> <length mm or -> <folder>`
 (family ids are in the data file, e.g. `iso4017 M8 30`, `ba_nut 8BA -`).
 
-What native mode doesn't do yet: hex sockets and cross-head recesses in a turned part,
+What native mode doesn't do yet: cross-head recesses in a turned part, sockets whose drill
+point runs into their corners,
 rounded edges that meet a curved face, inside rounded edges of a block's pockets other than
 their upright corners, plate walls that step between layers, a threaded length with two
 diameters, free-form surfaces, pockets at an angle to the stock or with floors at several

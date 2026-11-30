@@ -285,6 +285,8 @@ fn native(o: &Options, work: &Path, step: &Path, isc: &Path, bodies: &[(String, 
     let mut removed: Vec<String> = Vec::new();
     let mut rebuilt = 0;
     let mut why: std::collections::BTreeMap<String, usize> = Default::default();
+    // (SolidCraft's feature names ignore case: bodies called "Pin" and "PIN" get a number)
+    let mut prefixes: Vec<String> = Vec::new();
     for (i, r) in results.into_iter().enumerate() {
         let name = &bodies[i].0;
         match r {
@@ -292,9 +294,16 @@ fn native(o: &Options, work: &Path, step: &Path, isc: &Path, bodies: &[(String, 
                 rebuilt += 1;
                 log(format!("  {name}: native ({np} pocket(s), {nh} hole(s){})", breaks_note(nb)));
                 removed.push(name.clone());
+                let mut prefix = name.clone();
+                let mut k = 2;
+                while prefixes.iter().any(|p| p.eq_ignore_ascii_case(&prefix)) {
+                    prefix = format!("{name} #{k}");
+                    k += 1;
+                }
+                prefixes.push(prefix.clone());
                 for mut c in body_cmds {
                     if let Some(n) = c["params"]["name"].as_str().map(String::from) {
-                        c["params"]["name"] = json!(format!("{name}: {n}"));
+                        c["params"]["name"] = json!(format!("{prefix}: {n}"));
                     }
                     cmds.push(c);
                 }
@@ -391,6 +400,19 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
     if !r.ok || !isc.exists() {
         let last = r.text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
         out.note = format!("SolidCraft could not open the STEP: {last}");
+        // an assembly of linked designs holds none of their bodies
+        if last.contains("no bodies") {
+            let linked = linked_designs(src);
+            if !linked.is_empty() {
+                let shown: Vec<&str> = linked.iter().take(6).map(String::as_str).collect();
+                out.note = format!(
+                    "an assembly of {} linked design(s) ({}{}): their parts aren't in this file. Convert those designs, or export the assembly from Fusion as an .f3z, which carries them",
+                    linked.len(),
+                    shown.join(", "),
+                    if linked.len() > shown.len() { ", ..." } else { "" }
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&work);
         return done(out);
     }
@@ -457,4 +479,44 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
         log(format!("  work files kept in {}", work.display()));
     }
     done(out)
+}
+
+/// The designs an .f3d links to (its components kept in other Fusion designs): their names
+/// as the file's manifest lists them ("Name.<guid>.f3d").
+fn linked_designs(src: &Path) -> Vec<String> {
+    use std::io::Read;
+    let Ok(f) = std::fs::File::open(src) else { return Vec::new() };
+    let Ok(mut z) = zip::ZipArchive::new(f) else { return Vec::new() };
+    let mut raw = Vec::new();
+    match z.by_name("Manifest.dat") {
+        Ok(mut m) => {
+            if m.read_to_end(&mut raw).is_err() {
+                return Vec::new();
+            }
+        }
+        Err(_) => return Vec::new(),
+    }
+    let units: Vec<u16> = raw.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    let text = String::from_utf16_lossy(&units);
+    let mut out: Vec<String> = Vec::new();
+    // (each string has a length before it, which may read as a printable character: split on
+    // anything a file name wouldn't hold)
+    for tok in text.split(|c: char| !(c.is_alphanumeric() || " ._-/\\:()[]&',+#!@~$%".contains(c))) {
+        let Some(stem) = tok.strip_suffix(".f3d") else { continue };
+        // "<name>.<36-character guid>"
+        if stem.len() < 38 || !stem.is_char_boundary(stem.len() - 37) {
+            continue;
+        }
+        let (name, guid) = stem.split_at(stem.len() - 37);
+        let guid = &guid[1..];
+        if !guid.chars().all(|c| c.is_ascii_hexdigit() || c == '-') || guid.matches('-').count() != 4 {
+            continue;
+        }
+        // (the manifest gives Fusion's cache path: the design's own name is its last part)
+        let name = name.rsplit(['/', '\\']).next().unwrap_or(name).trim().trim_start_matches('_').to_string();
+        if !name.is_empty() && !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out
 }

@@ -172,6 +172,38 @@ pub fn dump_and_measure(step: &Path, cadir: &Path, tsv: &Path, timeout: std::tim
         let doc = load(&step, DecodeDepth::Full)?;
         doc.write(Format::Cadir, &cadir, false)?;
         let table = doc.face_table()?;
-        std::fs::write(&tsv, table).map_err(|e| e.to_string())
+        std::fs::write(&tsv, table).map_err(|e| e.to_string())?;
+        // points on each face, and its area, from cadmpeg's mesher: what a free-form face
+        // (a round Fusion saved as a NURBS patch) really is gets worked out from them
+        let samples = tsv.with_extension("samples.json");
+        std::fs::write(&samples, serde_json::to_vec(&doc.face_samples()).unwrap_or_default()).map_err(|e| e.to_string())
     })
+}
+
+impl Doc {
+    /// For each face cadmpeg can mesh: up to 120 points on it and the mesh's area (mm2).
+    pub fn face_samples(&self) -> serde_json::Value {
+        use cadmpeg_tessellate::{Options, Tessellator};
+        let mut tess = Tessellator::new(&self.ir, Options { chord: 0.05, angle: 0.4, pcurve_tolerance: None, max_vertices: 4_000 });
+        let mut out = serde_json::Map::new();
+        for f in &self.ir.geometry.faces {
+            let Ok(m) = tess.face(&f.id) else { continue };
+            let n = m.positions.len();
+            if n == 0 {
+                continue;
+            }
+            let step = n.div_ceil(120).max(1);
+            let pts: Vec<[f64; 3]> = m.positions.iter().step_by(step).map(|p| [p.x, p.y, p.z]).collect();
+            let nrm: Vec<[f64; 3]> = m.normals.iter().step_by(step).map(|v| [v.x, v.y, v.z]).collect();
+            let mut area = 0.0;
+            for t in &m.triangles {
+                let (a, b, c) = (&m.positions[t[0]], &m.positions[t[1]], &m.positions[t[2]]);
+                let (u, v) = ([b.x - a.x, b.y - a.y, b.z - a.z], [c.x - a.x, c.y - a.y, c.z - a.z]);
+                let x = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+                area += 0.5 * (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
+            }
+            out.insert(f.id.to_string(), serde_json::json!({"points": pts, "normals": nrm, "area": area}));
+        }
+        serde_json::Value::Object(out)
+    }
 }

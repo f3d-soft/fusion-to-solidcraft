@@ -1245,7 +1245,18 @@ pub(crate) fn push_ents(c: &mut Vec<Value>, ents: &[Ent]) {
     for e in ents {
         c.push(match e {
             Ent::Line(a, b) => json!({"command": "sketch.line", "params": {"points": [p2j(*a), p2j(*b)]}}),
-            Ent::Arc { s, e, m } => json!({"command": "sketch.arc.three_point", "params": {"start": p2j(*s), "end": p2j(*e), "through": p2j(*m)}}),
+            Ent::Arc { s, e, m } => {
+                // An arc that hardly bows (a sliver of a round wall) loses its curve to the
+                // rounding of three points: given by its centre, worked out here, instead.
+                let chord = (e[0] - s[0]).hypot(e[1] - s[1]);
+                match circle3(*s, *m, *e) {
+                    Some((cc, r)) if chord < r && r - (r * r - chord * chord / 4.0).max(0.0).sqrt() < 1e-3 => {
+                        let turn = (m[0] - s[0]) * (e[1] - m[1]) - (m[1] - s[1]) * (e[0] - m[0]);
+                        json!({"command": "sketch.arc.center_point", "params": {"center": [cc[0], cc[1]], "start": p2j(*s), "end": p2j(*e), "clockwise": turn < 0.0}})
+                    }
+                    _ => json!({"command": "sketch.arc.three_point", "params": {"start": p2j(*s), "end": p2j(*e), "through": p2j(*m)}}),
+                }
+            }
             Ent::Circle { c, r } => json!({"command": "sketch.circle.center", "params": {"center": p2j(*c), "radius": r6(*r)}}),
         });
     }
@@ -1605,8 +1616,53 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
                 Some((tlo - 1.0, w1, w1, inward[0].n2, inward[0].h, -inward[1].h))
             }
         }
-        _ => return Err("a flat-sided recess round the axis (a socket)".into()),
+        _ => None,
     };
+    // A socket (hex, square): walls facing the axis all the way round it, open at one end
+    // of the part. (t of its inner end, t of the open end, the walls sorted by angle)
+    let mut socket: Option<(f64, f64, Vec<usize>)> = None;
+    if slot.is_none() && !inward.is_empty() {
+        let mut ord: Vec<usize> = (0..inward.len()).collect();
+        ord.sort_by(|&a, &c| inward[a].n2[1].atan2(inward[a].n2[0]).total_cmp(&inward[c].n2[1].atan2(inward[c].n2[0])));
+        let k2 = ord.len();
+        let ring = k2 >= 3
+            && inward.iter().all(|s| s.h < -TOL)
+            && (0..k2).all(|i| {
+                let (x, y) = (&inward[ord[i]], &inward[ord[(i + 1) % k2]]);
+                let gap = (y.n2[1].atan2(y.n2[0]) - x.n2[1].atan2(x.n2[0])).rem_euclid(2.0 * PI);
+                gap > 1e-3 && gap < PI - 1e-3
+            });
+        if !ring {
+            return Err("a flat-sided recess round the axis".into());
+        }
+        let (mut w0, mut w1) = (f64::INFINITY, f64::NEG_INFINITY);
+        for s in &inward {
+            for &i in &s.faces {
+                for p in &b.faces[i].verts {
+                    w0 = w0.min(main.t(*p));
+                    w1 = w1.max(main.t(*p));
+                }
+            }
+        }
+        if (thi - w1).abs() < TOL {
+            socket = Some((w0, w1, ord));
+        } else if (w0 - tlo).abs() < TOL {
+            socket = Some((w1, w0, ord));
+        } else {
+            return Err("a flat-sided recess that doesn't open at an end".into());
+        }
+    }
+    let sock_t: Option<(f64, f64)> = socket.as_ref().map(|s| (s.0, s.1));
+    let on_socket_wall = |p: V3| -> bool {
+        sock_t.is_some() && {
+            let q = q2(p);
+            inward.iter().any(|s| (s.n2[0] * q[0] + s.n2[1] * q[1] - s.h).abs() < TOL + slack)
+        }
+    };
+    // (the socket's walls are seen from the axis at no more than this radius)
+    let sock_in = inward.iter().map(|s| -s.h).fold(f64::INFINITY, f64::min);
+    let mut sock_floor: Option<f64> = None;
+    let mut sock_cone: Option<(f64, f64)> = None; // the drill point's top: t, r
     let on_slot_wall = |p: V3| -> bool {
         let q = q2(p);
         inward.iter().any(|s| (s.n2[0] * q[0] + s.n2[1] * q[1] - s.h).abs() < TOL + slack)
@@ -1635,8 +1691,18 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
             }
         }
     }
+    // (only where the flats are along the axis: a round further along at the corners' radius
+    // isn't on them)
+    let (flo, fhi) = flats.iter().flat_map(|s| s.faces.iter()).flat_map(|&i| b.faces[i].verts.iter()).fold((f64::INFINITY, f64::NEG_INFINITY), |m, p| (m.0.min(main.t(*p)), m.1.max(main.t(*p))));
+    // (a head's end face lies past the flats' own ends by the chamfer on its corners: up to
+    // the corners' radius)
+    let reach = TOL + slack.max(flats.iter().flat_map(|s| s.faces.iter()).flat_map(|&i| b.faces[i].verts.iter()).map(|p| main.dist(*p)).fold(0.0, f64::max));
     let on_flats = |p: V3| -> bool {
         let q = q2(p);
+        let t = main.t(p);
+        if flo.is_finite() && (t < flo - reach || t > fhi + reach) {
+            return false;
+        }
         // (a rounded edge moves a face's corner in from the flat by up to its radius)
         flats.iter().any(|s| (s.n2[0] * q[0] + s.n2[1] * q[1] - s.h).abs() < TOL + slack)
             || corner_round.iter().any(|(_, c, r, _)| ((q[0] - c[0]).hypot(q[1] - c[1]) - r).abs() < TOL)
@@ -1700,6 +1766,10 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
                 used.push(i); // the slot's floor
                 floor_at = Some(main.t(o));
             }
+            Surf::Plane { n, o } if dot(n, d).abs() > 1.0 - ANG && sock_t.map(|s| (main.t(o) - s.0).abs() < TOL + slack).unwrap_or(false) && fc.verts.iter().any(|p| on_socket_wall(*p)) => {
+                used.push(i); // the socket's floor
+                sock_floor = Some(main.t(o));
+            }
             Surf::Plane { n, o } if dot(n, d).abs() > 1.0 - ANG => {
                 let mut rmax = pts.iter().map(|p| p[1]).fold(0.0, f64::max);
                 if rmax > TOL {
@@ -1748,6 +1818,17 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
                     }
                 }
                 let at = |s: f64| [main.t(add(o, mul(a, s))), (r + s * tan).max(0.0)];
+                if let Some(sk) = sock_t {
+                    // a drill point under the socket, coming to a point on the axis
+                    let (p0, p1) = (at(s0), at(s1));
+                    let (lo, hi) = if p0[1] < p1[1] { (p0, p1) } else { (p1, p0) };
+                    if fc.reversed && lo[1] < TOL && (hi[0] - sk.0).abs() < (lo[0] - sk.0).abs() && fc.verts.iter().all(|p| main.dist(*p) < TOL || on_socket_wall(*p) || (main.t(*p) - sk.0).abs() < TOL + slack) {
+                        if hi[1] > sock_in + TOL {
+                            return Err("a socket whose drill point runs into its corners".into());
+                        }
+                        sock_cone = Some((hi[0], hi[1]));
+                    }
+                }
                 ents.push(Ent::Line(at(s0), at(s1)));
                 used.push(i);
             }
@@ -1758,6 +1839,9 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
                     let far = pts.iter().copied().max_by(|p, q| p[1].total_cmp(&q[1])).unwrap();
                     let dr = big - major;
                     if dr.abs() > minor {
+                        if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                            eprintln!("  face {i}: round r {minor} at {:?} meets the corners' radius {big}, far point {far:?}", pc);
+                        }
                         return Err("a rounded edge on a hex or square's corners".into());
                     }
                     let dt = (minor * minor - dr * dr).sqrt();
@@ -1885,6 +1969,21 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
             eprintln!("thread run {} faces: t {tlo:.4}..{thi:.4} -> {t0:.4}..{t1:.4}, r {r:.4} (crests {rmax:.4}, roots {rmin:.4})", tf.len());
         }
             if t1 - t0 > TOL {
+                // round strips of the thread's crests and roots (a thread modelled with plain
+                // cylinders between its free-form flanks) are the thread's, not the profile's
+                if !tapped {
+                    for (j, fc) in b.faces.iter().enumerate() {
+                        if let Surf::Cyl { o, a, r: rc } = fc.surf {
+                            if !fc.reversed && Line::of(o, a).same(&main) && rc > rmin - TOL && rc < rmax + TOL && !tf.contains(&j) {
+                                let (lo, hi) = span(j);
+                                if lo > t0 - TOL && hi < t1 + TOL {
+                                    tf.push(j);
+                                }
+                            }
+                        }
+                    }
+                    ents.retain(|e| !matches!(e, Ent::Line(p, q) if (p[1] - q[1]).abs() < 1e-6 && p[1] > rmin - TOL && p[1] < rmax + TOL && p[0].min(q[0]) > t0 - TOL && p[0].max(q[0]) < t1 + TOL));
+                }
                 // a flat ring across the axis inside the thread (where its groove ends) is the thread's
                 let mut k = 0;
                 while k < planes.len() {
@@ -1920,6 +2019,16 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
                 });
                 used.extend(tf.iter().copied());
             }
+        }
+    }
+    if let Some((w, open, _)) = &socket {
+        match (sock_cone, sock_floor) {
+            (Some((t, r)), _) => {
+                ents.push(Ent::Line([t, r], [*w, r]));
+                ents.push(Ent::Line([*w, r], [*open, r]));
+            }
+            (None, Some(_)) => {}
+            (None, None) => return Err("a socket without a floor".into()),
         }
     }
     // The envelope: a diameter clear of the prism's corners between the places it starts and ends.
@@ -2020,10 +2129,21 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
     let span_of = |faces: &[usize]| -> (f64, f64) {
         let mut lo = f64::INFINITY;
         let mut hi = f64::NEG_INFINITY;
+        // (its corners, and on an axis along x, y or z its measured box too: a flat that
+        // meets a rounded end has an arc edge bulging past its corners)
+        let square = main.d.iter().any(|c| c.abs() > 1.0 - 1e-9);
         for &i in faces {
             for p in &b.faces[i].verts {
                 lo = lo.min(main.t(*p));
                 hi = hi.max(main.t(*p));
+            }
+            let bb = b.faces[i].bbox;
+            if square && bb.iter().all(|x| x.is_finite()) {
+                for k in 0..8 {
+                    let c = [bb[if k & 1 == 0 { 0 } else { 3 }], bb[if k & 2 == 0 { 1 } else { 4 }], bb[if k & 4 == 0 { 2 } else { 5 }]];
+                    lo = lo.min(main.t(c));
+                    hi = hi.max(main.t(c));
+                }
             }
         }
         (lo, hi)
@@ -2136,6 +2256,22 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
         ];
         prisms.push(Prism { t0, t1, ents: e, name: "Slot".into() });
     }
+    if let Some((w, open, ord)) = &socket {
+        let meet = |a: &Flat, b: &Flat| -> [f64; 2] {
+            let det = a.n2[0] * b.n2[1] - a.n2[1] * b.n2[0];
+            [(a.h * b.n2[1] - b.h * a.n2[1]) / det, (a.n2[0] * b.h - b.n2[0] * a.h) / det]
+        };
+        let k2 = ord.len();
+        let pts: Vec<[f64; 2]> = (0..k2).map(|i| meet(&inward[ord[i]], &inward[ord[(i + 1) % k2]])).collect();
+        let e: Vec<Ent> = (0..k2).map(|i| Ent::Line(pts[(i + k2 - 1) % k2], pts[i])).collect();
+        let (t0, t1) = if open > w { (*w, open + 1.0) } else { (open - 1.0, *w) };
+        let name = match k2 {
+            6 => "Hex socket".to_string(),
+            4 => "Square socket".to_string(),
+            _ => format!("{k2}-sided socket"),
+        };
+        prisms.push(Prism { t0, t1, ents: e, name });
+    }
     if let Some(s) = &split {
         // the other half, cut away along the whole part
         let m = rmax_all * 1.5 + 1.0;
@@ -2184,8 +2320,18 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize]) -> Result<(Stock, Vec<usize>), Stri
     for (i, f) in b.faces.iter().enumerate() {
         // (a rounded end tangent to both sides of a lever looks like a rounded edge, but
         // along d it is the outline's)
-        let along = matches!(f.surf, Surf::Cyl { a, .. } if dot(a, d).abs() > 1.0 - ANG);
-        if skip.contains(&i) && !along {
+        // (nor is a narrow facet of a faceted curve in the outline, which the edge breaks
+        // can take for a small chamfer: any face running along d is the outline's)
+        let along = match f.surf {
+            Surf::Cyl { a, .. } => dot(a, d).abs() > 1.0 - ANG,
+            Surf::Plane { n, .. } => dot(n, d).abs() < ANG,
+            _ => false,
+        };
+        // (nor the end of a shallow flat across the plate, small as an edge break, where it
+        // meets a wall that isn't one: the flat needs its layers)
+        let flat_end = matches!(f.surf, Surf::Plane { n, .. } if dot(n, d).abs() > 1.0 - ANG)
+            && f.neighbours.iter().any(|&j| !skip.contains(&j) && matches!(b.faces[j].surf, Surf::Plane { n, .. } if dot(n, d).abs() < ANG));
+        if skip.contains(&i) && !along && !flat_end {
             continue;
         }
         match f.surf {
@@ -2206,7 +2352,15 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize]) -> Result<(Stock, Vec<usize>), Stri
                 walls.push(i);
             }
             Surf::Other(_) => {}
-            _ => return Err(format!("a {} face in a plate", f.kind())),
+            // a hole drilled across the plate (into its edge), with its drill point or
+            // countersink: the holes take it, as on a block
+            Surf::Cyl { .. } | Surf::Cone { .. } if f.reversed => {}
+            _ => {
+                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                    eprintln!("  face {i} stops the plate along {d:?}: {}{} {:?} centre {:?}", if f.reversed { "inside " } else { "" }, f.kind(), f.surf, f.centre());
+                }
+                return Err(format!("a {} face in a plate", f.kind()));
+            }
         }
     }
     if levels.len() < 2 || walls.is_empty() {
@@ -2244,17 +2398,51 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize]) -> Result<(Stock, Vec<usize>), Stri
                     let n2 = [n2[0] / l, n2[1] / l];
                     let hh = dot(o, n) / l;
                     let tt = [-n2[1], n2[0]];
-                    let sv: Vec<f64> = pts.iter().map(|p| p[0] * tt[0] + p[1] * tt[1]).collect();
+                    // the wall where it crosses this layer: a wall that isn't a rectangle (an
+                    // L beside a step or notch) is narrower in some layers than its corners
+                    let mut sv: Vec<f64> = Vec::new();
+                    for (p, q) in &f.segs {
+                        let (tp, tq) = (dot(*p, d), dot(*q, d));
+                        if (tp - mid) * (tq - mid) < 0.0 {
+                            let x = add(*p, mul(sub(*q, *p), (mid - tp) / (tq - tp)));
+                            let x2 = q2(x);
+                            sv.push(x2[0] * tt[0] + x2[1] * tt[1]);
+                        }
+                    }
+                    if sv.len() < 2 {
+                        sv = pts.iter().map(|p| p[0] * tt[0] + p[1] * tt[1]).collect();
+                    }
                     let (s0, s1) = (sv.iter().copied().fold(f64::INFINITY, f64::min), sv.iter().copied().fold(f64::NEG_INFINITY, f64::max));
                     let at = |s: f64| [n2[0] * hh + tt[0] * s, n2[1] * hh + tt[1] * s];
                     ents.push(Ent::Line(at(s0), at(s1)));
                 }
                 Surf::Cyl { o, r, .. } => {
                     let c = q2(o);
-                    if f.sweep > 2.0 * PI - 0.05 {
+                    // where it crosses this layer (as a flat wall), else its corners
+                    let mut cross: Vec<[f64; 2]> = Vec::new();
+                    for (p, q) in &f.segs {
+                        let (tp, tq) = (dot(*p, d), dot(*q, d));
+                        if (tp - mid) * (tq - mid) < 0.0 {
+                            cross.push(q2(add(*p, mul(sub(*q, *p), (mid - tp) / (tq - tp)))));
+                        }
+                    }
+                    // (crossings at one angle are a seam stored as two edges: none)
+                    let distinct = {
+                        let mut a: Vec<f64> = cross.iter().map(|p| angle(c, *p)).collect();
+                        a.sort_by(|x, y| x.total_cmp(y));
+                        a.dedup_by(|x, y| (*x - *y).abs() < 1e-6);
+                        a.len()
+                    };
+                    if distinct < 2 {
+                        cross.clear();
+                    }
+                    // (a whole round with a flat in one layer is an arc there)
+                    if f.sweep > 2.0 * PI - 0.05 && cross.len() < 2 {
                         ents.push(Ent::Circle { c, r });
                     } else {
-                        // the way round its measured sweep goes
+                        // then the way round its measured sweep goes
+                        let clipped = cross.len() >= 2;
+                        let pts = if clipped { cross } else { pts.clone() };
                         let a = covering_arc(c, r, &pts).ok_or("a rounded wall whose ends can't be found")?;
                         let a = match a {
                             Ent::Arc { s: sa, e: ea, m } => {
@@ -2267,7 +2455,15 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize]) -> Result<(Stock, Vec<usize>), Stri
                                 // near a half circle both ways measure alike: then the way the
                                 // face itself lies (its middle's side of the chord)
                                 let (dm, dother) = ((span(m) - f.sweep).abs(), (span(other) - f.sweep).abs());
-                                let use_other = if (dm - dother).abs() > 0.05 {
+                                // (a slice of a wall in one layer can't go further round than the
+                                // whole wall does)
+                                let use_other = if clipped && span(m) > f.sweep + 0.05 {
+                                    true
+                                } else if clipped && span(other) > f.sweep + 0.05 {
+                                    false
+                                } else if clipped && f.sweep < PI {
+                                    span(other) < span(m)
+                                } else if (dm - dother).abs() > 0.05 {
                                     dother < dm
                                 } else {
                                     let fc = q2(f.centre());
@@ -2289,6 +2485,15 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize]) -> Result<(Stock, Vec<usize>), Stri
         }
         if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
             eprintln!("plate layer {ta:.4}..{tb:.4}: {:?}", ents);
+        }
+        // a piece shorter than the snap (a sliver face of a faceted curve) would fold back
+        // on itself once its ends are snapped: left out, its neighbours meet across it
+        if ents.len() > 3 {
+            ents.retain(|e| match e {
+                Ent::Line(a, b) => (b[0] - a[0]).hypot(b[1] - a[1]) >= 0.002,
+                Ent::Arc { s, e, .. } => (e[0] - s[0]).hypot(e[1] - s[1]) >= 0.002,
+                Ent::Circle { .. } => true,
+            });
         }
         let ents = close(ents, "a plate's outline")?;
         // a layer like the one under it makes that one thicker
