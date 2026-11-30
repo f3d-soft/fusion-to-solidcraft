@@ -14,6 +14,8 @@ enum Sig {
     Cone { p: V3, d: V3, half: f64 },
     Torus { c: V3, d: V3, major: f64, minor: f64 },
     Sphere { c: V3, r: f64 },
+    /// a point on the axis, axis, major direction, half-axes
+    Ellip { f: V3, d: V3, u: V3, ra: f64, rb: f64 },
 }
 
 fn same(a: &Sig, b: &Sig) -> bool {
@@ -22,11 +24,20 @@ fn same(a: &Sig, b: &Sig) -> bool {
             (r - r2).abs() < 0.002 && norm(sub(*d, *d2)) < 1e-3 && dist(*f, *f2) < 0.01
         }
         (Sig::Plane { n, h }, Sig::Plane { n: n2, h: h2 }) => norm(sub(*n, *n2)) < 1e-3 && (h - h2).abs() < 0.002,
-        (Sig::Cone { p, d, half }, Sig::Cone { p: p2, d: d2, half: h2 }) => dist(*p, *p2) < 0.01 && norm(sub(*d, *d2)) < 1e-3 && (half - h2).abs() < 1e-4,
+        (Sig::Cone { p, d, half }, Sig::Cone { p: p2, d: d2, half: h2 }) => {
+            // (the surfaces within 0.01 of each other: a shallow cone's apex lies far off, and
+            // moves a long way along the axis for a small change in its radius)
+            let v = sub(*p2, *p);
+            let along = dot(v, *d);
+            norm(sub(v, mul(*d, along))) < 0.01 && (along * half.tan()).abs() < 0.01 && norm(sub(*d, *d2)) < 1e-3 && (half - h2).abs() < 1e-4
+        }
         (Sig::Torus { c, d, major, minor }, Sig::Torus { c: c2, d: d2, major: m2, minor: n2 }) => {
             dist(*c, *c2) < 0.01 && norm(sub(*d, *d2)) < 1e-3 && (major - m2).abs() < 0.002 && (minor - n2).abs() < 0.002
         }
         (Sig::Sphere { c, r }, Sig::Sphere { c: c2, r: r2 }) => dist(*c, *c2) < 0.01 && (r - r2).abs() < 0.002,
+        (Sig::Ellip { f, d, u, ra, rb }, Sig::Ellip { f: f2, d: d2, u: u2, ra: a2, rb: b2 }) => {
+            dist(*f, *f2) < 0.01 && norm(sub(*d, *d2)) < 1e-3 && dot(*u, *u2).abs() > 1.0 - 1e-3 && (ra - a2).abs() < 0.002 && (rb - b2).abs() < 0.002
+        }
         _ => false,
     }
 }
@@ -41,6 +52,7 @@ fn describe(s: &Sig) -> String {
         Sig::Cone { p, half, .. } => format!("cone {:.1} deg, apex [{:.3}, {:.3}, {:.3}]", half.to_degrees() * 2.0, p[0], p[1], p[2]),
         Sig::Torus { c, major, minor, .. } => format!("rounded edge r {:.3} on {:.3} at [{:.3}, {:.3}, {:.3}]", minor, major, c[0], c[1], c[2]),
         Sig::Sphere { c, r } => format!("sphere r {:.3} at [{:.3}, {:.3}, {:.3}]", r, c[0], c[1], c[2]),
+        Sig::Ellip { f, ra, rb, .. } => format!("elliptic wall {:.3} x {:.3} through [{:.3}, {:.3}, {:.3}]", 2.0 * ra, 2.0 * rb, f[0], f[1], f[2]),
     }
 }
 
@@ -73,6 +85,7 @@ fn sigs(b: &Brep, skip: &[usize]) -> Vec<Sig> {
             }
             Surf::Torus { c, a, major, minor } => Sig::Torus { c, d: canon_dir(a), major, minor },
             Surf::Sphere { c, r } => Sig::Sphere { c, r },
+            Surf::Ellip { o, a, u, ra, rb } => Sig::Ellip { f: line_foot(o, canon_dir(a)), d: canon_dir(a), u, ra, rb },
             Surf::Other(_) => continue,
         };
         if !out.iter().any(|x| same(x, &s)) {

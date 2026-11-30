@@ -17,6 +17,10 @@ use crate::brep::*;
 
 const TOL: f64 = 1e-3;
 const ANG: f64 = 1e-4;
+/// The steepest draft a plate's sloped wall may have: sin 20 degrees (a countersink, or a
+/// corner cut where three chamfers meet, is steeper).
+const DRAFT: f64 = 0.342;
+const DRAFT_ANG: f64 = PI / 9.0;
 
 #[derive(Debug)]
 pub enum Stock {
@@ -29,8 +33,10 @@ pub enum Stock {
     /// and its major radii.
     Turned { f: V3, d: V3, u: V3, ents: Vec<Ent>, prisms: Vec<Prism>, outer_thread: Option<(Vec<usize>, f64, Vec<f64>)> },
     /// A plate, lever or link: flat sections stacked along d, each from t0 to t1 (along d
-    /// from the world's origin), its outline drawn in (u, d x u).
-    Plate { d: V3, u: V3, slabs: Vec<(f64, f64, Vec<Ent>)> },
+    /// from the world's origin), its outline drawn in (u, d x u) at the layer's middle, and
+    /// each piece of it with its wall's slope (sin of the draft: the wall's outward normal
+    /// along d; 0 for a straight wall).
+    Plate { d: V3, u: V3, slabs: Vec<(f64, f64, Vec<Ent>, Vec<f64>)> },
 }
 
 /// A cut across a turned part's axis, from t0 to t1 along it: the outline (in the sketch
@@ -57,6 +63,8 @@ pub enum Ent {
     Line([f64; 2], [f64; 2]),
     Arc { s: [f64; 2], e: [f64; 2], m: [f64; 2] },
     Circle { c: [f64; 2], r: f64 },
+    /// A whole ellipse: centre, the major half-axis as a vector, the minor half-axis.
+    Ellipse { c: [f64; 2], u: [f64; 2], rb: f64 },
 }
 
 #[derive(Debug)]
@@ -89,6 +97,9 @@ pub struct Plan {
     pub break_size: f64,
     /// Corners cut flat where three chamfers meet: a point on each and its outward normal.
     pub corner_cuts: Vec<(V3, V3, f64)>,
+    /// Round bosses standing out of a plate's side: where each starts (on the face it stands
+    /// on), its axis (out of that face), radius and length. Joined after the plate's layers.
+    pub bosses: Vec<(V3, V3, f64, f64)>,
     /// Rounded outside edges, made sharp and then filleted.
     pub fillets: Vec<Fillet>,
     /// Flat-chamfered edges, made sharp and then chamfered.
@@ -160,7 +171,9 @@ fn edge_chamfers(b: &Brep) -> Vec<Chamfer> {
             for y in x + 1..nbs.len() {
                 let ((ka, oa, na), (kb, ob, nb)) = (nbs[x], nbs[y]);
                 let c = dot(na, nb);
-                if c.abs() > 1.0 - ANG {
+                // (nor a flat between faces that nearly face away from each other: the rim on
+                // a thin wall whose sides lean together, not a chamfer of a knife edge)
+                if c.abs() > 1.0 - ANG || c < -0.8 {
                     continue;
                 }
                 // nc = alpha na + beta nb, both positive
@@ -222,6 +235,9 @@ pub struct Fillet {
     pub face: usize,
     /// An inside corner (material added), as at a slot's floor.
     pub concave: bool,
+    /// A rounded hole mouth: the hole's axis, where its cylinder ends and where the
+    /// sharp hole meets the face (along the axis).
+    pub hole_end: Option<(Line, f64, f64)>,
 }
 
 /// Outside cylinders tangent to two flat faces either side: rounded edges.
@@ -248,9 +264,65 @@ fn edge_fillets(b: &Brep) -> Vec<Fillet> {
         let (n1, n2) = (sides[0].0, sides[1].0);
         let c = add(o, mul(a, (f.ax.0 + f.ax.1) / 2.0));
         let k = r / (1.0 + dot(n1, n2));
-        out.push(Fillet { r, at: add(c, mul(add(n1, n2), side * k)), face: i, concave: f.reversed });
+        out.push(Fillet { r, at: add(c, mul(add(n1, n2), side * k)), face: i, concave: f.reversed, hole_end: None });
+    }
+    // A hole's mouth rounded over: a torus between the hole's cylinder and the flat face
+    // across its axis. The hole is cut sharp to the face, then the edge is filleted.
+    for (i, f) in b.faces.iter().enumerate() {
+        let Surf::Torus { c, a, major, minor } = f.surf else { continue };
+        if f.reversed {
+            continue;
+        }
+        let line = Line::of(c, a);
+        // (a hole's mouth: the hole's radius is the ring's less the round's; a round face
+        // outside, such as a rounded end of a plate: the ring's and the round's)
+        let side = |rev: bool| if rev { -1.0 } else { 1.0 };
+        let wall = f.neighbours.iter().find_map(|&j| {
+            let g = &b.faces[j];
+            match g.surf {
+                Surf::Cyl { o, a: a2, r } if (r - (major + side(g.reversed) * minor)).abs() < TOL && Line::of(o, a2).same(&line) => Some((g.reversed, r)),
+                _ => None,
+            }
+        });
+        let Some((is_hole, rh)) = wall else { continue };
+        let hole = true;
+        let plane = f.neighbours.iter().find_map(|&j| {
+            let (po, n) = b.faces[j].plane_normal()?;
+            (dot(n, a).abs() > 1.0 - ANG && (line.t(po) - line.t(c)).abs() > minor - TOL && (line.t(po) - line.t(c)).abs() < minor + TOL).then(|| line.t(po))
+        });
+        let (true, Some(tp)) = (hole, plane) else { continue };
+        // the edge: on the face at the hole's radius, towards the round's middle
+        let ctr = f.centre();
+        let foot = add(line.f, mul(line.d, line.t(ctr)));
+        let radial = sub(ctr, foot);
+        if norm(radial) < 1e-9 {
+            continue;
+        }
+        let at = add(add(line.f, mul(line.d, tp)), mul(unit(radial), rh));
+        out.push(Fillet { r: minor, at, face: i, concave: false, hole_end: is_hole.then(|| (line, line.t(c), tp)) });
     }
     out
+}
+
+/// Ball corners where rounded edges of one radius meet: filleting the edges together makes them.
+fn fillet_corners(b: &Brep, fillets: &[Fillet]) -> Vec<usize> {
+    b.faces
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            matches!(f.surf, Surf::Sphere { r, .. } if !f.reversed && f.neighbours.len() >= 2
+                && f.neighbours.iter().all(|n| fillets.iter().any(|fl| fl.face == *n && !fl.concave && (fl.r - r).abs() < TOL)))
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+/// A rounded hole mouth's hole radius.
+fn fl_hole_r(b: &Brep, fl: &Fillet) -> f64 {
+    match b.faces[fl.face].surf {
+        Surf::Torus { major, minor, .. } => major - minor,
+        _ => 0.0,
+    }
 }
 
 /// A hole's axis line: (unit direction with a fixed sign, foot point).
@@ -357,6 +429,7 @@ fn stock_span(stock: &Stock, l: &Line) -> Option<(f64, f64)> {
                     Ent::Line(a, b) => a[1].max(b[1]),
                     Ent::Arc { s, e, m } => s[1].max(e[1]).max(m[1]),
                     Ent::Circle { c, r } => c[1] + r,
+                    Ent::Ellipse { c, u, rb } => c[1] + u[0].hypot(u[1]).max(*rb),
                 })
                 .fold(0.0, f64::max);
             let perp = |v: V3| sub(v, mul(*d, dot(v, *d)));
@@ -440,6 +513,22 @@ struct Breaks {
 pub fn plan(b: &Brep, bbox: [f64; 6], thread_specs: &[(f64, String)], breaks: f64) -> Result<Plan, String> {
     if b.bodies != 1 {
         return Err(format!("{} bodies (native rebuild takes one solid)", b.bodies));
+    }
+    // A ball: one sphere face all round, a half circle turned about an upright axis through it.
+    if b.faces.len() == 1 {
+        if let Surf::Sphere { c, r } = b.faces[0].surf {
+            if !b.faces[0].reversed {
+                let stock = Stock::Turned {
+                    f: c,
+                    d: [0.0, 0.0, 1.0],
+                    u: [1.0, 0.0, 0.0],
+                    ents: vec![Ent::Arc { s: [-r, 0.0], m: [0.0, r], e: [r, 0.0] }, Ent::Line([-r, 0.0], [r, 0.0])],
+                    prisms: Vec::new(),
+                    outer_thread: None,
+                };
+                return plan_on(b, (stock, vec![0]), thread_specs, &[], &[], &Breaks::default());
+            }
+        }
     }
     // A block first; a part that isn't one as a block (a square nut with chamfered corners)
     // may still be one turned, with flats.
@@ -564,10 +653,15 @@ pub fn plan(b: &Brep, bbox: [f64; 6], thread_specs: &[(f64, String)], breaks: f6
         }
     }
     // a plate, lever or link: flat sections stacked along one direction
-    let skip: Vec<usize> = fillets.iter().map(|f| f.face).chain(chamfers.iter().map(|c| c.face)).chain(brk.faces.iter().copied()).collect();
+    let skip: Vec<usize> = fillets.iter().map(|f| f.face).chain(fillet_corners(b, &fillets)).chain(chamfers.iter().map(|c| c.face)).chain(brk.faces.iter().copied()).collect();
     for d in plate_dirs(b) {
-        match plate_on(b, d, &skip).and_then(|st| plan_on(b, st, thread_specs, &fillets, &chamfers, brk)) {
-            Ok(p) => return Ok(p),
+        let bosses = cross_bosses(b, d);
+        let apart: Vec<usize> = bosses.iter().flat_map(|x| x.4.iter().copied()).collect();
+        match plate_on(b, d, &skip, &apart).and_then(|st| plan_on(b, st, thread_specs, &fillets, &chamfers, brk)) {
+            Ok(mut p) => {
+                p.bosses = bosses.iter().map(|x| (x.0, x.1, x.2, x.3)).collect();
+                return Ok(p);
+            }
             Err(e) => {
                 if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
                     eprintln!("plate along {:?}: {e}", d);
@@ -598,6 +692,9 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
     let fillets: Vec<Fillet> = fillets.iter().filter(|f| !used[f.face] && (turned_stock || !f.concave)).cloned().collect();
     for f in &fillets {
         used[f.face] = true;
+    }
+    for i in fillet_corners(b, &fillets) {
+        used[i] = true;
     }
     let chamfers: Vec<Chamfer> = chamfers.iter().filter(|c| !used[c.face]).cloned().collect();
     for c in &chamfers {
@@ -647,6 +744,21 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
             }
             if (a0 - g.t1).abs() < 0.01 {
                 g.t1 = a1;
+            }
+        }
+    }
+
+    // A hole whose mouth is rounded over runs on to the face (the fillet rounds it after).
+    for fl in &fillets {
+        if let Some((line, tc, tp)) = &fl.hole_end {
+            for g in groups.iter_mut().filter(|g| g.line.same(line) && (g.r - (fl_hole_r(b, fl))).abs() < TOL) {
+                let (a0, a1) = (g.line.t(add(line.f, mul(line.d, *tc))), g.line.t(add(line.f, mul(line.d, *tp))));
+                if (a0 - g.t0).abs() < 0.01 && a1 < g.t0 {
+                    g.t0 = a1;
+                }
+                if (a0 - g.t1).abs() < 0.01 && a1 > g.t1 {
+                    g.t1 = a1;
+                }
             }
         }
     }
@@ -920,7 +1032,7 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
         pockets.push(pk?);
     }
 
-    Ok(Plan { stock, pockets, holes, thread_volume, thread_faces, thread_radii, fillets, chamfers, ignored_faces: brk.faces.clone(), break_volume: brk.volume, breaks: brk.faces.len(), break_size: brk.size,
+    Ok(Plan { stock, pockets, holes, thread_volume, thread_faces, thread_radii, fillets, chamfers, ignored_faces: brk.faces.clone(), break_volume: brk.volume, breaks: brk.faces.len(), break_size: brk.size, bosses: Vec::new(),
         corner_cuts: made.iter().filter_map(|&i| {
             let f = &b.faces[i];
             let (o, n) = f.plane_normal()?;
@@ -1068,8 +1180,17 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
                 let start = angs[(gap.1 + 1) % angs.len()];
                 let end = angs[gap.1];
                 let span = (end - start).rem_euclid(2.0 * PI);
-                let mid = start + span / 2.0;
+                let mut mid = start + span / 2.0;
                 let pt = |a: f64| [c[0] + r * a.cos(), c[1] + r * a.sin()];
+                // (a half round's two ends leave equal gaps either way: it lies on the side of
+                // its own middle)
+                if (span - PI).abs() < 0.05 {
+                    let fc = p2(f.centre());
+                    let m = pt(mid);
+                    if (fc[0] - c[0]) * (m[0] - c[0]) + (fc[1] - c[1]) * (m[1] - c[1]) < 0.0 {
+                        mid += PI;
+                    }
+                }
                 ents.push(Ent::Arc { s: pt(start), e: pt(end), m: pt(mid) });
                 // an inside corner's wall faces its centre
                 let mid_p = pt(mid);
@@ -1093,7 +1214,7 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
                 ends.push(*s);
                 ends.push(*e);
             }
-            Ent::Circle { .. } => {}
+            Ent::Circle { .. } | Ent::Ellipse { .. } => {}
         }
     }
     let mut snapped = ends.clone();
@@ -1118,7 +1239,7 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
                 *e = snapped[k + 1];
                 k += 2;
             }
-            Ent::Circle { .. } => {}
+            Ent::Circle { .. } | Ent::Ellipse { .. } => {}
         }
     }
 
@@ -1136,7 +1257,7 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
                     p.push(*m);
                     p.push(*e);
                 }
-                Ent::Circle { .. } => {}
+                Ent::Circle { .. } | Ent::Ellipse { .. } => {}
             }
         }
         p
@@ -1178,6 +1299,82 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
 
 /// Is a point inside the closed outline (lines and arcs)? Even-odd on a polygon that
 /// follows the arcs closely.
+/// An outline's closed loops: the indices of each loop's pieces, and whether it bounds
+/// material from outside (not a hole in another loop).
+fn loops_of(ents: &[Ent]) -> Vec<(Vec<usize>, bool)> {
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-4;
+    let mut l: Vec<usize> = (0..ents.len()).collect();
+    fn find(l: &[usize], mut i: usize) -> usize {
+        while l[i] != i {
+            i = l[i];
+        }
+        i
+    }
+    for i in 0..ents.len() {
+        for j in i + 1..ents.len() {
+            if let (Some((a, b)), Some((c, e))) = (ends_of(&ents[i]), ends_of(&ents[j])) {
+                if near(a, c) || near(a, e) || near(b, c) || near(b, e) {
+                    let (x, y) = (find(&l, i), find(&l, j));
+                    l[x] = y;
+                }
+            }
+        }
+    }
+    let mut roots: Vec<usize> = (0..ents.len()).map(|i| find(&l, i)).collect();
+    roots.sort();
+    roots.dedup();
+    roots
+        .iter()
+        .map(|&r| {
+            let mine: Vec<usize> = (0..ents.len()).filter(|&i| find(&l, i) == r).collect();
+            let others: Vec<Ent> = (0..ents.len()).filter(|&j| find(&l, j) != r).map(|j| ents[j].clone()).collect();
+            // (a few points round the loop, each nudged by an odd amount, so that no ray runs
+            // along another loop's edge or through its corner: the most of them decide)
+            let pts: Vec<[f64; 2]> = mine
+                .iter()
+                .take(3)
+                .map(|&i| match &ents[i] {
+                    Ent::Line(a, b) => [(a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0],
+                    Ent::Arc { m, .. } => *m,
+                    Ent::Circle { c, r } => [c[0] + r * 0.6, c[1] + r * 0.8],
+                    Ent::Ellipse { c, u, rb } => {
+                        let l = u[0].hypot(u[1]);
+                        [c[0] + u[0] * 0.6 - u[1] / l * rb * 0.8, c[1] + u[1] * 0.6 + u[0] / l * rb * 0.8]
+                    }
+                })
+                .map(|p| [p[0] + 1.37e-6, p[1] + 2.91e-6])
+                .collect();
+            let ins = pts.iter().filter(|p| inside(&others, **p)).count();
+            let outer = 2 * ins < pts.len();
+            if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                eprintln!("  loop of {} pieces at {:?}: {} of {} points inside the others", mine.len(), pts.first(), ins, pts.len());
+            }
+            (mine, outer)
+        })
+        .collect()
+}
+
+/// How many separate pieces an outline makes: its closed loops that aren't holes in another.
+fn pieces(ents: &[Ent]) -> usize {
+    loops_of(ents).iter().filter(|l| l.1).count()
+}
+
+/// The draft of each loop of a sloped layer, in degrees as SolidCraft's taper reads it for
+/// that loop's own region (positive: larger at the far end along d): the outer loops'
+/// material, the holes' cut.
+fn loop_tapers(ents: &[Ent], nd: &[f64]) -> Result<Vec<(Vec<usize>, bool, f64)>, String> {
+    let mut out = Vec::new();
+    for (idx, outer) in loops_of(ents) {
+        let v = nd[idx[0]];
+        if idx.iter().any(|&i| (nd[i] - v).abs() > 1e-4) {
+            return Err("a plate layer whose walls slope at different angles".into());
+        }
+        let sgn = if outer { -1.0 } else { 1.0 };
+        out.push((idx, outer, (sgn * v).clamp(-1.0, 1.0).asin().to_degrees()));
+    }
+    Ok(out)
+}
+
 fn inside(ents: &[Ent], p: [f64; 2]) -> bool {
     let mut segs: Vec<([f64; 2], [f64; 2])> = Vec::new();
     for e in ents {
@@ -1209,6 +1406,15 @@ fn inside(ents: &[Ent], p: [f64; 2]) -> bool {
                     prev = q;
                 }
             }
+            Ent::Ellipse { c, u, rb } => {
+                let l = u[0].hypot(u[1]);
+                let v = [-u[1] / l * rb, u[0] / l * rb];
+                let at = |t: f64| [c[0] + u[0] * t.cos() + v[0] * t.sin(), c[1] + u[1] * t.cos() + v[1] * t.sin()];
+                let steps = 64;
+                for k in 0..steps {
+                    segs.push((at(2.0 * PI * k as f64 / steps as f64), at(2.0 * PI * (k + 1) as f64 / steps as f64)));
+                }
+            }
             Ent::Circle { c, r } => {
                 let steps = 32;
                 for k in 0..steps {
@@ -1231,6 +1437,15 @@ fn inside(ents: &[Ent], p: [f64; 2]) -> bool {
     inside
 }
 
+/// A sketch dimension's value: to 0.0001 mm, so an inch design's sizes read as they were
+/// drawn (Fusion keeps 1 in as 2.5400000810 cm).
+pub(crate) fn r4(v: f64) -> f64 {
+    // (only float noise: a value 0.000002 mm or less from 0.0001 mm steps. Rounding further moves
+    // a feature off the line it was on, and a hole 0.00001 to 0.00002 mm off the plane through a tube's axis
+    // and seam is a cut SolidCraft's kernel refuses, as a flywheel's set-screw hole showed)
+    let q = (v * 1e4).round() / 1e4;
+    if (v - q).abs() <= 2e-6 { q } else { r6(v) }
+}
 pub(crate) fn r6(v: f64) -> f64 {
     (v * 1e6).round() / 1e6
 }
@@ -1239,6 +1454,170 @@ pub(crate) fn p3(v: V3) -> Value {
 }
 pub(crate) fn p2j(v: [f64; 2]) -> Value {
     json!([r6(v[0]), r6(v[1])])
+}
+
+/// Round bosses through a plate's layers, as columns. A circle that is a whole loop in some
+/// layers (a ring) and part of a bigger outline in the layers between (a rod's rounded end)
+/// would be built as cylinder faces of one radius from separate extrudes, stacked, which
+/// SolidCraft's kernel merges badly where edges come near a seam (a connecting rod's rings
+/// failed so). Instead: the boss and its bore are one extrude over all those layers; the rings
+/// leave their layers; in the outlines between, the stretch along the boss runs inside it (at a
+/// radius between the bore and the boss) and the bore is drawn wider, so nothing those layers
+/// make lies on the column's faces. The layers' outlines that come back, and the columns
+/// (start, end, centre, radius, bore radii).
+fn plate_columns(slabs: &[(f64, f64, Vec<Ent>, Vec<f64>)]) -> (Vec<(f64, f64, Vec<Ent>, Vec<f64>)>, Vec<(f64, f64, [f64; 2], f64, Vec<f64>)>) {
+    let mut out: Vec<(f64, f64, Vec<Ent>, Vec<f64>)> = slabs.to_vec();
+    let mut cols = Vec::new();
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-4;
+    // candidates: circles that are a whole outer loop in some layer
+    let mut cands: Vec<([f64; 2], f64)> = Vec::new();
+    for sl in slabs {
+        for (idx, outer) in loops_of(&sl.2) {
+            if let (true, [i]) = (outer, idx.as_slice()) {
+                if let Ent::Circle { c, r } = sl.2[*i] {
+                    if !cands.iter().any(|(c2, r2)| near(c, *c2) && (r - r2).abs() < 1e-4) {
+                        cands.push((c, r));
+                    }
+                }
+            }
+        }
+    }
+    let on_c = |e: &Ent, c: [f64; 2], r: f64| match e {
+        Ent::Arc { s, e, m } => circle3(*s, *m, *e).map(|(cc, rr)| near(cc, c) && (rr - r).abs() < 1e-4).unwrap_or(false),
+        _ => false,
+    };
+    for (c, r) in cands {
+        // each layer: 1 the circle whole, 2 arcs of it in a bigger outline, 0 neither
+        let kind = |ents: &Vec<Ent>| -> u8 {
+            if ents.iter().any(|e| matches!(e, Ent::Circle { c: c2, r: r2 } if near(*c2, c) && (r2 - r).abs() < 1e-4)) {
+                1
+            } else if ents.iter().any(|e| on_c(e, c, r))
+                // (and an outline that reaches outside it, as a rod's neck does: a round with a
+                // flat on it lies all within the circle and is a layer as it is)
+                && ents.iter().any(|e| {
+                    let far = |p: [f64; 2]| (p[0] - c[0]).hypot(p[1] - c[1]) > r + 1e-3;
+                    match e {
+                        Ent::Line(a, b) => far(*a) || far(*b),
+                        Ent::Arc { s, e, m } => far(*s) || far(*e) || far(*m),
+                        Ent::Circle { c: c2, r: r2 } => (c2[0] - c[0]).hypot(c2[1] - c[1]) + r2 > r + 1e-3,
+                        Ent::Ellipse { .. } => true,
+                    }
+                })
+            {
+                2
+            } else {
+                0
+            }
+        };
+        let kinds: Vec<u8> = out.iter().map(|s| kind(&s.2)).collect();
+        // the bores: concentric circles inside it
+        let bores = |ents: &Vec<Ent>| -> Vec<f64> {
+            let mut v: Vec<f64> = ents.iter().filter_map(|e| match e {
+                Ent::Circle { c: c2, r: r2 } if near(*c2, c) && *r2 < r - 1e-4 => Some(*r2),
+                _ => None,
+            }).collect();
+            v.sort_by(|a, b| a.total_cmp(b));
+            v
+        };
+        // runs of adjacent layers holding it, with both kinds in them
+        let mut k = 0;
+        while k < out.len() {
+            if kinds[k] == 0 {
+                k += 1;
+                continue;
+            }
+            let mut j = k;
+            while j + 1 < out.len() && kinds[j + 1] != 0 && (out[j].1 - out[j + 1].0).abs() < 1e-6 {
+                j += 1;
+            }
+            let run = k..=j;
+            k = j + 1;
+            if !run.clone().any(|i| kinds[i] == 1) || !run.clone().any(|i| kinds[i] == 2) {
+                continue;
+            }
+            // (one bore at most, the same in every layer)
+            let b0 = bores(&out[*run.start()].2);
+            if b0.len() > 1 || run.clone().any(|i| bores(&out[i].2).len() != b0.len() || bores(&out[i].2).iter().zip(&b0).any(|(a, b)| (a - b).abs() > 1e-4)) {
+                continue;
+            }
+            let rh = b0.first().copied().unwrap_or(0.0);
+            let rin = (r + rh) / 2.0;
+            let rh2 = if b0.is_empty() { 0.0 } else { (rh + rin) / 2.0 };
+            let at = |p: [f64; 2], rad: f64| -> [f64; 2] {
+                let (dx, dy) = (p[0] - c[0], p[1] - c[1]);
+                let l = dx.hypot(dy);
+                [c[0] + dx / l * rad, c[1] + dy / l * rad]
+            };
+            for i in run.clone() {
+                let ents = std::mem::take(&mut out[i].2);
+                // A stretch along the boss that goes more than half way round is cut short by
+                // the chord between its ends, when that stays clear of the bore: the layer then
+                // keeps away from the bore altogether, and a chord is fixed by its two ends.
+                // Otherwise it runs round inside the boss at a radius between the two, and the
+                // bore is drawn wider.
+                let sweep = |s: [f64; 2], m: [f64; 2], e: [f64; 2]| {
+                    let (a0, am, a1) = (angle(c, s), angle(c, m), angle(c, e));
+                    let ccw = (am - a0).rem_euclid(2.0 * PI) < (a1 - a0).rem_euclid(2.0 * PI);
+                    if ccw { (a1 - a0).rem_euclid(2.0 * PI) } else { (a0 - a1).rem_euclid(2.0 * PI) }
+                };
+                let chord = kinds[i] == 2
+                    && ents.iter().filter(|e| on_c(e, c, r)).all(|e| match e {
+                        Ent::Arc { s, e, m } => {
+                            let sw = sweep(*s, *m, *e);
+                            sw > PI + 0.05 && -r * (sw / 2.0).cos() > rh + 0.1 * (r - rh)
+                        }
+                        _ => false,
+                    });
+                let mut new: Vec<Ent> = Vec::new();
+                for e in ents {
+                    let concentric = matches!(&e, Ent::Circle { c: c2, .. } if near(*c2, c));
+                    if kinds[i] == 1 && concentric {
+                        continue; // the ring and its bore: the column's
+                    }
+                    if kinds[i] == 2 {
+                        if let Ent::Circle { c: c2, r: r2 } = &e {
+                            if near(*c2, c) && *r2 < r - 1e-4 {
+                                if !chord {
+                                    new.push(Ent::Circle { c: *c2, r: rh2 }); // the bore, wider
+                                }
+                                continue;
+                            }
+                        }
+                        if on_c(&e, c, r) {
+                            if let Ent::Arc { s, e: en, m } = e {
+                                if chord {
+                                    new.push(Ent::Line(s, en));
+                                    continue;
+                                }
+                                let (si, ei) = (at(s, rin), at(en, rin));
+                                new.push(Ent::Line(s, si));
+                                new.push(Ent::Arc { s: si, e: ei, m: at(m, rin) });
+                                new.push(Ent::Line(ei, en));
+                                continue;
+                            }
+                        }
+                    }
+                    new.push(e);
+                }
+                out[i].3 = vec![0.0; new.len()];
+                out[i].2 = new;
+            }
+            cols.push((out[*run.start()].0, out[*run.end()].1, c, r, b0));
+        }
+    }
+    (out, cols)
+}
+
+/// Ends a sketch drawn from plain geometry: SolidCraft works out its constraints (points that
+/// meet, tangent arcs, horizontal and vertical lines and so on) and dimensions it until nothing
+/// is left free, so the sketch is fully constrained and editable by its dimensions.
+fn finish_sketch(c: &mut Vec<Value>, constrained: bool) {
+    if constrained {
+        // (only what holds exactly: SolidCraft's default 0.01 mm and 1 degree would pull a round
+        // that nearly meets a line onto it, and the part off the original)
+        c.push(json!({"command": "sketch.auto_constrain", "params": {"tolerance": 0.0001, "angle_tolerance": 0.01}}));
+    }
+    c.push(json!({"command": "sketch.finish", "params": {}}));
 }
 
 pub(crate) fn push_ents(c: &mut Vec<Value>, ents: &[Ent]) {
@@ -1258,49 +1637,119 @@ pub(crate) fn push_ents(c: &mut Vec<Value>, ents: &[Ent]) {
                 }
             }
             Ent::Circle { c, r } => json!({"command": "sketch.circle.center", "params": {"center": p2j(*c), "radius": r6(*r)}}),
+            Ent::Ellipse { c, u, rb } => json!({"command": "sketch.ellipse", "params": {"center": p2j(*c), "major": p2j([c[0] + u[0], c[1] + u[1]]), "minor_radius": r6(*rb), "axes": true}}),
         });
     }
 }
 
 /// The plan as a solidcraft-cli script.
 pub fn script(plan: &Plan, body: &str) -> Value {
+    script_with(plan, body, true)
+}
+
+/// The plan as a script: `constrained`, every sketch fully constrained (dimensioned shapes, or
+/// SolidCraft's auto-constrain), the block and the holes as sketches extruded; otherwise the
+/// plain way (a box, cylinder cuts, sketches of bare geometry), for a part whose constrained
+/// script SolidCraft's kernel can't build.
+pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
     let mut c: Vec<Value> = Vec::new();
     match &plan.stock {
-        Stock::Box { min, max, e } if e[0][0] == 1.0 && e[1][1] == 1.0 && e[2][2] == 1.0 => c.push(json!({"command": "solid.box", "params": {
-            "corner": p3(*min), "length": r6(max[0]-min[0]), "width": r6(max[1]-min[1]), "height": r6(max[2]-min[2]),
-            "operation": "new", "name": "Stock", "body_name": body}})),
-        Stock::Box { min, max, e } => {
-            // a block at an angle: its end drawn on a plane along its edges, extruded
+        Stock::Box { min, max, e } if !constrained => {
             c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(from_frame(e, *min)), "x_dir": p3(e[0]), "y_dir": p3(e[1])}, "name": "Stock outline"}}));
             c.push(json!({"command": "sketch.rectangle.two_point", "params": {"p0": [0.0, 0.0], "p1": [r6(max[0]-min[0]), r6(max[1]-min[1])]}}));
+            c.push(json!({"command": "sketch.finish", "params": {}}));
+            c.push(json!({"command": "solid.extrude", "params": {"distance": r6(max[2]-min[2]), "operation": "new", "name": "Stock", "body_name": body}}));
+        }
+        Stock::Box { min, max, e } => {
+            // the block's end drawn on its bottom face (a plane along its edges, through the
+            // point under the world's origin), sized and placed by dimensions, and extruded
+            c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(mul(e[2], min[2])), "x_dir": p3(e[0]), "y_dir": p3(e[1])}, "name": "Stock outline"}}));
+            c.push(json!({"command": "sketch.draw.dimensioned", "params": {"command": "sketch.rectangle.two_point",
+                "params": {"p0": [r4(min[0]), r4(min[1])], "p1": [r4(max[0]), r4(max[1])]}, "as_drawn": true, "locate": true}}));
             c.push(json!({"command": "sketch.finish", "params": {}}));
             c.push(json!({"command": "solid.extrude", "params": {"distance": r6(max[2]-min[2]), "operation": "new", "name": "Stock", "body_name": body}}));
         }
         Stock::Turned { f, d, u, ents, prisms, .. } => {
             c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(*f), "x_dir": p3(*d), "y_dir": p3(*u)}, "name": "Turned profile"}}));
             push_ents(&mut c, ents);
-            c.push(json!({"command": "sketch.finish", "params": {}}));
+            finish_sketch(&mut c, constrained);
             c.push(json!({"command": "solid.revolve", "params": {"axis": {"origin": p3(*f), "dir": p3(*d)}, "operation": "new",
                 "name": "Turned stock", "body_name": body}}));
             let w = cross(*d, *u);
             for p in prisms {
                 c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(add(*f, mul(*d, p.t0))), "x_dir": p3(*u), "y_dir": p3(w)}, "name": format!("{} outline", p.name)}}));
                 push_ents(&mut c, &p.ents);
-                c.push(json!({"command": "sketch.finish", "params": {}}));
+                finish_sketch(&mut c, constrained);
                 c.push(json!({"command": "solid.extrude", "params": {"distance": r6(p.t1 - p.t0), "operation": "cut", "targets": [body], "name": p.name}}));
             }
         }
         Stock::Plate { .. } => {} // below
     }
-    if let Stock::Plate { d, u, slabs } = &plan.stock {
+    if let Stock::Plate { d, u, slabs: plate_slabs } = &plan.stock {
         let w = cross(*d, *u);
-        for (k, (t0, t1, ents)) in slabs.iter().enumerate() {
+        // (round bosses that run through several layers, a whole circle in some and part of a
+        // bigger outline in others, are built as columns: see plate_columns)
+        let straight = plate_slabs.iter().all(|s| s.3.iter().all(|v| v.abs() < 1e-9));
+        let (work, columns) = if straight { plate_columns(plate_slabs) } else { (plate_slabs.clone(), Vec::new()) };
+        let slabs = &work;
+        // (the body starts from a layer in one piece: a layer of separate pieces, which only
+        // the layers next to it join, would make a body of each)
+        let live: Vec<usize> = (0..slabs.len()).filter(|&k| !slabs[k].2.is_empty()).collect();
+        let first = live.iter().copied().find(|&k| pieces(&slabs[k].2) == 1).or(live.first().copied());
+        let mut order: Vec<usize> = first.into_iter().collect();
+        order.extend(live.iter().copied().filter(|&k| Some(k) != first));
+        let mut made = !order.is_empty();
+        for (n, &k) in order.iter().enumerate() {
+            let (t0, t1, ents, nd) = &slabs[k];
+            if nd.iter().any(|v| v.abs() > 1e-9) {
+                let name = if slabs.len() == 1 { "Plate".to_string() } else { format!("Layer {}", k + 1) };
+                let m = (t0 + t1) / 2.0;
+                let loops = loop_tapers(ents, nd).unwrap_or_default();
+                // the material first (each slope its own extrude), then the holes
+                let mut first_new = n == 0;
+                for want_outer in [true, false] {
+                    let mut tapers: Vec<f64> = Vec::new();
+                    for l in loops.iter().filter(|l| l.1 == want_outer) {
+                        if !tapers.iter().any(|t| (t - l.2).abs() < 1e-6) {
+                            tapers.push(l.2);
+                        }
+                    }
+                    for (j, tp) in tapers.iter().enumerate() {
+                        let part = if want_outer { "" } else { " recess" };
+                        let nm = if tapers.len() > 1 { format!("{name}{part} {}", j + 1) } else { format!("{name}{part}") };
+                        c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(mul(*d, m)), "x_dir": p3(*u), "y_dir": p3(w)}, "name": format!("{nm} outline")}}));
+                        let mine: Vec<Ent> = loops.iter().filter(|l| l.1 == want_outer && (l.2 - tp).abs() < 1e-6).flat_map(|l| l.0.iter().map(|&i| ents[i].clone())).collect();
+                        push_ents(&mut c, &mine);
+                        finish_sketch(&mut c, constrained);
+                        let mut p = json!({"distance": r6(t1 - m), "distance2": r6(m - t0), "name": nm});
+                        if tp.abs() > 1e-9 {
+                            p["taper"] = json!(r6(*tp));
+                            p["taper2"] = json!(r6(-*tp));
+                            // (each wall goes on as itself: a line's plane, an arc's cone)
+                            p["corner"] = json!("preserve_curvature");
+                        }
+                        if !want_outer {
+                            p["operation"] = json!("cut");
+                            p["targets"] = json!([body]);
+                        } else if first_new {
+                            p["operation"] = json!("new");
+                            p["body_name"] = json!(body);
+                            first_new = false;
+                        } else {
+                            p["operation"] = json!("join");
+                            p["targets"] = json!([body]);
+                        }
+                        c.push(json!({"command": "solid.extrude", "params": p}));
+                    }
+                }
+                continue;
+            }
             let name = if slabs.len() == 1 { "Plate".to_string() } else { format!("Layer {}", k + 1) };
             c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(mul(*d, *t0)), "x_dir": p3(*u), "y_dir": p3(w)}, "name": format!("{name} outline")}}));
             push_ents(&mut c, ents);
-            c.push(json!({"command": "sketch.finish", "params": {}}));
+            finish_sketch(&mut c, constrained);
             let mut p = json!({"distance": r6(t1 - t0), "name": name});
-            if k == 0 {
+            if n == 0 {
                 p["operation"] = json!("new");
                 p["body_name"] = json!(body);
             } else {
@@ -1309,22 +1758,102 @@ pub fn script(plan: &Plan, body: &str) -> Value {
             }
             c.push(json!({"command": "solid.extrude", "params": p}));
         }
+        for (k, (t0, t1, cc, rr, holes)) in columns.iter().enumerate() {
+            let name = format!("Column {} \u{2300}{:.3}", k + 1, 2.0 * rr);
+            c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(mul(*d, *t0)), "x_dir": p3(*u), "y_dir": p3(w)}, "name": format!("{name} sketch")}}));
+            let mut ents = vec![Ent::Circle { c: *cc, r: *rr }];
+            ents.extend(holes.iter().map(|&r| Ent::Circle { c: *cc, r }));
+            push_ents(&mut c, &ents);
+            finish_sketch(&mut c, constrained);
+            let mut p = json!({"distance": r6(t1 - t0), "name": name});
+            if made {
+                p["operation"] = json!("join");
+                p["targets"] = json!([body]);
+            } else {
+                p["operation"] = json!("new");
+                p["body_name"] = json!(body);
+                made = true;
+            }
+            c.push(json!({"command": "solid.extrude", "params": p}));
+        }
+    }
+    for (k, (start, dir, r, len)) in plan.bosses.iter().enumerate() {
+        let name = format!("Boss {} \u{2300}{:.3}", k + 1, 2.0 * r);
+        if constrained {
+            let hh = if dir[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let x = unit(sub(hh, mul(*dir, dot(hh, *dir))));
+            let y = cross(*dir, x);
+            let o = mul(*dir, dot(*start, *dir));
+            let q = sub(*start, o);
+            c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(o), "x_dir": p3(x), "y_dir": p3(y)}, "name": format!("{name} sketch")}}));
+            c.push(json!({"command": "sketch.draw.dimensioned", "params": {"command": "sketch.circle.center",
+                "params": {"center": [r4(dot(q, x)), r4(dot(q, y))], "radius": r4(*r)}, "as_drawn": true, "locate": true}}));
+            c.push(json!({"command": "sketch.finish", "params": {}}));
+            c.push(json!({"command": "solid.extrude", "params": {"distance": r6(*len), "operation": "join", "targets": [body], "name": name}}));
+        } else {
+            c.push(json!({"command": "solid.cylinder", "params": {"radius": r6(*r), "height": r6(*len), "base": p3(*start), "axis": p3(*dir),
+                "operation": "join", "targets": [body], "name": name}}));
+        }
     }
     for (k, p) in plan.pockets.iter().enumerate() {
         let name = format!("{} {}", if p.boss { "Boss cut" } else { "Pocket" }, k + 1);
         c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(p.origin), "x_dir": p3(p.x), "y_dir": p3(p.y)}, "name": name}}));
         push_ents(&mut c, &p.ents);
-        c.push(json!({"command": "sketch.finish", "params": {}}));
+        finish_sketch(&mut c, constrained);
         c.push(json!({"command": "solid.extrude", "params": {"distance": r6(p.depth), "direction": "negative", "operation": "cut",
             "targets": [body], "name": name}}));
     }
+    // Holes alike (size, thread, direction, the plane they start on, depth) are drawn as circles
+    // on one sketch, each sized and placed by dimensions, and cut together.
+    let mut groups: Vec<Vec<usize>> = Vec::new();
     for (k, h) in plan.holes.iter().enumerate() {
-        let mut name = format!("Hole {} \u{2300}{:.3}", k + 1, 2.0 * h.r);
+        let alike = |g: &Vec<usize>| {
+            let o = &plan.holes[g[0]];
+            (o.r - h.r).abs() < 1e-6 && o.thread == h.thread && norm(sub(o.dir, h.dir)) < 1e-9
+                && (dot(o.start, o.dir) - dot(h.start, h.dir)).abs() < 1e-6 && (o.len - h.len).abs() < 1e-6
+        };
+        match groups.iter_mut().find(|g| alike(g)) {
+            Some(g) => g.push(k),
+            None => groups.push(vec![k]),
+        }
+    }
+    if !constrained {
+        groups = (0..plan.holes.len()).map(|k| vec![k]).collect();
+    }
+    let mut n = 0;
+    for g in &groups {
+        if !constrained {
+            let h = &plan.holes[g[0]];
+            let mut name = format!("Hole {} \u{2300}{:.3}", n + 1, 2.0 * h.r);
+            if let Some(t) = &h.thread {
+                name.push_str(&format!(" ({t} tap drill)"));
+            }
+            n += 1;
+            c.push(json!({"command": "solid.cylinder", "params": {"radius": r6(h.r), "height": r6(h.len), "base": p3(h.start), "axis": p3(h.dir),
+                "operation": "cut", "targets": [body], "name": name}}));
+            continue;
+        }
+        let h = &plan.holes[g[0]];
+        let label = if g.len() == 1 { format!("Hole {}", n + 1) } else { format!("Holes {}-{}", n + 1, n + g.len()) };
+        n += g.len();
+        let mut name = format!("{label} \u{2300}{:.3}", 2.0 * h.r);
         if let Some(t) = &h.thread {
             name.push_str(&format!(" ({t} tap drill)"));
         }
-        c.push(json!({"command": "solid.cylinder", "params": {"radius": r6(h.r), "height": r6(h.len), "base": p3(h.start), "axis": p3(h.dir),
-            "operation": "cut", "targets": [body], "name": name}}));
+        // the sketch faces along the holes, through the point of their start plane nearest the origin
+        let d = h.dir;
+        let hh = if d[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let x = unit(sub(hh, mul(d, dot(hh, d))));
+        let y = cross(d, x);
+        let o = mul(d, dot(h.start, d));
+        c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(o), "x_dir": p3(x), "y_dir": p3(y)}, "name": format!("{name} sketch")}}));
+        for &k in g {
+            let q = sub(plan.holes[k].start, o);
+            c.push(json!({"command": "sketch.draw.dimensioned", "params": {"command": "sketch.circle.center",
+                "params": {"center": [r4(dot(q, x)), r4(dot(q, y))], "radius": r4(h.r)}, "as_drawn": true, "locate": true}}));
+        }
+        c.push(json!({"command": "sketch.finish", "params": {}}));
+        c.push(json!({"command": "solid.extrude", "params": {"distance": r6(h.len), "operation": "cut", "targets": [body], "name": name}}));
     }
     let mut radii: Vec<f64> = Vec::new();
     for f in &plan.fillets {
@@ -1371,7 +1900,7 @@ pub fn script(plan: &Plan, body: &str) -> Value {
         let m = sz * 3.0;
         c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(*at), "x_dir": p3(x), "y_dir": p3(y)}, "name": format!("Corner {} outline", k + 1)}}));
         c.push(json!({"command": "sketch.rectangle.two_point", "params": {"p0": [r6(-m), r6(-m)], "p1": [r6(m), r6(m)]}}));
-        c.push(json!({"command": "sketch.finish", "params": {}}));
+        finish_sketch(&mut c, constrained);
         c.push(json!({"command": "solid.extrude", "params": {"distance": r6(m), "operation": "cut", "targets": [body], "name": format!("Corner {}", k + 1)}}));
     }
     json!({ "commands": c })
@@ -1388,6 +1917,12 @@ fn near_outline(ents: &[Ent], p: [f64; 2]) -> bool {
     ents.iter().any(|e| match e {
         Ent::Line(a, b) => seg(*a, *b) < 1e-4,
         Ent::Circle { c, r } => ((p[0] - c[0]).hypot(p[1] - c[1]) - r).abs() < 1e-4,
+        Ent::Ellipse { c, u, rb } => {
+            let l = u[0].hypot(u[1]);
+            let (dx, dy) = (p[0] - c[0], p[1] - c[1]);
+            let (s, t) = ((dx * u[0] + dy * u[1]) / (l * l), (-dx * u[1] + dy * u[0]) / (l * rb));
+            (s * s + t * t - 1.0).abs() < 1e-4
+        }
         Ent::Arc { s, e, m } => match circle3(*s, *m, *e) {
             Some((c, r)) => {
                 ((p[0] - c[0]).hypot(p[1] - c[1]) - r).abs() < 1e-4
@@ -1416,7 +1951,7 @@ fn close(mut ents: Vec<Ent>, what: &str) -> Result<Vec<Ent>, String> {
         match e {
             Ent::Line(a, b) => ends.extend([*a, *b]),
             Ent::Arc { s, e, .. } => ends.extend([*s, *e]),
-            Ent::Circle { .. } => {}
+            Ent::Circle { .. } | Ent::Ellipse { .. } => {}
         }
     }
     // each end meets its nearest other end (not its own entity's), and that one it
@@ -1443,7 +1978,7 @@ fn close(mut ents: Vec<Ent>, what: &str) -> Result<Vec<Ent>, String> {
                 *e = snapped[k + 1];
                 k += 2;
             }
-            Ent::Circle { .. } => {}
+            Ent::Circle { .. } | Ent::Ellipse { .. } => {}
         }
     }
     Ok(ents)
@@ -1476,7 +2011,7 @@ fn ends_of(e: &Ent) -> Option<([f64; 2], [f64; 2])> {
     match e {
         Ent::Line(a, b) => Some((*a, *b)),
         Ent::Arc { s, e, .. } => Some((*s, *e)),
-        Ent::Circle { .. } => None,
+        Ent::Circle { .. } | Ent::Ellipse { .. } => None,
     }
 }
 
@@ -1552,6 +2087,9 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
         [dot(v, u), dot(v, w)]
     };
     let on_axis = |c: V3| main.dist(c) < TOL;
+    if b.faces.iter().any(|f| matches!(f.surf, Surf::Ellip { .. })) {
+        return Err("an elliptic face (not turned)".into());
+    }
 
     // Flat faces along the axis: the sides of a prism, or flats.
     let mut flats: Vec<Flat> = Vec::new();
@@ -2076,7 +2614,7 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
                     }
                 }
             }
-            Ent::Circle { .. } => {}
+            Ent::Circle { .. } | Ent::Ellipse { .. } => {}
         }
     }
     ents.retain(|e| match e {
@@ -2308,7 +2846,41 @@ fn plate_dirs(b: &Brep) -> Vec<V3> {
 /// A plate along d: every face square to d (its levels) or running along it (the walls of
 /// its outline: flat, or round about an axis along d). A bore with a modelled thread is
 /// left to the holes. Rounded and chamfered edges (`skip`) are made afterwards.
-fn plate_on(b: &Brep, d: V3, skip: &[usize]) -> Result<(Stock, Vec<usize>), String> {
+/// Round bosses standing out of a plate's side, across the plate's direction d: an outside
+/// cylinder all the way round, square to d, its end a flat disc, standing on a flat face square
+/// to its axis. (start, axis out of the face, radius, length, its faces: cylinder and end)
+fn cross_bosses(b: &Brep, d: V3) -> Vec<(V3, V3, f64, f64, Vec<usize>)> {
+    let mut out = Vec::new();
+    for (i, f) in b.faces.iter().enumerate() {
+        let Surf::Cyl { o, a, r } = f.surf else { continue };
+        if f.reversed || dot(a, d).abs() > ANG || f.sweep < 2.0 * PI - 0.05 {
+            continue;
+        }
+        let line = Line::of(o, a);
+        // its flat neighbours square to the axis: the end (a disc of its radius) and the face it stands on
+        let mut end: Option<(usize, f64)> = None;
+        let mut base: Option<f64> = None;
+        for &j in &f.neighbours {
+            let Some((po, n)) = b.faces[j].plane_normal() else { continue };
+            if dot(n, a).abs() < 1.0 - ANG {
+                continue;
+            }
+            let disc = (b.faces[j].area - PI * r * r).abs() < 0.01 * PI * r * r && b.faces[j].neighbours.len() == 1;
+            if disc {
+                end = Some((j, line.t(po)));
+            } else {
+                base = Some(line.t(po));
+            }
+        }
+        let (Some((j, te)), Some(tb)) = (end, base) else { continue };
+        let dir = if te > tb { line.d } else { mul(line.d, -1.0) };
+        let start = add(line.f, mul(line.d, tb));
+        out.push((start, dir, r, (te - tb).abs(), vec![i, j]));
+    }
+    out
+}
+
+fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, Vec<usize>), String> {
     let h = if d[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
     let u = unit(sub(h, mul(d, dot(h, d))));
     let w = cross(d, u);
@@ -2316,15 +2888,20 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize]) -> Result<(Stock, Vec<usize>), Stri
     let threads: Vec<V3> = b.faces.iter().filter(|f| matches!(f.surf, Surf::Other(_))).map(|f| f.centre()).collect();
     let mut levels: Vec<f64> = Vec::new();
     let mut walls: Vec<usize> = Vec::new();
-    let mut used: Vec<usize> = Vec::new();
+    let mut used: Vec<usize> = apart.to_vec();
     for (i, f) in b.faces.iter().enumerate() {
+        if apart.contains(&i) {
+            continue;
+        }
         // (a rounded end tangent to both sides of a lever looks like a rounded edge, but
         // along d it is the outline's)
         // (nor is a narrow facet of a faceted curve in the outline, which the edge breaks
         // can take for a small chamfer: any face running along d is the outline's)
+        // (a sloped face already taken as a chamfer, round or break isn't a wall)
         let along = match f.surf {
             Surf::Cyl { a, .. } => dot(a, d).abs() > 1.0 - ANG,
-            Surf::Plane { n, .. } => dot(n, d).abs() < ANG,
+            Surf::Plane { n, .. } => dot(n, d).abs() < ANG || (dot(n, d).abs() < DRAFT && !skip.contains(&i)),
+            Surf::Cone { a, half, .. } => dot(a, d).abs() > 1.0 - ANG && half.abs() < DRAFT_ANG && !skip.contains(&i),
             _ => false,
         };
         // (nor the end of a shallow flat across the plate, small as an edge break, where it
@@ -2342,7 +2919,11 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize]) -> Result<(Stock, Vec<usize>), Stri
                 }
                 used.push(i);
             }
-            Surf::Plane { n, .. } if dot(n, d).abs() < ANG => walls.push(i),
+            Surf::Plane { n, .. } if dot(n, d).abs() < DRAFT => walls.push(i),
+            // an elliptic wall: a whole ellipse
+            Surf::Ellip { a, .. } if dot(a, d).abs() > 1.0 - ANG => walls.push(i),
+            // a sloped round wall (a drafted corner)
+            Surf::Cone { a, half, .. } if dot(a, d).abs() > 1.0 - ANG && half.abs() < DRAFT_ANG => walls.push(i),
             Surf::Cyl { o, a, r } if dot(a, d).abs() > 1.0 - ANG => {
                 // a tapped bore: the holes take it, with its thread
                 let l = Line::of(o, a);
@@ -2363,6 +2944,24 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize]) -> Result<(Stock, Vec<usize>), Stri
             }
         }
     }
+    // a sloped wall starts or ends a layer, flat face there or not (a wall straight up to a
+    // height and drafted above it)
+    for &i in &walls {
+        let f = &b.faces[i];
+        let sloped = match f.surf {
+            Surf::Plane { n, .. } => dot(n, d).abs() >= ANG,
+            Surf::Cone { .. } => true,
+            _ => false,
+        };
+        if sloped {
+            let ts: Vec<f64> = f.verts.iter().map(|p| dot(*p, d)).collect();
+            for t in [ts.iter().copied().fold(f64::INFINITY, f64::min), ts.iter().copied().fold(f64::NEG_INFINITY, f64::max)] {
+                if t.is_finite() && !levels.iter().any(|l| (l - t).abs() < TOL) {
+                    levels.push(t);
+                }
+            }
+        }
+    }
     if levels.len() < 2 || walls.is_empty() {
         return Err("not a plate".into());
     }
@@ -2370,7 +2969,7 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize]) -> Result<(Stock, Vec<usize>), Stri
     let span = |i: usize| {
         let f = &b.faces[i];
         // a round wall's own length along its axis (its corners may all be at one end)
-        if let Surf::Cyl { o, a, .. } = f.surf {
+        if let Surf::Cyl { o, a, .. } | Surf::Cone { o, a, .. } = f.surf {
             if f.ax.0.is_finite() && f.ax.1.is_finite() {
                 let (t0, t1) = (dot(add(o, mul(a, f.ax.0)), d), dot(add(o, mul(a, f.ax.1)), d));
                 return (t0.min(t1), t0.max(t1));
@@ -2379,11 +2978,12 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize]) -> Result<(Stock, Vec<usize>), Stri
         let ts: Vec<f64> = f.verts.iter().map(|p| dot(*p, d)).collect();
         (ts.iter().copied().fold(f64::INFINITY, f64::min), ts.iter().copied().fold(f64::NEG_INFINITY, f64::max))
     };
-    let mut slabs: Vec<(f64, f64, Vec<Ent>)> = Vec::new();
+    let mut slabs: Vec<(f64, f64, Vec<Ent>, Vec<f64>)> = Vec::new();
     for k in 0..levels.len() - 1 {
         let (ta, tb) = (levels[k], levels[k + 1]);
         let mid = (ta + tb) / 2.0;
         let mut ents: Vec<Ent> = Vec::new();
+        let mut nds: Vec<f64> = Vec::new();
         for &i in &walls {
             let (t0, t1) = span(i);
             if !(t0 < mid && t1 > mid) {
@@ -2391,12 +2991,34 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize]) -> Result<(Stock, Vec<usize>), Stri
             }
             let f = &b.faces[i];
             let pts: Vec<[f64; 2]> = f.verts.iter().map(|p| q2(*p)).collect();
-            match f.surf {
+            // (a cone is its circle at the layer's middle, as a cylinder)
+            let surf = match f.surf {
+                Surf::Cone { o, a, r, half } => {
+                    let s = (mid - dot(o, d)) / dot(a, d);
+                    Surf::Cyl { o, a, r: r + s * half.tan() }
+                }
+                _ => f.surf.clone(),
+            };
+            let nd = match f.surf {
+                Surf::Plane { n, .. } => {
+                    let v = dot(if f.reversed { mul(n, -1.0) } else { n }, d);
+                    if v.abs() < ANG { 0.0 } else { v }
+                }
+                Surf::Cone { a, half, .. } => -half.sin() * dot(a, d) * if f.reversed { -1.0 } else { 1.0 },
+                _ => 0.0,
+            };
+            let before = ents.len();
+            if let Surf::Ellip { o, u: eu, ra, rb, .. } = surf {
+                let c = q2(o);
+                ents.push(Ent::Ellipse { c, u: [dot(eu, u) * ra, dot(eu, w) * ra], rb });
+            }
+            match surf {
                 Surf::Plane { o, n } => {
                     let n2 = [dot(n, u), dot(n, w)];
                     let l = n2[0].hypot(n2[1]);
                     let n2 = [n2[0] / l, n2[1] / l];
-                    let hh = dot(o, n) / l;
+                    // (where the wall crosses the layer's middle: a sloped wall moves across it)
+                    let hh = (dot(o, n) - mid * dot(n, d)) / l;
                     let tt = [-n2[1], n2[0]];
                     // the wall where it crosses this layer: a wall that isn't a rectangle (an
                     // L beside a step or notch) is narrower in some layers than its corners
@@ -2479,6 +3101,9 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize]) -> Result<(Stock, Vec<usize>), Stri
                 }
                 _ => {}
             }
+            for _ in before..ents.len() {
+                nds.push(nd);
+            }
         }
         if ents.is_empty() {
             continue;
@@ -2489,18 +3114,33 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize]) -> Result<(Stock, Vec<usize>), Stri
         // a piece shorter than the snap (a sliver face of a faceted curve) would fold back
         // on itself once its ends are snapped: left out, its neighbours meet across it
         if ents.len() > 3 {
-            ents.retain(|e| match e {
-                Ent::Line(a, b) => (b[0] - a[0]).hypot(b[1] - a[1]) >= 0.002,
-                Ent::Arc { s, e, .. } => (e[0] - s[0]).hypot(e[1] - s[1]) >= 0.002,
-                Ent::Circle { .. } => true,
-            });
+            let keep: Vec<bool> = ents
+                .iter()
+                .map(|e| match e {
+                    Ent::Line(a, b) => (b[0] - a[0]).hypot(b[1] - a[1]) >= 0.002,
+                    Ent::Arc { s, e, .. } => (e[0] - s[0]).hypot(e[1] - s[1]) >= 0.002,
+                    Ent::Circle { .. } | Ent::Ellipse { .. } => true,
+                })
+                .collect();
+            let mut it = keep.iter();
+            ents.retain(|_| *it.next().unwrap());
+            let mut it = keep.iter();
+            nds.retain(|_| *it.next().unwrap());
         }
         let ents = close(ents, "a plate's outline")?;
-        // a layer like the one under it makes that one thicker
+        let sloped = nds.iter().any(|v| v.abs() > 1e-9);
+        if sloped {
+            let loops = loop_tapers(&ents, &nds)?;
+            // (an island inside a hole of a sloped layer would be cut by the hole)
+            if loops.iter().filter(|l| l.1).count() > 1 && loops.iter().any(|l| !l.1) {
+                return Err("a sloped plate layer with islands in its holes".into());
+            }
+        }
+        // a layer like the one under it makes that one thicker (straight walls only)
         let same = |a: &[Ent], b2: &[Ent]| a.len() == b2.len() && format!("{a:?}") == format!("{b2:?}");
         match slabs.last_mut() {
-            Some(last) if (last.1 - ta).abs() < 1e-9 && same(&last.2, &ents) => last.1 = tb,
-            _ => slabs.push((ta, tb, ents)),
+            Some(last) if !sloped && last.3.iter().all(|v| v.abs() < 1e-9) && (last.1 - ta).abs() < 1e-9 && same(&last.2, &ents) => last.1 = tb,
+            _ => slabs.push((ta, tb, ents, nds)),
         }
     }
     if slabs.is_empty() {
@@ -2508,7 +3148,7 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize]) -> Result<(Stock, Vec<usize>), Stri
     }
     used.extend(walls.iter().copied());
     if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
-        eprintln!("plate along {:?}: {} layer(s) {:?}", d, slabs.len(), slabs.iter().map(|s| (s.0, s.1, s.2.len())).collect::<Vec<_>>());
+        eprintln!("plate along {:?}: {} layer(s) {:?}", d, slabs.len(), slabs.iter().map(|s| (s.0, s.1, s.2.len(), pieces(&s.2))).collect::<Vec<_>>());
     }
     Ok((Stock::Plate { d, u, slabs }, used))
 }

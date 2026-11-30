@@ -45,6 +45,8 @@ pub enum Surf {
     Cone { o: V3, a: V3, r: f64, half: f64 },
     Torus { c: V3, a: V3, major: f64, minor: f64 },
     Sphere { c: V3, r: f64 },
+    /// An elliptic cylinder: centre o on its axis a, half-axes ra along u (the major) and rb.
+    Ellip { o: V3, a: V3, u: V3, ra: f64, rb: f64 },
     Other(String),
 }
 
@@ -99,6 +101,7 @@ impl Face {
             Surf::Cone { .. } => "cone",
             Surf::Torus { .. } => "torus",
             Surf::Sphere { .. } => "sphere",
+            Surf::Ellip { .. } => "elliptic cylinder",
             Surf::Other(k) => k,
         }
     }
@@ -295,6 +298,25 @@ fn refit(faces: &mut [Face], samples: &Value) {
             v
         })
         .collect();
+    // (a free-form face among other free-form faces may be a thread's; one among plain faces
+    // only, such as a drafted corner a kernel stored as a spline, may be any plain shape)
+    let lone: Vec<bool> = faces.iter().map(|f| f.neighbours.iter().all(|&j| !matches!(faces[j].surf, Surf::Other(_)))).collect();
+    // (the normals of the flat faces next to each face)
+    let near_planes: Vec<Vec<V3>> = faces
+        .iter()
+        .map(|f| {
+            let mut v: Vec<V3> = Vec::new();
+            for &j in &f.neighbours {
+                if let Surf::Plane { n, .. } = faces[j].surf {
+                    let n = canon_dir(n);
+                    if !v.iter().any(|m| norm(sub(*m, n)) < 1e-6) {
+                        v.push(n);
+                    }
+                }
+            }
+            v
+        })
+        .collect();
     let v3s = |v: &Value| -> Vec<V3> {
         v.as_array().map(|a| a.iter().filter_map(|p| Some([p[0].as_f64()?, p[1].as_f64()?, p[2].as_f64()?])).collect()).unwrap_or_default()
     };
@@ -386,7 +408,7 @@ fn refit(faces: &mut [Face], samples: &Value) {
             }
             // (rounds only: a thread's free-form end or flank patch can fit a plane, cylinder
             // or cone, and is the thread's)
-            let Some((surf, rev)) = new.filter(|(sf, _)| matches!(sf, Surf::Torus { .. })) else { continue };
+            let Some((surf, rev)) = new.filter(|(sf, _)| lone[fi] || matches!(sf, Surf::Torus { .. })) else { continue };
             if let Surf::Cyl { o: co, a: ca, .. } = surf {
                 let ts: Vec<f64> = pts.iter().map(|p| dot(sub(*p, co), ca)).collect();
                 f.ax = (ts.iter().copied().fold(f64::INFINITY, f64::min), ts.iter().copied().fold(f64::NEG_INFINITY, f64::max));
@@ -419,7 +441,127 @@ fn refit(faces: &mut [Face], samples: &Value) {
             f.reversed = rev;
             break;
         }
+        // an elliptic wall (an ellipse drawn and extruded): straight along the normal of a flat
+        // face next to it, its section an ellipse
+        if lone[fi] && matches!(f.surf, Surf::Other(_)) {
+            if let Some((surf, rev)) = ellip_fit(&pts, &nrm, &near_planes[fi]) {
+                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                    eprintln!("free-form face {} is {:?} (reversed {rev})", f.id, surf);
+                }
+                f.refit = true;
+                f.surf = surf;
+                f.reversed = rev;
+                f.sweep = 2.0 * std::f64::consts::PI;
+            }
+        }
     }
+}
+
+/// The elliptic cylinder through mesh points (with their normals), along one of the given
+/// directions: the surface and whether the face is turned round (a hole's wall). A whole
+/// ellipse only, its points all the way round it.
+fn ellip_fit(pts: &[V3], nrm: &[V3], dirs: &[V3]) -> Option<(Surf, bool)> {
+    for &a in dirs {
+        if nrm.iter().any(|n| dot(*n, a).abs() > 1e-3) {
+            continue;
+        }
+        let h = if a[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let e1 = unit(sub(h, mul(a, dot(h, a))));
+        let e2 = cross(a, e1);
+        let n = pts.len() as f64;
+        let mean = mul(pts.iter().fold([0.0; 3], |m, p| add(m, *p)), 1.0 / n);
+        let xy: Vec<(f64, f64)> = pts.iter().map(|p| (dot(sub(*p, mean), e1), dot(sub(*p, mean), e2))).collect();
+        // A x^2 + B xy + C y^2 + D x + E y = 1, least squares
+        let mut m = [[0.0f64; 6]; 5];
+        for &(x, y) in &xy {
+            let r = [x * x, x * y, y * y, x, y];
+            for i in 0..5 {
+                for j in 0..5 {
+                    m[i][j] += r[i] * r[j];
+                }
+                m[i][5] += r[i];
+            }
+        }
+        for c in 0..5 {
+            let p = (c..5).max_by(|&i, &j| m[i][c].abs().total_cmp(&m[j][c].abs()))?;
+            m.swap(c, p);
+            if m[c][c].abs() < 1e-12 {
+                return None;
+            }
+            for r in 0..5 {
+                if r != c {
+                    let k = m[r][c] / m[c][c];
+                    for j in c..6 {
+                        m[r][j] -= k * m[c][j];
+                    }
+                }
+            }
+        }
+        let q: Vec<f64> = (0..5).map(|i| m[i][5] / m[i][i]).collect();
+        let (qa, qb, qc, qd, qe) = (q[0], q[1], q[2], q[3], q[4]);
+        let det = 4.0 * qa * qc - qb * qb;
+        if det <= 0.0 {
+            continue;
+        }
+        let xc = (-2.0 * qc * qd + qb * qe) / det;
+        let yc = (-2.0 * qa * qe + qb * qd) / det;
+        let k = -(qa * xc * xc + qb * xc * yc + qc * yc * yc + qd * xc + qe * yc - 1.0);
+        // the quadratic form's eigenvalues: the smaller one is the major axis
+        let tr = qa + qc;
+        let disc = ((qa - qc).powi(2) + qb * qb).sqrt();
+        let (l1, l2) = ((tr - disc) / 2.0, (tr + disc) / 2.0);
+        if l1 <= 0.0 || k <= 0.0 {
+            continue;
+        }
+        let (ra, rb) = ((k / l1).sqrt(), (k / l2).sqrt());
+        // (the major axis: the eigenvector of the smaller eigenvalue)
+        let u2 = if qb.abs() > 1e-12 * tr.abs().max(1e-12) {
+            let w = [qb / 2.0, l1 - qa];
+            let l = w[0].hypot(w[1]);
+            [w[0] / l, w[1] / l]
+        } else if qa <= qc {
+            [1.0, 0.0]
+        } else {
+            [0.0, 1.0]
+        };
+        let v2 = [-u2[1], u2[0]];
+        let worst = xy.iter().map(|&(x, y)| {
+            let (dx, dy) = (x - xc, y - yc);
+            let (s, t) = ((dx * u2[0] + dy * u2[1]) / ra, (dx * v2[0] + dy * v2[1]) / rb);
+            (s * s + t * t - 1.0).abs()
+        }).fold(0.0, f64::max);
+        if worst > 1e-4 || ra - rb < 0.003 {
+            continue;
+        }
+        // all the way round: no gap wider than a quarter turn between the points
+        let mut ang: Vec<f64> = xy.iter().map(|&(x, y)| {
+            let (dx, dy) = (x - xc, y - yc);
+            ((dx * v2[0] + dy * v2[1]) / rb).atan2((dx * u2[0] + dy * u2[1]) / ra)
+        }).collect();
+        ang.sort_by(|x, y| x.total_cmp(y));
+        let tau = 2.0 * std::f64::consts::PI;
+        let mut gap = tau - (ang[ang.len() - 1] - ang[0]);
+        for i in 1..ang.len() {
+            gap = gap.max(ang[i] - ang[i - 1]);
+        }
+        if gap > tau / 4.0 {
+            continue;
+        }
+        let o = add(mean, add(mul(e1, xc), mul(e2, yc)));
+        let u = unit(add(mul(e1, u2[0]), mul(e2, u2[1])));
+        let v = cross(a, u);
+        // which way it faces: the ellipse's outward normal against the face's
+        let kf: f64 = pts.iter().zip(nrm).map(|(p, nn)| {
+            let d = sub(*p, o);
+            let g = add(mul(u, dot(d, u) / (ra * ra)), mul(v, dot(d, v) / (rb * rb)));
+            dot(unit(g), *nn)
+        }).sum();
+        if kf.abs() < 0.5 * n {
+            continue;
+        }
+        return Some((Surf::Ellip { o, a, u, ra, rb }, kf < 0.0));
+    }
+    None
 }
 
 /// The circle through (t, r) points, least squares: centre, radius and the worst miss.

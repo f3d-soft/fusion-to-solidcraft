@@ -193,28 +193,60 @@ fn breaks_note(n: usize) -> String {
 /// One body: recognise it, build it on its own in SolidCraft and check it against the
 /// original. Ok(the script that builds it, and how many pockets and holes), or why not.
 fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::Measure, specs: &[(f64, String)]) -> Result<(Vec<Value>, usize, usize, usize), String> {
-    let s = |p: &Path| p.to_string_lossy().into_owned();
     let (cadir, tsv) = face_table(o, step, work)?;
     let _ = std::fs::write(work.join("orig.bbox.json"), serde_json::to_vec(&json!(orig_m.bbox)).unwrap());
     let orig = brep::load(&cadir, &tsv)?;
     let plan = recognise::plan(&orig, orig_m.bbox, specs, o.breaks)?;
-    let script = recognise::script(&plan, body);
+    // Fully constrained sketches first; a body SolidCraft can't build that way, or whose
+    // rebuild that way doesn't match, the plain way (a box, cylinder cuts, bare sketches).
+    let mut first_err = String::new();
+    let mut built: Option<Value> = None;
+    for constrained in [true, false] {
+        let script = recognise::script_with(&plan, body, constrained);
+        match build_check(o, work, &orig, orig_m, &plan, &script) {
+            Ok(()) => {
+                built = Some(script);
+                break;
+            }
+            Err(e) => {
+                if constrained {
+                    let _ = std::fs::write(work.join("native.constrained-failed.txt"), e.as_bytes());
+                    first_err = e;
+                } else {
+                    // (the plain way's reason, which says what the recognition got wrong, unless
+                    // only the constrained one could be built at all)
+                    let _ = first_err;
+                    return Err(e);
+                }
+            }
+        }
+    }
+    let script = built.expect("built or returned");
+    let cmds = script["commands"].as_array().cloned().unwrap_or_default();
+    Ok((cmds, plan.pockets.len(), plan.holes.len(), plan.breaks))
+}
+
+/// Build a script with SolidCraft and check the rebuild against the original.
+fn build_check(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::Measure, plan: &recognise::Plan, script: &Value) -> Result<(), String> {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
     let script_p = work.join("native.json");
-    std::fs::write(&script_p, serde_json::to_vec_pretty(&script).unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&script_p, serde_json::to_vec_pretty(script).unwrap()).map_err(|e| e.to_string())?;
     let nstep = work.join("native.step");
     let mj = work.join("native.measure.json");
+    let _ = std::fs::remove_file(&nstep);
     let r = tools::run(&o.sc_cli, &["run", &s(&script_p), "--out", &s(&nstep), "--json-out", &s(&mj), "--quiet"], work, o.timeout);
     if !r.ok || !nstep.exists() {
         let last = r.text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
         return Err(format!("SolidCraft could not build it: {}", last.chars().take(200).collect::<String>()));
     }
-    let (nm, _) = read_json(&mj).as_ref().and_then(measure_of).ok_or("no measurement of the rebuild")?;
+    let (nm, pieces) = read_json(&mj).as_ref().and_then(measure_of).ok_or("no measurement of the rebuild")?;
+    if pieces != 1 {
+        return Err(format!("the rebuild came out as {pieces} separate solids"));
+    }
     let (ncadir, ntsv) = face_table(o, &nstep, work).map_err(|_| "could not read the rebuild back".to_string())?;
     let nb = brep::load(&ncadir, &ntsv)?;
     let skip: Vec<usize> = plan.thread_faces.iter().chain(plan.ignored_faces.iter()).copied().collect();
-    verify::compare(&orig, &skip, orig_m, &nb, &nm, plan.thread_volume, &plan.thread_radii, plan.break_volume, plan.break_size).map_err(|e| format!("check failed: {e}"))?;
-    let cmds = script["commands"].as_array().cloned().unwrap_or_default();
-    Ok((cmds, plan.pockets.len(), plan.holes.len(), plan.breaks))
+    verify::compare(orig, &skip, orig_m, &nb, &nm, plan.thread_volume, &plan.thread_radii, plan.break_volume, plan.break_size).map_err(|e| format!("check failed: {e}"))
 }
 
 pub struct Native {

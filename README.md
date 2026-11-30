@@ -121,8 +121,9 @@ For each file:
 3. With **Rebuild as native SolidCraft features** on, every body machined from a block or
    turned on a lathe is rebuilt from SolidCraft's own features (`src/recognise.rs`):
    - the stock: a block (square to the world or turned at any angle, as parts are in an
-     assembly), or a turned part, its half-profile (diameters, shoulders, chamfers, tapers,
-     rounded edges, domed ends, bores and drill points) drawn and revolved;
+     assembly) as a rectangle sketched and extruded, or a turned part, its half-profile
+     (diameters, shoulders, chamfers, tapers, rounded edges, domed ends, bores and drill
+     points) drawn and revolved, or a ball;
    - fasteners and other flat-sided turned parts: a hex or square (a nut, a bolt head, a
      hex standoff, a square nut), with corner chamfers, domed heads and rounded corners, is
      revolved round and then cut to its flats; flats on a shaft are cut one by one; a
@@ -141,12 +142,23 @@ For each file:
      part at its tap drill), one thread per threaded length, and the check allows for the
      grooves; a bolt or rod with no plain round face takes its axis from its end faces;
    - plates, levers and links: flat sections stacked along one direction (outline of
-     straight and round walls, bosses, steps), each drawn and extruded, joined;
-   - every hole as a cylinder cut, at any angle, with its counterbores and steps;
+     straight, round and elliptic walls, bosses, steps), each drawn and extruded, joined;
+     drafted walls (up to 20°) as tapered extrudes; a round boss through several layers
+     (a connecting rod's eye with rings either side) as one column; a round boss standing
+     out of a plate's side joined after it;
+   - rounded edges where a hole or a round wall meets a flat face, and the ball corners
+     where such rounds meet, filleted after the sharp edge is built;
+   - every hole, at any angle, with its counterbores and steps: holes alike (size,
+     direction, start, depth) drawn as circles on one sketch and cut together;
      Fusion's modelled threads are read as threads: the hole is cut at the tap-drill
      size and named for the thread (`Hole 3 ⌀5.116 (1/4-20 UNC tap drill)`);
    - every straight-walled pocket, slot or boss as a sketch (lines and arcs) extruded
      into the stock.
+   Every sketch is fully constrained: the block and the holes are drawn with their sizes and
+   positions as dimensions, and every other sketch is given its constraints and dimensions
+   by SolidCraft's Auto Constrain (only what holds exactly), so a size can be changed in the
+   timeline. A body SolidCraft can't build that way, or whose build doesn't match, is built
+   again the plain way (a box, cylinder cuts, unconstrained sketches) before it is imported.
    Each body is built on its own in SolidCraft (each feature checked by its kernel as it
    is made), exported and compared with the original (`src/verify.rs`): every face of the
    one must be in the other, the size to 0.01 mm and the volume to 0.05 % (at least
@@ -194,9 +206,8 @@ Without the window: `f3dconvert --fastener <family id> <size> <length mm or -> <
 (family ids are in the data file, e.g. `iso4017 M8 30`, `ba_nut 8BA -`).
 
 What native mode doesn't do yet: cross-head recesses in a turned part, sockets whose drill
-point runs into their corners,
-rounded edges that meet a curved face, inside rounded edges of a block's pockets other than
-their upright corners, plate walls that step between layers, a threaded length with two
+point runs into their corners, swept and lofted shapes, inside rounded edges of a block's
+pockets other than their upright corners, holes whose drill point breaks into a cavity, a threaded length with two
 diameters, free-form surfaces, pockets at an angle to the stock or with floors at several
 depths, threads as cut grooves, patterns (each hole is its own feature) and named
 parameters for the dimensions. Rebuilt bodies of an assembly sit at the design's top level, not in their
