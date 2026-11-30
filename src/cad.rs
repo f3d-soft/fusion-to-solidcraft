@@ -147,6 +147,11 @@ fn guarded<T: Send + 'static>(timeout: std::time::Duration, f: impl FnOnce() -> 
     }
 }
 
+/// `guarded` for the other modules.
+pub fn guarded_pub<T: Send + 'static>(timeout: std::time::Duration, f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    guarded(timeout, f)
+}
+
 /// `cadmpeg convert src -o out.step --reject-empty`
 pub fn to_step(src: &Path, out: &Path, timeout: std::time::Duration) -> Result<(), String> {
     let (src, out) = (src.to_path_buf(), out.to_path_buf());

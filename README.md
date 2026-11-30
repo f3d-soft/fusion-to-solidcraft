@@ -13,6 +13,13 @@ tapped and counterbored holes, pockets and slots.
 - **Converts in batches.** Add files or whole folders (or drop them on the window), press
   Convert. Each file gets a `.sc`, and optionally a preview picture, a STEP and a listing of
   its Fusion timeline. A CSV log records every run.
+- **Shows each part before you convert it.** *View part* (or Space on a row) opens a card
+  with Fusion's own picture of the design, where the file has one, and a 3D view drawn from
+  the file that you can turn (drag), move (Shift-drag) and zoom (wheel), with the body count
+  and overall size. With *Show added files* on, the card comes up by itself for the files
+  you just picked with *Add files*, so a wrong pick can be taken off the list there.
+- **Has its own help.** *? Help* (or F1) explains every part of the window, the results,
+  the fastener maker, the keys and the command line.
 - **Rebuilds parts as native SolidCraft features.** A plain import gives a solid you can
   measure, export and print but not cut, join or change (SolidCraft's kernel refuses most
   imported Fusion geometry for booleans). With *Rebuild as native SolidCraft features* on,
@@ -42,7 +49,7 @@ converter of native CAD files. f3d2sc could not exist without it: cadmpeg is wha
 Fusion's own file format. f3d2sc builds on it and adds what is needed to land the result in
 SolidCraft as an editable design.
 
-**What f3d2sc takes from cadmpeg.** Five of its library crates, built into the app (no
+**What f3d2sc takes from cadmpeg.** Six of its library crates, built into the app (no
 separate cadmpeg program is run), pinned to one commit (0.6.12, `f752d32`):
 
 | Crate | Used for |
@@ -52,6 +59,7 @@ separate cadmpeg program is run), pinned to one commit (0.6.12, `f752d32`):
 | `cadmpeg-ir` | cadmpeg's neutral model (CADIR): bodies, faces, the Fusion timeline's feature order and named dimensions |
 | `cadmpeg-container` | reading the file's container (the detection prefix) |
 | `cadmpeg-measure` | measuring each face: its kind (plane, cylinder, cone...), axis, radius, area |
+| `cadmpeg-tessellate` | meshing the bodies for the *View part* 3D view |
 
 **What f3d2sc adds.**
 
@@ -211,11 +219,11 @@ cadmpeg reads the timeline's order and dimensions but not the sketch geometry ye
 
 ## cadmpeg
 
-cadmpeg (github.com/cadmpeg/cadmpeg, Apache-2.0) is linked in as five of its crates
+cadmpeg (github.com/cadmpeg/cadmpeg, Apache-2.0) is linked in as six of its crates
 (`cadmpeg-registry` with only its `f3d` and `step` codecs, `-core`, `-ir`, `-container`,
 `-measure`), pinned in `Cargo.toml` to one commit (0.6.12, `f752d32`); Cargo fetches them
 from GitHub on the first build. A newer cadmpeg reads more of Fusion's files; to take one,
-move the `rev` of all five in `Cargo.toml` and `CADMPEG_REV` in `build.rs` together, rebuild,
+move the `rev` of all six in `Cargo.toml` and `CADMPEG_REV` in `build.rs` together, rebuild,
 and run the regression set. Until then nothing about cadmpeg changes.
 
 Settings: `%APPDATA%\Fusion to SolidCraft\config.ini`.

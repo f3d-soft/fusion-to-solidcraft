@@ -21,6 +21,7 @@ mod ini;
 mod recognise;
 mod tools;
 mod verify;
+mod view;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -66,6 +67,7 @@ fn get_state() -> Value {
         "overwrite": flag(&ini, "overwrite", false),
         "ignore_breaks": flag(&ini, "ignore_breaks", true),
         "recurse": flag(&ini, "recurse", true),
+        "show_added": flag(&ini, "show_added", true),
         "out_mode": ini.get(PREFS, "out_mode").unwrap_or("beside"),
         "out_folder": ini.get(PREFS, "out_folder").unwrap_or(""),
         "last_folder": ini.get(PREFS, "last_folder").unwrap_or(""),
@@ -203,6 +205,12 @@ async fn convert_files(app: AppHandle, job: Job) -> Result<Value, String> {
     })
     .await
     .map_err(|e| e.to_string())
+}
+
+/// The "View part" card: Fusion's own picture, then (`mesh`) the 3D view.
+#[tauri::command]
+async fn view_part(path: String, mesh: bool) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || view::view(Path::new(&path), mesh, Duration::from_secs(180))).await.map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -382,6 +390,15 @@ fn main() {
         }
         return;
     }
+    if args.first().map(|a| a == "--view").unwrap_or(false) && args.len() >= 3 {
+        // --view <file> <out.json>: what the View part card gets
+        let t = std::time::Instant::now();
+        let v = view::view(Path::new(&args[1]), true, Duration::from_secs(600));
+        let tris = &v["triangles"];
+        println!("{} bodies, {} triangles, {} faces refused, picture {}, bbox {}, error {}, {:.1} s", v["bodies"], tris, v["refused"], v["picture"].is_string(), v["bbox"], v["error"], t.elapsed().as_secs_f64());
+        let _ = std::fs::write(&args[2], serde_json::to_vec(&v).unwrap_or_default());
+        return;
+    }
     if args.first().map(|a| a == "--cli").unwrap_or(false) {
         std::process::exit(cli(&args[1..]));
     }
@@ -392,7 +409,7 @@ fn main() {
                 let _ = w.set_focus();
             }
         }))
-        .invoke_handler(tauri::generate_handler![get_state, set_pref, scan, check_setup, convert_files, cancel, open_path, fastener_catalog, make_fasteners])
+        .invoke_handler(tauri::generate_handler![get_state, set_pref, scan, check_setup, convert_files, cancel, open_path, fastener_catalog, make_fasteners, view_part])
         .run(tauri::generate_context!())
         .expect("error while running Fusion to SolidCraft");
 }

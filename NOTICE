@@ -8,8 +8,8 @@ Written with Claude Code (Anthropic's AI coding assistant, Claude Opus).
 This product includes software developed as part of cadmpeg
 (https://github.com/cadmpeg/cadmpeg), licensed under the Apache License,
 Version 2.0. cadmpeg is linked into the application as the crates
-cadmpeg-registry, cadmpeg-core, cadmpeg-ir, cadmpeg-container and
-cadmpeg-measure (commit f752d32494bb7756b5575fa5ad1a3c7cf07c517f).
+cadmpeg-registry, cadmpeg-core, cadmpeg-ir, cadmpeg-container,
+cadmpeg-measure and cadmpeg-tessellate (commit f752d32494bb7756b5575fa5ad1a3c7cf07c517f).
 
 src/fastener_data.json contains dimensions taken from the tables of the
 FreeCAD Fasteners workbench (https://github.com/shaise/FreeCAD_FastenersWB),

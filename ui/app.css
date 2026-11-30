@@ -37,6 +37,7 @@ main[hidden] { display: none; }
 .seg button:first-child { border-radius: 5px 0 0 5px; margin-left: 0; }
 .seg button:last-child { border-radius: 0 5px 5px 0; }
 .seg button.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.seg button.on:hover:not(:disabled) { background: #1d4fd0; border-color: #1d4fd0; color: #fff; }
 .hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
 .panel { border: 1px solid var(--line); border-radius: 8px; padding: 8px 14px 12px; }
 .panel.files { background: var(--files); flex: 1; min-height: 200px; display: flex; flex-direction: column; }
@@ -96,3 +97,46 @@ summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
   width: 100%; height: 150px; margin-top: 6px; resize: vertical; border: 1px solid var(--line); border-radius: 5px; padding: 6px 8px;
   font: 12px Consolas, "Cascadia Mono", monospace; background: #fff; color: var(--ink);
 }
+
+/* help */
+.help-btn { margin-left: auto; align-self: center; height: 26px; padding: 0 12px; border-radius: 13px; color: var(--accent); border-color: #b9cdf7; background: #fff; font-weight: 600; }
+.card.help { width: min(900px, 100%); height: min(720px, 100%); }
+#help-title { font-weight: 700; font-size: 15px; }
+.help-main { flex: 1; min-height: 0; display: flex; }
+#help-nav { flex: none; width: 170px; padding: 10px 0; border-right: 1px solid var(--line); background: #f6f8fc; overflow: auto; }
+#help-nav a { display: block; padding: 6px 16px; color: var(--ink); text-decoration: none; }
+#help-nav a:hover { background: #eef3ff; }
+#help-nav a.on { background: var(--sel); font-weight: 600; }
+#help-body { flex: 1; min-width: 0; overflow: auto; padding: 4px 24px 24px; line-height: 1.5; outline: none; user-select: text; }
+#help-body h3 { font-size: 15px; margin: 18px 0 6px; }
+#help-body section + section { border-top: 1px solid #e6e9f0; margin-top: 14px; }
+#help-body ul, #help-body ol { padding-left: 22px; margin: 6px 0; }
+#help-body li { margin: 3px 0; }
+#help-body p { margin: 6px 0; }
+#help-body code, #help-body kbd { font: 12.5px Consolas, monospace; background: #f1f3f7; border: 1px solid #e0e4ec; border-radius: 4px; padding: 0 4px; }
+#help-body pre { font: 12.5px Consolas, monospace; background: #f1f3f7; border: 1px solid #e0e4ec; border-radius: 6px; padding: 8px 10px; overflow-x: auto; white-space: pre; }
+.help-table { border-collapse: collapse; margin: 6px 0; width: auto; table-layout: auto; user-select: text; }
+.help-table td { padding: 4px 14px 4px 0; vertical-align: top; white-space: normal; overflow: visible; border-bottom: none; }
+.help-table td:first-child { white-space: nowrap; }
+
+/* the View part card */
+.card-back { position: fixed; inset: 0; background: rgba(20, 26, 38, .45); display: flex; align-items: center; justify-content: center; z-index: 10; padding: 24px; }
+.card-back[hidden] { display: none; }
+.card { background: #fff; border-radius: 10px; box-shadow: 0 12px 40px rgba(0, 0, 0, .3); width: min(860px, 100%); height: min(680px, 100%); display: flex; flex-direction: column; overflow: hidden; }
+.card-head { display: flex; align-items: center; gap: 12px; padding: 10px 12px 10px 16px; border-bottom: 1px solid var(--line); }
+.card-title { flex: 1; min-width: 0; }
+#card-name { font-weight: 700; font-size: 15px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card-folder { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card-x { border: none; font-size: 22px; padding: 0 8px; background: none; color: var(--muted); }
+.card-body { flex: 1; min-height: 0; position: relative; background: radial-gradient(ellipse at 50% 35%, #ffffff 0%, #e4e9f2 100%); }
+#card-3d, #card-pic { position: absolute; inset: 0; width: 100%; height: 100%; }
+#card-3d { cursor: grab; touch-action: none; }
+#card-3d:active { cursor: grabbing; }
+#card-pic { object-fit: contain; padding: 12px; }
+.card-msg { position: absolute; left: 0; right: 0; bottom: 12px; text-align: center; color: var(--muted); pointer-events: none; }
+.card-msg.bad { color: var(--bad); }
+.card-foot { display: flex; align-items: center; gap: 8px; padding: 10px 12px 10px 16px; border-top: 1px solid var(--line); }
+.card-info { flex: 1; min-width: 0; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.card-pos { color: var(--muted); margin-right: 4px; }
+.card-foot .ok { background: var(--accent); border-color: var(--accent); color: #fff; min-width: 80px; }
+.card-foot .ok:hover:not(:disabled) { background: #1d4fd0; }

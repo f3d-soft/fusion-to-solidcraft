@@ -28,6 +28,8 @@ function status(msg, error = false) {
   el.title = msg;
   el.classList.toggle("error", error);
 }
+window.addEventListener("error", (e) => log(`SCRIPT ERROR: ${e.message} (${e.filename?.split("/").pop()}:${e.lineno})`));
+window.addEventListener("unhandledrejection", (e) => log(`SCRIPT ERROR: ${e.reason?.stack || e.reason}`));
 const fail = (e) => {
   const m = String(e?.message ?? e);
   log("ERROR: " + m);
@@ -55,6 +57,7 @@ function render() {
   const done = rows.filter((r) => r.result && r.result !== "working");
   $("#count").textContent = rows.length ? `${rows.length} file${rows.length === 1 ? "" : "s"}${sel.size ? `, ${sel.size} selected` : ""}` : "";
   $("#remove").disabled = busy || !sel.size;
+  $("#view").disabled = !rows.length;
   $("#clear").disabled = busy || !rows.length;
   $("#convert").disabled = busy || !rows.length;
   $("#convert").textContent = sel.size > 1 ? `Convert ${sel.size}` : "Convert";
@@ -63,15 +66,17 @@ function render() {
 
 function addPaths(paths) {
   const have = new Set(rows.map((r) => r.path.toLowerCase()));
-  let n = 0;
+  const added = [];
   for (const p of paths) {
     if (have.has(p.toLowerCase())) continue;
     have.add(p.toLowerCase());
     rows.push({ path: p });
-    n++;
+    added.push(p);
   }
+  const n = added.length;
   render();
   status(n ? `Added ${n} file${n === 1 ? "" : "s"}.` : "No new .f3d or .f3z files there.");
+  return added;
 }
 async function addScanned(paths) {
   if (!paths || !paths.length) return;
@@ -115,6 +120,10 @@ $("#list").addEventListener("dblclick", (ev) => {
 });
 $("#drop").addEventListener("keydown", (ev) => {
   if (ev.key === "Delete") removeSelected();
+  if (ev.key === " " && rows.length) {
+    viewSelected();
+    ev.preventDefault();
+  }
   if (ev.key === "a" && ev.ctrlKey) {
     sel = new Set(rows.map((_, i) => i));
     render();
@@ -131,7 +140,8 @@ $("#add-files").onclick = async () => {
     if (!picked) return;
     const list = Array.isArray(picked) ? picked : [picked];
     if (list.length) invoke("set_pref", { key: "last_folder", value: split(list[0])[1] }).catch(() => {});
-    addPaths(list);
+    const added = addPaths(list);
+    if (added.length && $("#show-added").checked) openCard(added);
   } catch (e) {
     fail(e);
   }
@@ -162,6 +172,212 @@ if (T) {
     if (!busy) addScanned(e.payload?.paths ?? []);
   });
 }
+
+// ----- the View part card -------------------------------------------------------------
+// Shows a file's part before it is converted: Fusion's own picture where the file has one,
+// and a 3D view drawn from the file (src/view.rs). Opens from View part or Space on the
+// list, and by itself after Add files (Show added files) for each file just picked.
+const card = { list: [], pos: 0, tab: "pic", viewer: null };
+const views = new Map(); // path -> Promise of the full view (picture and mesh)
+const pics = new Map(); // path -> Promise of {picture}
+
+function viewOf(path) {
+  if (!views.has(path)) views.set(path, invoke("view_part", { path, mesh: true }).catch((e) => ({ error: String(e?.message ?? e) })));
+  return views.get(path);
+}
+function pictureOf(path) {
+  if (!pics.has(path)) pics.set(path, invoke("view_part", { path, mesh: false }).catch(() => ({})));
+  return pics.get(path);
+}
+const mm = (v) => (Math.abs(v) >= 100 ? v.toFixed(1) : v.toFixed(2));
+const inch = (v) => (v / 25.4).toFixed(3);
+const cardMsg = (t, bad = false) => {
+  $("#card-msg").textContent = t;
+  $("#card-msg").classList.toggle("bad", bad);
+};
+
+function openCard(paths, at = 0) {
+  if (!paths.length) return;
+  card.list = paths;
+  card.pos = Math.min(Math.max(0, at), paths.length - 1);
+  if (!card.viewer) {
+    try {
+      card.viewer = Viewer.create($("#card-3d"));
+    } catch (e) {
+      log("3D view unavailable: " + e);
+    }
+  }
+  $("#card-back").hidden = false;
+  showCard();
+  $("#card-close").focus();
+}
+function closeCard() {
+  $("#card-back").hidden = true;
+  card.list = [];
+  card.viewer?.clear();
+  $("#drop").focus();
+}
+// what is on show: "3d" or "pic"; card.tab is the one asked for
+function show(tab) {
+  for (const b of document.querySelectorAll("#card-tabs button")) b.classList.toggle("on", b.dataset.v === tab);
+  $("#card-3d").style.visibility = tab === "3d" ? "visible" : "hidden";
+  $("#card-pic").style.visibility = tab === "pic" ? "visible" : "hidden";
+  if (tab === "3d") card.viewer?.draw();
+  card.showing = tab;
+}
+async function showCard() {
+  const path = card.list[card.pos];
+  const [name, folder] = split(path);
+  $("#card-name").textContent = name;
+  $("#card-name").title = path;
+  $("#card-folder").textContent = folder;
+  $("#card-pos").textContent = card.list.length > 1 ? `${card.pos + 1} of ${card.list.length}` : "";
+  $("#card-prev").disabled = card.pos === 0;
+  $("#card-next").disabled = card.pos >= card.list.length - 1;
+  $("#card-prev").hidden = $("#card-next").hidden = card.list.length < 2;
+  $("#card-remove").disabled = busy;
+  $("#card-info").textContent = "";
+  $("#card-pic").removeAttribute("src");
+  card.viewer?.clear();
+  const picBtn = document.querySelector("#card-tabs [data-v=\"pic\"]");
+  const tdBtn = document.querySelector("#card-tabs [data-v=\"3d\"]");
+  tdBtn.disabled = !card.viewer;
+  picBtn.disabled = true;
+  card.loaded = false;
+  show(card.viewer ? "3d" : "pic");
+  cardMsg("Reading the file...");
+
+  const p = await pictureOf(path);
+  if (card.list[card.pos] !== path) return;
+  if (p.picture) $("#card-pic").src = p.picture;
+  picBtn.disabled = !p.picture;
+  if (p.picture && (card.tab === "pic" || !card.viewer)) {
+    show("pic");
+    cardMsg("");
+  } else if (!card.viewer) {
+    cardMsg("This file has no picture, and the 3D view needs WebGL.", true);
+    return;
+  } else cardMsg("Drawing the part...");
+
+  if (!card.viewer) return;
+  const v = await viewOf(path);
+  if (card.list[card.pos] !== path) return;
+  card.loaded = true;
+  if (v.error || !v.triangles) {
+    if (card.showing === "3d") cardMsg(v.error ? `Can't draw it: ${v.error}` : "Nothing to draw: this design has no bodies of its own (an assembly whose parts are linked from other designs?).", true);
+    card.drawError = v.error || "Nothing to draw: this design has no bodies of its own (an assembly whose parts are linked from other designs?).";
+    return;
+  }
+  card.drawError = "";
+  card.viewer.setMesh(v);
+  if (card.showing === "3d") cardMsg("");
+  const b = v.bbox;
+  const size = b ? [b[3] - b[0], b[4] - b[1], b[5] - b[2]] : null;
+  const parts = [`${v.bodies} bod${v.bodies === 1 ? "y" : "ies"}`];
+  if (size) parts.push(`${size.map(mm).join(" × ")} mm (${size.map(inch).join(" × ")} in)`);
+  if (v.refused) parts.push(`${v.refused} face${v.refused === 1 ? "" : "s"} not drawn`);
+  $("#card-info").textContent = parts.join("  ·  ");
+  $("#card-info").title = parts.join(", ") + (v.refused ? ". cadmpeg could not mesh those faces for the view; converting is not affected." : "");
+}
+function pickTab(tab) {
+  card.tab = tab;
+  show(tab);
+  if (tab === "pic") cardMsg("");
+  else if (!card.loaded) cardMsg("Drawing the part...");
+  else cardMsg(card.drawError ? `Can't draw it: ${card.drawError}` : "", !!card.drawError);
+}
+function stepCard(d) {
+  const n = card.pos + d;
+  if (n < 0 || n >= card.list.length) return;
+  card.pos = n;
+  showCard();
+}
+function removeFromCard() {
+  if (busy) return;
+  const path = card.list[card.pos];
+  const i = rows.findIndex((r) => r.path === path);
+  if (i >= 0) {
+    rows.splice(i, 1);
+    sel.clear();
+    anchor = -1;
+    render();
+    status(`Removed ${split(path)[0]}.`);
+  }
+  card.list.splice(card.pos, 1);
+  if (!card.list.length) return closeCard();
+  card.pos = Math.min(card.pos, card.list.length - 1);
+  showCard();
+}
+function viewSelected() {
+  if (!rows.length) return;
+  const idx = sel.size ? [...sel].sort((a, b) => a - b) : [0];
+  if (idx.length > 1) openCard(idx.map((i) => rows[i].path));
+  else openCard(rows.map((r) => r.path), idx[0]);
+}
+$("#view").onclick = viewSelected;
+$("#card-x").onclick = closeCard;
+$("#card-close").onclick = closeCard;
+$("#card-prev").onclick = () => stepCard(-1);
+$("#card-next").onclick = () => stepCard(1);
+$("#card-remove").onclick = removeFromCard;
+$("#card-back").addEventListener("mousedown", (e) => {
+  if (e.target === $("#card-back")) closeCard();
+});
+for (const b of document.querySelectorAll("#card-tabs button")) b.onclick = () => pickTab(b.dataset.v);
+document.addEventListener("keydown", (e) => {
+  if ($("#card-back").hidden) return;
+  if (e.key === "Escape") closeCard();
+  else if (e.key === "ArrowLeft") stepCard(-1);
+  else if (e.key === "ArrowRight") stepCard(1);
+  else if (e.key === "Delete") removeFromCard();
+  else return;
+  e.preventDefault();
+});
+$("#show-added").onchange = (e) => invoke("set_pref", { key: "show_added", value: e.target.checked ? "1" : "0" }).catch(fail);
+
+// ----- help ---------------------------------------------------------------------------
+function openHelp(topic) {
+  if (!$("#card-back").hidden) closeCard();
+  $("#help-back").hidden = false;
+  const el = document.getElementById(topic || (document.querySelector(".tab.on")?.dataset.page === "fasteners" ? "h-fasteners" : "h-start"));
+  if (el) $("#help-body").scrollTop = el.offsetTop - $("#help-body").offsetTop;
+  helpNav();
+  $("#help-body").focus();
+}
+function closeHelp() {
+  $("#help-back").hidden = true;
+}
+// the contents entry of the topic at the top of the help
+function helpNav() {
+  const body = $("#help-body");
+  let current = null;
+  for (const s of body.querySelectorAll("section")) if (s.offsetTop - body.offsetTop <= body.scrollTop + 40) current = s.id;
+  for (const a of document.querySelectorAll("#help-nav a")) a.classList.toggle("on", a.getAttribute("href") === "#" + current);
+}
+$("#help").onclick = () => openHelp();
+$("#help-x").onclick = closeHelp;
+$("#help-close").onclick = closeHelp;
+$("#help-back").addEventListener("mousedown", (e) => {
+  if (e.target === $("#help-back")) closeHelp();
+});
+$("#help-body").addEventListener("scroll", helpNav);
+for (const a of document.querySelectorAll("#help-nav a")) {
+  a.onclick = (e) => {
+    e.preventDefault();
+    const el = document.querySelector(a.getAttribute("href"));
+    $("#help-body").scrollTop = el.offsetTop - $("#help-body").offsetTop;
+  };
+}
+document.addEventListener("keydown", (e) => {
+  if (e.key === "F1") {
+    e.preventDefault();
+    $("#help-back").hidden ? openHelp() : closeHelp();
+  } else if (e.key === "Escape" && !$("#help-back").hidden) {
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    closeHelp();
+  }
+}, true);
 
 // ----- options ----------------------------------------------------------------------
 const CHECKS = { native: "native", preview: "preview", timeline: "timeline", "keep-step": "keep_step", overwrite: "overwrite", recurse: "recurse", "ignore-breaks": "ignore_breaks" };
@@ -285,11 +501,14 @@ $("#open-out").onclick = () => lastOut && invoke("open_path", { path: lastOut })
     $("#ignore-breaks").checked = s.ignore_breaks !== false;
     $("#overwrite").checked = s.overwrite;
     $("#recurse").checked = s.recurse;
+    $("#show-added").checked = s.show_added !== false;
     $("#out-folder").value = s.out_folder || "";
     document.querySelector(`input[name=out][value=${s.out_mode === "folder" ? "folder" : "beside"}]`).checked = true;
     outState();
     render();
     log(`Fusion to SolidCraft ${s.version}, ${s.cadmpeg_version || "cadmpeg"}; settings in ${s.config}`);
+    $("#help-ver").textContent = s.version;
+    if (s.config) $("#help-config").textContent = s.config;
     const c = await invoke("check_setup");
     const el = $("#setup");
     if (!c.cadmpeg || !c.solidcraft_cli) {

@@ -9,6 +9,7 @@
   <nav class="tabs">
     <button class="tab on" data-page="convert">Convert Fusion files</button>
     <button class="tab" data-page="fasteners">Make fasteners</button>
+    <button id="help" class="help-btn" title="How to use Fusion to SolidCraft (F1)">? Help</button>
   </nav>
   <main id="page-convert" class="page">
     <section class="panel files">
@@ -18,6 +19,8 @@
           <button id="add-files" title="Pick .f3d/.f3z files; use it again for files in other folders">Add files...</button>
           <button id="add-folders" title="Pick one or more folders: every .f3d/.f3z in them is added">Add folders...</button>
           <label class="check" title="Add folders with the files in their subfolders"><input type="checkbox" id="recurse"> Include subfolders</label>
+          <label class="check" title="After Add files, show each file you picked, so you can check it is the right part"><input type="checkbox" id="show-added"> Show added files</label>
+          <button id="view" title="Show the selected file's part (Space)">View part</button>
           <button id="remove" title="Remove the selected files from the list (Delete)">Remove</button>
           <button id="clear">Clear</button>
         </div>
@@ -27,7 +30,7 @@
           <thead><tr><th class="c-name">File</th><th class="c-folder">Folder</th><th class="c-res">Result</th><th class="c-note">Notes</th></tr></thead>
           <tbody></tbody>
         </table>
-        <div id="empty" class="empty">Add files or folders, or drop them here.<br><span>Click, Ctrl-click and Shift-click select rows; double-click a converted file to show it.</span></div>
+        <div id="empty" class="empty">Add files or folders, or drop them here.<br><span>Click, Ctrl-click and Shift-click select rows; Space shows the selected part; double-click a converted file to open it.</span></div>
       </div>
     </section>
 
@@ -117,6 +120,155 @@
     <summary>Log <span id="setup" class="setup"></span></summary>
     <textarea id="log" readonly wrap="off" spellcheck="false"></textarea>
   </details>
+  <div id="card-back" class="card-back" hidden>
+    <div class="card" role="dialog" aria-modal="true" aria-labelledby="card-name">
+      <div class="card-head">
+        <div class="card-title"><div id="card-name"></div><div id="card-folder" class="card-folder"></div></div>
+        <div class="seg" id="card-tabs"><button data-v="3d">3D</button><button data-v="pic">Fusion picture</button></div>
+        <button id="card-x" class="card-x" title="Close (Esc)">&times;</button>
+      </div>
+      <div class="card-body">
+        <canvas id="card-3d"></canvas>
+        <img id="card-pic" alt="">
+        <div id="card-msg" class="card-msg"></div>
+      </div>
+      <div class="card-foot">
+        <div id="card-info" class="card-info"></div>
+        <span id="card-pos" class="card-pos"></span>
+        <button id="card-prev" title="Previous file (Left arrow)">&#9664; Previous</button>
+        <button id="card-next" title="Next file (Right arrow)">Next &#9654;</button>
+        <button id="card-remove" title="Take this file off the list (Delete)">Remove from list</button>
+        <button id="card-close" class="ok">Close</button>
+      </div>
+    </div>
+  </div>
+  <div id="help-back" class="card-back" hidden>
+    <div class="card help" role="dialog" aria-modal="true" aria-labelledby="help-title">
+      <div class="card-head">
+        <div class="card-title"><div id="help-title">Help</div><div class="card-folder">Fusion to SolidCraft <span id="help-ver"></span></div></div>
+        <button id="help-x" class="card-x" title="Close (Esc)">&times;</button>
+      </div>
+      <div class="help-main">
+        <nav id="help-nav">
+          <a href="#h-start">Getting started</a>
+          <a href="#h-files">Adding files</a>
+          <a href="#h-view">Viewing a part</a>
+          <a href="#h-options">Options</a>
+          <a href="#h-results">Results</a>
+          <a href="#h-fasteners">Making fasteners</a>
+          <a href="#h-keys">Keys</a>
+          <a href="#h-trouble">Problems</a>
+          <a href="#h-cli">Command line</a>
+          <a href="#h-about">About</a>
+        </nav>
+        <div id="help-body" tabindex="0">
+          <section id="h-start">
+            <h3>Getting started</h3>
+            <p>Fusion to SolidCraft turns Autodesk Fusion designs (<b>.f3d</b>) and assemblies (<b>.f3z</b>) into SolidCraft designs (<b>.sc</b>), many files at a time.</p>
+            <ol>
+              <li>Add the Fusion files: <b>Add files...</b>, <b>Add folders...</b>, or drop them on the list.</li>
+              <li>Choose where the .sc files go: next to each Fusion file, or all in one folder.</li>
+              <li>Press <b>Convert</b>. With more than one row selected, only those rows are converted.</li>
+            </ol>
+            <p>SolidCraft must be installed: the converter uses its command-line tool. The line beside <b>Log</b> at the bottom says whether it was found.</p>
+          </section>
+          <section id="h-files">
+            <h3>Adding files</h3>
+            <ul>
+              <li><b>Add files...</b> picks .f3d/.f3z files from one folder; use it again for files in other folders. It opens in the folder you last used.</li>
+              <li><b>Add folders...</b> adds every Fusion file in the folders you pick; with <b>Include subfolders</b> ticked, the files in their subfolders too.</li>
+              <li>Files and folders dropped on the list are added the same way.</li>
+              <li>A file already on the list isn't added twice.</li>
+              <li>Click a row to select it; Ctrl-click and Shift-click select more. <b>Remove</b> (or Delete) takes the selected rows off the list, <b>Clear</b> empties it.</li>
+              <li>Double-click a converted file to open its .sc; double-click one not converted yet to open the Fusion file.</li>
+            </ul>
+          </section>
+          <section id="h-view">
+            <h3>Viewing a part</h3>
+            <p>To make sure you have the right part before converting it, select its row and press <b>View part</b> (or Space). A card shows the part:</p>
+            <ul>
+              <li><b>Fusion picture</b>: the picture Fusion saved with the design. Not every file has one.</li>
+              <li><b>3D</b>: the part drawn from the file, every body where the design places it. Drag to turn it, Shift-drag (or right-drag) to move it, the wheel to zoom; double-click goes back to the starting view. Below it: the number of bodies and the overall size in mm and inches.</li>
+              <li><b>Previous</b> / <b>Next</b> (or the arrow keys) step through the list, or through the selected rows when several are selected.</li>
+              <li><b>Remove from list</b> (or Delete) takes a wrong pick off the list.</li>
+            </ul>
+            <p>With <b>Show added files</b> ticked, the card comes up by itself for the files you just picked with <b>Add files...</b> (not for folders or dropped files, which can be many).</p>
+            <p>"Faces not drawn" means a few faces couldn't be meshed for the view; the file and its conversion are not affected. An assembly whose parts are linked from other designs has nothing of its own to draw: add the part designs themselves.</p>
+          </section>
+          <section id="h-options">
+            <h3>Options</h3>
+            <ul>
+              <li><b>Rebuild as native SolidCraft features where possible</b>: a part machined from a block or bar (a block at any angle, a turned part, stacked plates, a hex or square fastener) is built again from SolidCraft features you can edit: holes with their counterbores, tapped holes named for their thread, pockets, slots, flats, chamfers and fillets. Each rebuild is checked against the original (size to 0.01 mm, volume to 0.05 %); a body that doesn't match stays imported. Off, every part is imported as a plain solid.</li>
+              <li><b>Leave off small edge breaks (0.010&Prime; or less)</b>: deburring chamfers and rounds of 0.25 mm or less don't stop a part being rebuilt; those edges come out sharp.</li>
+              <li><b>Save a preview picture (.png)</b> beside each .sc.</li>
+              <li><b>Save the Fusion timeline listing (.timeline.txt)</b>: the order and kinds of Fusion's features and their named parameters, for reference.</li>
+              <li><b>Keep the STEP file</b> the design was carried over in.</li>
+              <li><b>Replace .sc files that are already there</b>: off, a file whose .sc exists is skipped.</li>
+            </ul>
+            <p>The options and folders are remembered for next time.</p>
+          </section>
+          <section id="h-results">
+            <h3>Results</h3>
+            <table class="help-table">
+              <tr><td><span class="badge native">Native</span></td><td>Every body rebuilt as SolidCraft features and checked.</td></tr>
+              <tr><td><span class="badge partial">Partly native</span></td><td>Some bodies rebuilt (named "... (native)"), the rest imported; Notes says why.</td></tr>
+              <tr><td><span class="badge imported">Imported</span></td><td>Carried over as solids you can measure, export and print, but not edit as features. Notes gives the reason.</td></tr>
+              <tr><td><span class="badge skipped">Skipped</span></td><td>The .sc was already there and <b>Replace</b> is off.</td></tr>
+              <tr><td><span class="badge failed">Failed</span></td><td>No .sc made; Notes and the log say why.</td></tr>
+            </table>
+            <p>Each run writes a log (<b>f3dconvert-log-....csv</b>) in the output folder, or beside the first file: one line per file with its result, output, volume, time and note. <b>Open folder</b> opens the folder of the last converted file. The <b>Log</b> section at the bottom shows each step as it happens.</p>
+          </section>
+          <section id="h-fasteners">
+            <h3>Making fasteners</h3>
+            <p>The <b>Make fasteners</b> page builds standard screws, bolts, nuts and washers as native SolidCraft parts.</p>
+            <ol>
+              <li>Pick the system (metric ISO, inch ASME or BA to BS 93) and the kind of fastener.</li>
+              <li>Tick the sizes, and for screws and bolts the lengths. Lengths a size isn't made in are left out; type other lengths, separated by commas, in the box below the list.</li>
+              <li>Choose the folder and press <b>Make</b>. One .sc is made for each size and length.</li>
+            </ol>
+            <p>Metric threads are added as cosmetic threads; UNC and BA threads are named on the part. A preview picture and a STEP file can be saved as well.</p>
+          </section>
+          <section id="h-keys">
+            <h3>Keys</h3>
+            <table class="help-table">
+              <tr><td><kbd>F1</kbd></td><td>This help</td></tr>
+              <tr><td><kbd>Space</kbd></td><td>View the selected part</td></tr>
+              <tr><td><kbd>Delete</kbd></td><td>Remove the selected rows (in the card: the part shown)</td></tr>
+              <tr><td><kbd>Ctrl</kbd>+<kbd>A</kbd></td><td>Select every row</td></tr>
+              <tr><td><kbd>&larr;</kbd> <kbd>&rarr;</kbd></td><td>Previous / next part in the card</td></tr>
+              <tr><td><kbd>Esc</kbd></td><td>Close the card or this help</td></tr>
+            </table>
+          </section>
+          <section id="h-trouble">
+            <h3>Problems</h3>
+            <ul>
+              <li><b>"SolidCraft's command-line tool isn't at ..."</b>: install SolidCraft, or set the path to solidcraft-cli.exe as <code>solidcraft_cli</code> in the settings file (below).</li>
+              <li><b>A part is imported, not native</b>: the note says why: its stock or a feature isn't one the converter recognises, or the rebuild didn't match the original closely enough. The imported part is still correct.</li>
+              <li><b>An assembly gives nothing</b>: its parts may be linked from other Fusion designs rather than stored in the file. Export it from Fusion as an .f3z (which carries the linked designs), or convert the part designs.</li>
+              <li><b>A big assembly takes minutes</b>: that is normal; each body is rebuilt and checked in turn. <b>Stop</b> stops after the file being converted.</li>
+            </ul>
+            <p>Settings are kept in <code id="help-config">%APPDATA%\Fusion to SolidCraft\config.ini</code>.</p>
+          </section>
+          <section id="h-cli">
+            <h3>Command line</h3>
+            <p>For scripts, <code>f3dconvert.exe</code> in the install folder also runs without its window:</p>
+            <pre>f3dconvert --cli [--no-native] [--overwrite] [--keep-breaks] -o OUTFOLDER FILES-OR-FOLDERS
+f3dconvert --fastener FAMILY SIZE LENGTH|- OUTFOLDER
+f3dconvert --view FILE OUT.json</pre>
+            <p><code>--cli</code> converts with a preview picture and timeline listing for each file and exits with the number that failed. <code>--fastener</code> makes one fastener (for example <code>iso4017 M8 30</code>, or <code>ba_nut 8BA -</code> for a part with no length). <code>--view</code> writes what the View part card shows.</p>
+          </section>
+          <section id="h-about">
+            <h3>About</h3>
+            <p>Designed and directed by Ken Kroeker; written with Claude Code, Anthropic's AI coding assistant. Fusion files are read by <b>cadmpeg</b> (Apache-2.0), built into the app. Fastener dimensions come from the FreeCAD Fasteners workbench and BS 93 / BS 57.</p>
+            <p>Free software under the Apache License 2.0; see LICENSE and NOTICE in the source at <code>github.com/kjkroeker/fusion-to-solidcraft</code>.</p>
+            <p>Not made by or affiliated with Autodesk or SolidCraft.</p>
+          </section>
+        </div>
+      </div>
+      <div class="card-foot"><div class="card-info"></div><button id="help-close" class="ok">Close</button></div>
+    </div>
+  </div>
+  <script src="viewer.js"></script>
   <script src="app.js"></script>
   <script src="fasteners.js"></script>
 </body>
