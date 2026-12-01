@@ -19,7 +19,6 @@ for (const b of document.querySelectorAll(".tab")) {
     for (const t of document.querySelectorAll(".tab")) t.classList.toggle("on", t === b);
     $("#page-convert").hidden = b.dataset.page !== "convert";
     $("#page-fasteners").hidden = b.dataset.page !== "fasteners";
-    invoke("set_pref", { key: "page", value: b.dataset.page }).catch(() => {});
   };
 }
 
@@ -214,8 +213,8 @@ $("#f-open").onclick = () => F.lastFolder && invoke("open_path", { path: F.lastF
     $("#f-overwrite").checked = !!s.f_overwrite;
     const fam = F.cat.families.find((f) => f.id === s.f_family) || F.cat.families[0];
     F.system = fam.system;
+    // (the window always opens on Convert Fusion files)
     pickFamily(fam);
-    if (s.page === "fasteners") document.querySelector('.tab[data-page="fasteners"]').click();
   } catch (e) {
     fail(e);
   }

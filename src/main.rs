@@ -76,7 +76,6 @@ fn get_state() -> Value {
         "cadmpeg_version": cad::VERSION,
         "version": env!("CARGO_PKG_VERSION"),
         "config": ini_path(),
-        "page": ini.get(PREFS, "page").unwrap_or("convert"),
         "f_family": ini.get(PREFS, "f_family").unwrap_or(""),
         "f_folder": ini.get(PREFS, "f_folder").unwrap_or(""),
         "f_preview": flag(&ini, "f_preview", true),
