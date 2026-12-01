@@ -47,6 +47,9 @@ pub struct Prism {
     pub t1: f64,
     pub ents: Vec<Ent>,
     pub name: String,
+    /// A cut sketched on a plane of its own (origin, x_dir, y_dir), from t0 to t1 along
+    /// x_dir x y_dir, rather than across the axis: a keyway from its floor outward.
+    pub plane: Option<(V3, V3, V3)>,
 }
 
 #[derive(Debug)]
@@ -301,6 +304,34 @@ fn edge_fillets(b: &Brep) -> Vec<Fillet> {
         let at = add(add(line.f, mul(line.d, tp)), mul(unit(radial), rh));
         out.push(Fillet { r: minor, at, face: i, concave: false, hole_end: is_hole.then(|| (line, line.t(c), tp)) });
     }
+    // A pocket's floor fillet turning a rounded corner: an inside torus between the corner's
+    // wall (an inside cylinder of the ring's radius plus the round's, on its axis) and the
+    // floor (a flat across the axis, the round's radius from the ring). The sharp edge is
+    // the corner's arc on the floor.
+    for (i, f) in b.faces.iter().enumerate() {
+        let Surf::Torus { c, a, major, minor } = f.surf else { continue };
+        if !f.reversed {
+            continue;
+        }
+        let line = Line::of(c, a);
+        let rw = major + minor;
+        let wall = f.neighbours.iter().any(|&j| {
+            let g = &b.faces[j];
+            matches!(g.surf, Surf::Cyl { o, a: a2, r } if g.reversed && (r - rw).abs() < TOL && Line::of(o, a2).same(&line))
+        });
+        let floor = f.neighbours.iter().find_map(|&j| {
+            let (po, n) = b.faces[j].plane_normal()?;
+            (dot(n, a).abs() > 1.0 - ANG && ((line.t(po) - line.t(c)).abs() - minor).abs() < TOL).then(|| line.t(po))
+        });
+        let (true, Some(tp)) = (wall, floor) else { continue };
+        let ctr = f.centre();
+        let radial = sub(ctr, add(line.f, mul(line.d, line.t(ctr))));
+        if norm(radial) < 1e-9 {
+            continue;
+        }
+        let at = add(add(line.f, mul(line.d, tp)), mul(unit(radial), rw));
+        out.push(Fillet { r: minor, at, face: i, concave: true, hole_end: None });
+    }
     out
 }
 
@@ -526,7 +557,7 @@ pub fn plan(b: &Brep, bbox: [f64; 6], thread_specs: &[(f64, String)], breaks: f6
                     prisms: Vec::new(),
                     outer_thread: None,
                 };
-                return plan_on(b, (stock, vec![0]), thread_specs, &[], &[], &Breaks::default());
+                return plan_on(b, (stock, vec![0]), thread_specs, &[], &[], &Breaks::default(), false);
             }
         }
     }
@@ -661,15 +692,40 @@ pub fn plan(b: &Brep, bbox: [f64; 6], thread_specs: &[(f64, String)], breaks: f6
     let slack = fillets.iter().map(|f| f.r).chain(chamfers.iter().map(|c| c.first.max(c.second))).fold(0.0, f64::max);
     let mut first: Option<String> = None;
     if let Some(st) = find_box(b, bbox) {
-        match plan_on(b, st, thread_specs, &fillets, &chamfers, brk) {
+        match plan_on(b, st, thread_specs, &fillets, &chamfers, brk, false) {
             Ok(p) => return Ok(p),
             Err(e) => first = Some(e),
+        }
+        // Inside rounds that aren't a pocket's corners (along a pocket's floor): the pocket
+        // is cut sharp, then those edges are filleted.
+        if fillets.iter().any(|f| f.concave) {
+            // (a pocket's rounded corners stay its own: inside rounds along the axis of the
+            // floor fillet's turns round them)
+            let turns: Vec<V3> = fillets.iter().filter_map(|f| match b.faces[f.face].surf {
+                Surf::Torus { a, .. } if f.concave => Some(a),
+                _ => None,
+            }).collect();
+            let floor_rounds: Vec<Fillet> = fillets
+                .iter()
+                .filter(|f| !(f.concave && matches!(b.faces[f.face].surf, Surf::Cyl { a, .. } if turns.iter().any(|t| dot(*t, a).abs() > 1.0 - ANG))))
+                .cloned()
+                .collect();
+            if let Some(st) = find_box(b, bbox) {
+                match plan_on(b, st, thread_specs, &floor_rounds, &chamfers, brk, true) {
+                    Ok(p) => return Ok(p),
+                    Err(e) => {
+                        if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                            eprintln!("block with inside rounds filleted: {e}");
+                        }
+                    }
+                }
+            }
         }
     }
     // each axis a turned part could have, the likeliest first, until one plans
     let mut tfirst: Option<String> = None;
     for axis in turned_axes(b)? {
-        match turned_on(b, axis, slack).and_then(|st| plan_on(b, st, thread_specs, &fillets, &chamfers, brk)) {
+        match turned_on(b, axis, slack).and_then(|st| plan_on(b, st, thread_specs, &fillets, &chamfers, brk, false)) {
             Ok(p) => return Ok(p),
             Err(e) => {
                 if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
@@ -682,11 +738,12 @@ pub fn plan(b: &Brep, bbox: [f64; 6], thread_specs: &[(f64, String)], breaks: f6
         }
     }
     // a plate, lever or link: flat sections stacked along one direction
+    let mut pfirst: Option<String> = None;
     let skip: Vec<usize> = fillets.iter().map(|f| f.face).chain(fillet_corners(b, &fillets)).chain(chamfers.iter().map(|c| c.face)).chain(brk.faces.iter().copied()).collect();
     for d in plate_dirs(b) {
         let bosses = cross_bosses(b, d);
         let apart: Vec<usize> = bosses.iter().flat_map(|x| x.4.iter().copied()).collect();
-        match plate_on(b, d, &skip, &apart).and_then(|st| plan_on(b, st, thread_specs, &fillets, &chamfers, brk)) {
+        match plate_on(b, d, &skip, &apart).and_then(|st| plan_on(b, st, thread_specs, &fillets, &chamfers, brk, false)) {
             Ok(mut p) => {
                 p.bosses = bosses.iter().map(|x| (x.0, x.1, x.2, x.3)).collect();
                 return Ok(p);
@@ -695,16 +752,23 @@ pub fn plan(b: &Brep, bbox: [f64; 6], thread_specs: &[(f64, String)], breaks: f6
                 if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
                     eprintln!("plate along {:?}: {e}", d);
                 }
-                if tfirst.is_none() {
-                    tfirst = Some(e);
+                if pfirst.is_none() {
+                    pfirst = Some(e);
                 }
             }
         }
     }
+    // (when no axis looked turned, flat faces along it at the wrong places, the plate's
+    // reason says more)
+    let not_turned = |e: &String| e.starts_with("flats at two depths") || e.starts_with("a flat-sided recess round the axis");
+    let tfirst = match (tfirst, pfirst) {
+        (Some(t), Some(p)) if not_turned(&t) => Some(p),
+        (t, p) => t.or(p),
+    };
     Err(first.or(tfirst).unwrap_or_else(|| "not machined from a block or turned on a lathe (no stock found)".into()))
 }
 
-fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fillets: &[Fillet], chamfers: &[Chamfer], brk: &Breaks) -> Result<Plan, String> {
+fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fillets: &[Fillet], chamfers: &[Chamfer], brk: &Breaks, inside_rounds: bool) -> Result<Plan, String> {
     let (stock, stock_faces) = st;
     let n = b.faces.len();
     let mut used = vec![false; n];
@@ -718,7 +782,7 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
     }
     // (inside corners of a block's pockets are the pockets' own)
     let turned_stock = matches!(stock, Stock::Turned { .. });
-    let fillets: Vec<Fillet> = fillets.iter().filter(|f| !used[f.face] && (turned_stock || !f.concave)).cloned().collect();
+    let fillets: Vec<Fillet> = fillets.iter().filter(|f| !used[f.face] && (turned_stock || inside_rounds || !f.concave)).cloned().collect();
     for f in &fillets {
         used[f.face] = true;
     }
@@ -1035,6 +1099,8 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
     // What's left: pockets, slots and bosses, one per connected set of faces.
     let mut pockets = Vec::new();
     let mut seen = used.clone();
+    // (a pocket's floor joins its walls across the inside rounds filleted after it)
+    let bridge: Vec<usize> = if turned_stock { Vec::new() } else { fillets.iter().filter(|f| f.concave).map(|f| f.face).collect() };
     for start in 0..n {
         if seen[start] {
             continue;
@@ -1044,9 +1110,12 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
         let mut k = 0;
         while k < comp.len() {
             for &nb in &b.faces[comp[k]].neighbours {
-                if !seen[nb] {
-                    seen[nb] = true;
-                    comp.push(nb);
+                let across: Vec<usize> = if bridge.contains(&nb) { b.faces[nb].neighbours.clone() } else { vec![nb] };
+                for nb in across {
+                    if !seen[nb] {
+                        seen[nb] = true;
+                        comp.push(nb);
+                    }
                 }
             }
             k += 1;
@@ -1100,8 +1169,25 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
             _ => false,
         })
     };
-    let d = cands.into_iter().find(|&d| fits(d) && comp.iter().any(|&i| !matches!(b.faces[i].surf, Surf::Plane { n, .. } if dot(n, d).abs() > 1.0 - ANG)))
-        .ok_or_else(|| format!("{} that isn't straight-walled", what()))?;
+    let ok: Vec<V3> = cands.into_iter().filter(|&d| fits(d) && comp.iter().any(|&i| !matches!(b.faces[i].surf, Surf::Plane { n, .. } if dot(n, d).abs() > 1.0 - ANG))).collect();
+    // (a square recess's walls fit across too: the direction its walls open out along, first)
+    let opens = |d: V3| -> bool {
+        let Stock::Box { min, max, e } = stock else { return true };
+        let Some(k) = (0..3).find(|&k| dot(d, e[k]).abs() > 1.0 - ANG) else { return false };
+        let (s0, s1, d) = (min[k], max[k], e[k]);
+        let (mut h0, mut h1) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &i in comp {
+            let f = &b.faces[i];
+            if !matches!(f.surf, Surf::Plane { n, .. } if dot(n, d).abs() > 1.0 - ANG) {
+                for p in &f.verts {
+                    h0 = h0.min(dot(*p, d));
+                    h1 = h1.max(dot(*p, d));
+                }
+            }
+        }
+        (h1 - s1).abs() < TOL || (h0 - s0).abs() < TOL
+    };
+    let d = ok.iter().copied().find(|&d| opens(d)).or(ok.first().copied()).ok_or_else(|| format!("{} that isn't straight-walled", what()))?;
     let (s0, s1, d) = match stock {
         Stock::Box { min, max, e } => {
             let k = (0..3).find(|&k| dot(d, e[k]).abs() > 1.0 - ANG).ok_or_else(|| format!("{} at an angle to the stock", what()))?;
@@ -1790,7 +1876,11 @@ pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
                 "name": "Turned stock", "body_name": body}}));
             let w = cross(*d, *u);
             for p in prisms {
-                c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(add(*f, mul(*d, p.t0))), "x_dir": p3(*u), "y_dir": p3(w)}, "name": format!("{} outline", p.name)}}));
+                let (po, px, py) = match p.plane {
+                    Some((o, x, y)) => (add(o, mul(cross(x, y), p.t0)), x, y),
+                    None => (add(*f, mul(*d, p.t0)), *u, w),
+                };
+                c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(po), "x_dir": p3(px), "y_dir": p3(py)}, "name": format!("{} outline", p.name)}}));
                 push_ents(&mut c, &p.ents);
                 finish_sketch(&mut c, constrained);
                 c.push(json!({"command": "solid.extrude", "params": {"distance": r6(p.t1 - p.t0), "operation": "cut", "targets": [body], "name": p.name}}));
@@ -1798,7 +1888,44 @@ pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
         }
         Stock::Plate { .. } => {} // below
     }
+    let bosses_first = matches!(&plan.stock, Stock::Plate { slabs, .. } if !plan.bosses.is_empty() && slabs.iter().filter(|s| !s.2.is_empty()).all(|s| pieces(&s.2) != 1));
+    // Round bosses across a plate. (They come first, the first making the body, when no
+    // layer of the plate is in one piece: a rod joining two eyes holds the plate together.)
+    let boss_cmds = |k: usize, start: &V3, dir: &V3, r: &f64, len: &f64, new: bool| -> Vec<Value> {
+        let mut out = Vec::new();
+        let name = format!("Boss {} \u{2300}{:.3}", k + 1, 2.0 * r);
+        let op = |mut p: Value| {
+            if new {
+                p["operation"] = json!("new");
+                p["body_name"] = json!(body);
+            } else {
+                p["operation"] = json!("join");
+                p["targets"] = json!([body]);
+            }
+            p
+        };
+        if constrained {
+            let hh = if dir[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let x = unit(sub(hh, mul(*dir, dot(hh, *dir))));
+            let y = cross(*dir, x);
+            let o = mul(*dir, dot(*start, *dir));
+            let q = sub(*start, o);
+            out.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(o), "x_dir": p3(x), "y_dir": p3(y)}, "name": format!("{name} sketch")}}));
+            out.push(json!({"command": "sketch.draw.dimensioned", "params": {"command": "sketch.circle.center",
+                "params": {"center": [r4(dot(q, x)), r4(dot(q, y))], "radius": r4(*r)}, "as_drawn": true, "locate": true}}));
+            out.push(json!({"command": "sketch.finish", "params": {}}));
+            out.push(json!({"command": "solid.extrude", "params": op(json!({"distance": r6(*len), "name": name}))}));
+        } else {
+            out.push(json!({"command": "solid.cylinder", "params": op(json!({"radius": r6(*r), "height": r6(*len), "base": p3(*start), "axis": p3(*dir), "name": name}))}));
+        }
+        out
+    };
     if let Stock::Plate { d, u, slabs: plate_slabs } = &plan.stock {
+        if bosses_first {
+            for (k, (start, dir, r, len)) in plan.bosses.iter().enumerate() {
+                c.extend(boss_cmds(k, start, dir, r, len, k == 0));
+            }
+        }
         let w = cross(*d, *u);
         // (round bosses that run through several layers, a whole circle in some and part of a
         // bigger outline in others, are built as columns: see plate_columns)
@@ -1811,7 +1938,7 @@ pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
         let first = live.iter().copied().find(|&k| pieces(&slabs[k].2) == 1).or(live.first().copied());
         let mut order: Vec<usize> = first.into_iter().collect();
         order.extend(live.iter().copied().filter(|&k| Some(k) != first));
-        let mut made = !order.is_empty();
+        let mut made = !order.is_empty() || bosses_first;
         for (n, &k) in order.iter().enumerate() {
             let (t0, t1, ents, nd) = &slabs[k];
             if nd.iter().any(|v| v.abs() > 1e-9) {
@@ -1819,7 +1946,7 @@ pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
                 let m = (t0 + t1) / 2.0;
                 let loops = loop_tapers(ents, nd).unwrap_or_default();
                 // the material first (each slope its own extrude), then the holes
-                let mut first_new = n == 0;
+                let mut first_new = n == 0 && !bosses_first;
                 for want_outer in [true, false] {
                     let mut tapers: Vec<f64> = Vec::new();
                     for l in loops.iter().filter(|l| l.1 == want_outer) {
@@ -1862,7 +1989,7 @@ pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
             push_ents(&mut c, ents);
             finish_sketch(&mut c, constrained);
             let mut p = json!({"distance": r6(t1 - t0), "name": name});
-            if n == 0 {
+            if n == 0 && !bosses_first {
                 p["operation"] = json!("new");
                 p["body_name"] = json!(body);
             } else {
@@ -1890,22 +2017,9 @@ pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
             c.push(json!({"command": "solid.extrude", "params": p}));
         }
     }
-    for (k, (start, dir, r, len)) in plan.bosses.iter().enumerate() {
-        let name = format!("Boss {} \u{2300}{:.3}", k + 1, 2.0 * r);
-        if constrained {
-            let hh = if dir[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-            let x = unit(sub(hh, mul(*dir, dot(hh, *dir))));
-            let y = cross(*dir, x);
-            let o = mul(*dir, dot(*start, *dir));
-            let q = sub(*start, o);
-            c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(o), "x_dir": p3(x), "y_dir": p3(y)}, "name": format!("{name} sketch")}}));
-            c.push(json!({"command": "sketch.draw.dimensioned", "params": {"command": "sketch.circle.center",
-                "params": {"center": [r4(dot(q, x)), r4(dot(q, y))], "radius": r4(*r)}, "as_drawn": true, "locate": true}}));
-            c.push(json!({"command": "sketch.finish", "params": {}}));
-            c.push(json!({"command": "solid.extrude", "params": {"distance": r6(*len), "operation": "join", "targets": [body], "name": name}}));
-        } else {
-            c.push(json!({"command": "solid.cylinder", "params": {"radius": r6(*r), "height": r6(*len), "base": p3(*start), "axis": p3(*dir),
-                "operation": "join", "targets": [body], "name": name}}));
+    if !bosses_first {
+        for (k, (start, dir, r, len)) in plan.bosses.iter().enumerate() {
+            c.extend(boss_cmds(k, start, dir, r, len, false));
         }
     }
     for (k, p) in plan.pockets.iter().enumerate() {
@@ -2204,21 +2318,160 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
         return Err("an elliptic face (not turned)".into());
     }
 
-    // Flat faces along the axis: the sides of a prism, or flats.
+    let (mut tlo, mut thi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for fc in &b.faces {
+        for p in &fc.verts {
+            tlo = tlo.min(main.t(*p));
+            thi = thi.max(main.t(*p));
+        }
+    }
+    // Keyways: a flat floor facing out, with a wall either side of it facing the other
+    // across it. Each is sketched on its floor and cut outward; each end runs off the
+    // part, stops square, or is rounded (an end mill's).
+    let mut keyways: Vec<Prism> = Vec::new();
+    let mut keyway_faces: Vec<usize> = Vec::new();
+    let rmax_kw = b.faces.iter().flat_map(|fc| fc.verts.iter()).map(|p| main.dist(*p)).fold(0.0, f64::max) + 1.0;
+    for (fi, fc) in b.faces.iter().enumerate() {
+        let Some((o, n3)) = fc.plane_normal() else { continue };
+        let hf = dot(sub(o, f), n3);
+        if dot(n3, d).abs() > ANG || hf < TOL || keyway_faces.contains(&fi) {
+            continue;
+        }
+        // its walls: planes along the axis, square to it, facing into the keyway
+        let walls: Vec<(usize, V3, f64)> = fc
+            .neighbours
+            .iter()
+            .filter_map(|&j| {
+                let (oj, nj) = b.faces[j].plane_normal()?;
+                (dot(nj, d).abs() < ANG && dot(nj, n3).abs() < ANG).then(|| (j, nj, dot(sub(oj, f), nj)))
+            })
+            .collect();
+        if walls.len() != 2 || dot(walls[0].1, walls[1].1) > -1.0 + ANG || walls.iter().any(|x| x.2 > -TOL) {
+            continue;
+        }
+        let y3 = cross(n3, d); // the sketch's y: d x y3 = n3
+        let wy = |k: usize| walls[k].2 * dot(walls[k].1, y3).signum(); // the wall's place along y3
+        let (ya, yb) = (wy(0).min(wy(1)), wy(0).max(wy(1)));
+        let yof = |p: V3| dot(sub(p, f), y3);
+        if !fc.verts.iter().all(|p| yof(*p) > ya - TOL && yof(*p) < yb + TOL) {
+            continue;
+        }
+        let half = (yb - ya) / 2.0;
+        let ym = (ya + yb) / 2.0;
+        let mut faces = vec![fi, walls[0].0, walls[1].0];
+        let (mut w0, mut w1) = (f64::INFINITY, f64::NEG_INFINITY);
+        for &i in &faces {
+            for p in &b.faces[i].verts {
+                w0 = w0.min(main.t(*p));
+                w1 = w1.max(main.t(*p));
+            }
+        }
+        // the faces round it: the ends
+        let near: Vec<usize> = faces.iter().flat_map(|&i| b.faces[i].neighbours.iter().copied()).filter(|j| !faces.contains(j)).collect();
+        let mut end = |we: f64, out: f64| -> Option<(f64, bool)> {
+            // rounded: inside cylinders along the floor's normal, half the width, centred
+            let rounds: Vec<(usize, f64)> = near
+                .iter()
+                .filter_map(|&j| match b.faces[j].surf {
+                    Surf::Cyl { o, a, r } if b.faces[j].reversed && dot(a, n3).abs() > 1.0 - ANG && (r - half).abs() < TOL && (yof(o) - ym).abs() < TOL => Some((j, main.t(o))),
+                    _ => None,
+                })
+                .filter(|x| (x.1 - we).abs() < TOL + slack || ((x.1 - we).abs() - half).abs() < TOL) // (the floor may run on to the round's tip)
+                .collect();
+            if let Some(&(_, tc)) = rounds.first() {
+                faces.extend(rounds.iter().map(|x| x.0));
+                // (a round end may be in two halves: take both)
+                for &j in &near {
+                    if let Surf::Cyl { o, a, r } = b.faces[j].surf {
+                        if b.faces[j].reversed && dot(a, n3).abs() > 1.0 - ANG && (r - half).abs() < TOL && (main.t(o) - tc).abs() < TOL && !faces.contains(&j) {
+                            faces.push(j);
+                        }
+                    }
+                }
+                return Some((tc, true));
+            }
+            if (we - out).abs() < TOL + slack {
+                return Some((if out > we { out + 1.0 } else { out - 1.0 }, false));
+            }
+            // square: a flat across the axis between the walls
+            for &j in &near {
+                if let Some((po, n)) = b.faces[j].plane_normal() {
+                    if dot(n, d).abs() > 1.0 - ANG && (main.t(po) - we).abs() < TOL + slack && b.faces[j].verts.iter().all(|p| yof(*p) > ya - TOL && yof(*p) < yb + TOL) {
+                        faces.push(j);
+                        return Some((main.t(po), false));
+                    }
+                }
+            }
+            None
+        };
+        let dbg = std::env::var_os("F3DCONVERT_DEBUG").is_some();
+        let Some((ea, ra)) = end(w0, tlo) else {
+            if dbg {
+                eprintln!("  keyway on face {fi}: no end at t {w0:.4}");
+            }
+            continue;
+        };
+        let Some((eb, rb)) = end(w1, thi) else {
+            if dbg {
+                eprintln!("  keyway on face {fi}: no end at t {w1:.4}");
+            }
+            continue;
+        };
+        if dbg {
+            eprintln!("  keyway on face {fi}: t {ea:.4}{} .. {eb:.4}{}, y {ya:.4}..{yb:.4}", if ra { " round" } else { "" }, if rb { " round" } else { "" });
+        }
+        let mut e = vec![Ent::Line([ea, ya], [eb, ya]), Ent::Line([eb, yb], [ea, yb])];
+        e.push(if rb { Ent::Arc { s: [eb, ya], m: [eb + half, ym], e: [eb, yb] } } else { Ent::Line([eb, ya], [eb, yb]) });
+        e.push(if ra { Ent::Arc { s: [ea, yb], m: [ea - half, ym], e: [ea, ya] } } else { Ent::Line([ea, yb], [ea, ya]) });
+        // (the sketch's origin: the floor's foot on the axis)
+        let origin = add(f, mul(n3, hf));
+        keyways.push(Prism { t0: 0.0, t1: rmax_kw - hf, ents: e, name: format!("Keyway {}", keyways.len() + 1), plane: Some((origin, d, y3)) });
+        keyway_faces.extend(faces);
+    }
+    // Flat faces along the axis: the sides of a prism, or flats. Flats facing one way at
+    // different depths are steps (a flat milled deeper along part of its length): their
+    // stretches along the axis must not overlap.
+    let tspan = |fs: &[usize]| -> (f64, f64) {
+        let ts: Vec<f64> = fs.iter().flat_map(|&j| b.faces[j].verts.iter().map(|p| main.t(*p))).collect();
+        (ts.iter().copied().fold(f64::INFINITY, f64::min), ts.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+    };
     let mut flats: Vec<Flat> = Vec::new();
     let mut inward: Vec<Flat> = Vec::new(); // a slot's walls, facing the axis
     for (i, fc) in b.faces.iter().enumerate() {
+        if keyway_faces.contains(&i) {
+            continue;
+        }
         if let Some((o, n)) = fc.plane_normal() {
             if dot(n, d).abs() < ANG {
                 let n2 = [dot(n, u), dot(n, w)];
                 let l = n2[0].hypot(n2[1]);
                 let n2 = [n2[0] / l, n2[1] / l];
                 let hh = dot(sub(o, f), n);
-                let flats = if hh < TOL { &mut inward } else { &mut flats };
-                match flats.iter_mut().find(|x| (x.n2[0] - n2[0]).hypot(x.n2[1] - n2[1]) < ANG * 10.0) {
-                    Some(x) if (x.h - hh).abs() < TOL => x.faces.push(i),
-                    Some(_) => return Err("flats at two depths on one side".into()),
-                    None => flats.push(Flat { n2, h: hh, faces: vec![i] }),
+                let is_in = hh < TOL;
+                let flats = if is_in { &mut inward } else { &mut flats };
+                let same = |x: &Flat| (x.n2[0] - n2[0]).hypot(x.n2[1] - n2[1]) < ANG * 10.0;
+                if let Some(x) = flats.iter_mut().find(|x| same(x) && (x.h - hh).abs() < TOL) {
+                    x.faces.push(i);
+                } else if !flats.iter().any(|x| same(x)) || !is_in {
+                    flats.push(Flat { n2, h: hh, faces: vec![i] });
+                } else {
+                    return Err("flats at two depths on one side".into());
+                }
+            }
+        }
+    }
+    // (steps: each depth on its own stretch of the axis)
+    for k in 0..flats.len() {
+        for j in k + 1..flats.len() {
+            let (a, c) = (&flats[k], &flats[j]);
+            if (a.n2[0] - c.n2[0]).hypot(a.n2[1] - c.n2[1]) < ANG * 10.0 {
+                let ((a0, a1), (c0, c1)) = (tspan(&a.faces), tspan(&c.faces));
+                let apart = a0.is_finite() && c0.is_finite() && a1 - a0 > TOL && c1 - c0 > TOL && (a1 <= c0 + TOL || c1 <= a0 + TOL);
+                if !apart {
+                    if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                        eprintln!("  two depths: n2 {:?} h {:.4} t {:.4}..{:.4} | h {:.4} t {:.4}..{:.4}", a.n2, a.h, a0, a1, c.h, c0, c1);
+                    }
+                    return Err("flats at two depths on one side".into());
                 }
             }
         }
@@ -2241,13 +2494,6 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
     let k = flats.len();
     // A screwdriver slot: two walls facing each other across the axis, open at one end of
     // the part, with a floor across the axis at the other end of the walls.
-    let (mut tlo, mut thi) = (f64::INFINITY, f64::NEG_INFINITY);
-    for fc in &b.faces {
-        for p in &fc.verts {
-            tlo = tlo.min(main.t(*p));
-            thi = thi.max(main.t(*p));
-        }
-    }
     let slot: Option<(f64, f64, f64, [f64; 2], f64, f64)> = match inward.len() {
         0 => None,
         2 if inward[0].n2[0] * inward[1].n2[0] + inward[0].n2[1] * inward[1].n2[1] < -1.0 + ANG * 10.0 => {
@@ -2394,6 +2640,7 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
     let mut ents: Vec<Ent> = Vec::new();
     let mut used: Vec<usize> = flats.iter().chain(inward.iter()).chain(split.iter()).flat_map(|s| s.faces.iter().copied()).collect();
     used.extend(corner_round.iter().map(|x| x.3));
+    used.extend(keyway_faces.iter().copied());
     let mut planes: Vec<(f64, f64)> = Vec::new(); // t, outer r
     let mut plane_faces: Vec<usize> = Vec::new(); // the face of each
     let mut env: Vec<f64> = Vec::new(); // where the profile meets the prism's corners' radius
@@ -2407,6 +2654,9 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
     let envelope = closed
         && !b.faces.iter().any(|fc| matches!(fc.surf, Surf::Cyl { o, a, .. } if !fc.reversed && Line::of(o, a).same(&main)) && fc.verts.iter().any(|p| on_flats_exact(*p)));
     for (i, fc) in b.faces.iter().enumerate() {
+        if keyway_faces.contains(&i) {
+            continue;
+        }
         let pts: Vec<[f64; 2]> = fc.verts.iter().map(|p| tr(*p)).collect();
         // (a face whose edge only touches the flats, as a chamfer's circle may, stops short of the corners)
         let far_on_flats = || -> bool {
@@ -2870,7 +3120,7 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
             4 => "Square".to_string(),
             _ => format!("{k} flats"),
         };
-        prisms.push(Prism { t0: lo, t1: hi, ents: e, name });
+        prisms.push(Prism { t0: lo, t1: hi, ents: e, name, plane: None });
     } else {
         for (j, s) in flats.iter().enumerate() {
             let (lo, hi) = span_of(&s.faces);
@@ -2885,7 +3135,7 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
                 Ent::Line(at(m, m), at(-m, m)),
                 Ent::Line(at(-m, m), at(-m, 0.0)),
             ];
-            prisms.push(Prism { t0: lo, t1: hi, ents: e, name: format!("Flat {}", j + 1) });
+            prisms.push(Prism { t0: lo, t1: hi, ents: e, name: format!("Flat {}", j + 1), plane: None });
         }
     }
     if let Some((mut t0, mut t1, wend, n2, ha, hb)) = slot {
@@ -2905,7 +3155,7 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
             Ent::Line(at(m, hb), at(-m, hb)),
             Ent::Line(at(-m, hb), at(-m, ha)),
         ];
-        prisms.push(Prism { t0, t1, ents: e, name: "Slot".into() });
+        prisms.push(Prism { t0, t1, ents: e, name: "Slot".into(), plane: None });
     }
     if let Some((w, open, ord)) = &socket {
         let meet = |a: &Flat, b: &Flat| -> [f64; 2] {
@@ -2921,8 +3171,9 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
             4 => "Square socket".to_string(),
             _ => format!("{k2}-sided socket"),
         };
-        prisms.push(Prism { t0, t1, ents: e, name });
+        prisms.push(Prism { t0, t1, ents: e, name, plane: None });
     }
+    prisms.extend(keyways);
     if let Some(s) = &split {
         // the other half, cut away along the whole part
         let m = rmax_all * 1.5 + 1.0;
@@ -2934,7 +3185,7 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
             Ent::Line(at(m, m), at(-m, m)),
             Ent::Line(at(-m, m), at(-m, 0.0)),
         ];
-        prisms.push(Prism { t0: tlo - 1.0, t1: thi + 1.0, ents: e, name: "Split".into() });
+        prisms.push(Prism { t0: tlo - 1.0, t1: thi + 1.0, ents: e, name: "Split".into(), plane: None });
     }
     Ok((Stock::Turned { f, d, u, ents, prisms, outer_thread }, used))
 }
@@ -2959,43 +3210,113 @@ fn plate_dirs(b: &Brep) -> Vec<V3> {
 /// A plate along d: every face square to d (its levels) or running along it (the walls of
 /// its outline: flat, or round about an axis along d). A bore with a modelled thread is
 /// left to the holes. Rounded and chamfered edges (`skip`) are made afterwards.
-/// Round bosses standing out of a plate's side, across the plate's direction d: an outside
-/// cylinder all the way round, square to d, its end a flat disc, standing on a flat face square
-/// to its axis. (start, axis out of the face, radius, length, its faces: cylinder and end)
+/// Round bosses standing out of a plate's side: an outside cylinder all the way round, its
+/// ends each a flat disc (free), a flat face it stands on (square to its axis or sloped: then
+/// it starts deeper, its whole circle inside), or a round boss it runs into (a rod between
+/// two eyes: it starts inside the eye's ring, clear of its bore). (start, axis, radius,
+/// length, its faces: cylinder and free ends)
 fn cross_bosses(b: &Brep, d: V3) -> Vec<(V3, V3, f64, f64, Vec<usize>)> {
     let mut out = Vec::new();
     for (i, f) in b.faces.iter().enumerate() {
         let Surf::Cyl { o, a, r } = f.surf else { continue };
-        if f.reversed || dot(a, d).abs() > ANG || f.sweep < 2.0 * PI - 0.05 {
+        if f.reversed || dot(a, d).abs() > 1.0 - ANG || f.sweep < 2.0 * PI - 0.05 {
             continue;
         }
         let line = Line::of(o, a);
-        // its flat neighbours square to the axis: the end (a disc of its radius) and the face it stands on
-        let mut end: Option<(usize, f64)> = None;
-        let mut base: Option<f64> = None;
+        // each end: (t of the face along the axis, how far on into the material, a free end's face)
+        let mut ends: Vec<(f64, f64, Option<usize>)> = Vec::new();
+        let mut square_base = false;
+        let mut ok = true;
         for &j in &f.neighbours {
-            let Some((po, n)) = b.faces[j].plane_normal() else { continue };
-            if dot(n, a).abs() < 1.0 - ANG {
-                continue;
-            }
-            // (or a ring: the end of a boss a hole runs through, the holes take the hole)
             let g = &b.faces[j];
-            let ring = g.neighbours.iter().filter(|&&k| k != i).find_map(|&k| match b.faces[k].surf {
-                Surf::Cyl { o: oh, a: ah, r: rh } if b.faces[k].reversed && dot(ah, a).abs() > 1.0 - ANG && rh < r && line.dist(oh) < r - rh => Some(rh),
-                _ => None,
-            });
-            let ring_ok = ring.is_some_and(|rh| g.neighbours.len() == 2 && (g.area - PI * (r * r - rh * rh)).abs() < 0.01 * PI * r * r);
-            let disc = ring_ok || ((g.area - PI * r * r).abs() < 0.01 * PI * r * r && g.neighbours.len() == 1);
-            if disc {
-                end = Some((j, line.t(po)));
-            } else {
-                base = Some(line.t(po));
+            match g.surf {
+                Surf::Plane { .. } => {
+                    let (po, n) = g.plane_normal().unwrap();
+                    let c = dot(n, a).abs();
+                    if c < ANG {
+                        ok = false; // a flat along it: not a plain round boss
+                        break;
+                    }
+                    let tc = dot(sub(po, line.f), n) / dot(line.d, n);
+                    if c < 1.0 - ANG {
+                        ends.push((tc, r * (1.0 - c * c).sqrt() / c, None));
+                        continue;
+                    }
+                    // (a ring: the end of a boss a hole runs through, the holes take the hole)
+                    let ring = g.neighbours.iter().filter(|&&k| k != i).find_map(|&k| match b.faces[k].surf {
+                        Surf::Cyl { o: oh, a: ah, r: rh } if b.faces[k].reversed && dot(ah, a).abs() > 1.0 - ANG && rh < r && line.dist(oh) < r - rh => Some(rh),
+                        _ => None,
+                    });
+                    let ring_ok = ring.is_some_and(|rh| g.neighbours.len() == 2 && (g.area - PI * (r * r - rh * rh)).abs() < 0.01 * PI * r * r);
+                    let disc = ring_ok || ((g.area - PI * r * r).abs() < 0.01 * PI * r * r && g.neighbours.len() == 1);
+                    if disc {
+                        ends.push((tc, 0.0, Some(j)));
+                    } else {
+                        square_base = true;
+                        // (a base split in several faces at one level is one end)
+                        if !ends.iter().any(|e| e.1 == 0.0 && e.2.is_none() && (e.0 - tc).abs() < TOL) {
+                            ends.push((tc, 0.0, None));
+                        }
+                    }
+                }
+                // an eye: an outside cylinder square to the rod, its axis crossing the rod's
+                Surf::Cyl { o: oe, a: ae, r: re } if !g.reversed && dot(ae, a).abs() < ANG => {
+                    let le = Line::of(oe, ae);
+                    // (where the axes cross: the foot of the eye's axis on the rod's)
+                    let w = cross(a, ae);
+                    if norm(w) < 1e-9 || dot(sub(oe, line.f), unit(w)).abs() > TOL || re <= r {
+                        ok = false;
+                        break;
+                    }
+                    // where the rod's axis meets the eye's
+                    let n2 = unit(cross(ae, w)); // square to the eye's axis, in the rod's plane
+                    let te = dot(sub(oe, line.f), n2) / dot(a, n2);
+                    // its bore, if any (an inside cylinder on the eye's axis)
+                    let bore = b
+                        .faces
+                        .iter()
+                        .filter_map(|h| match h.surf {
+                            Surf::Cyl { o: ob, a: ab, r: rb } if h.reversed && Line::of(ob, ab).same(&le) => Some(rb),
+                            _ => None,
+                        })
+                        .fold(0.0, f64::max);
+                    // the rod's end disc lies within the ring between s_min and s_max from
+                    // the eye's axis: halfway
+                    let s_max = (re * re - r * r).sqrt();
+                    if bore >= s_max - TOL {
+                        ok = false; // no room: the rod would break into the bore
+                        break;
+                    }
+                    ends.push((te, -(bore + s_max) / 2.0, None)); // (negative: an eye, this far from its axis)
+                }
+                _ => {
+                    ok = false;
+                    break;
+                }
             }
         }
-        let (Some((j, te)), Some(tb)) = (end, base) else { continue };
-        let dir = if te > tb { line.d } else { mul(line.d, -1.0) };
-        let start = add(line.f, mul(line.d, tb));
-        out.push((start, dir, r, (te - tb).abs(), vec![i, j]));
+        if !ok || ends.len() != 2 {
+            continue;
+        }
+        // a boss square to d stands on a square base; others need a sloped base or eyes
+        if square_base && dot(a, d).abs() > ANG {
+            continue;
+        }
+        ends.sort_by(|x, y| x.0.total_cmp(&y.0));
+        let ((t0, k0, f0), (t1, k1, f1)) = (ends[0], ends[1]);
+        // the rod from t0 to t1: an eye's end that far from its axis, towards the rod; a
+        // sloped base's on into the material
+        if f0.is_some() && f1.is_some() {
+            continue; // free at both ends: not standing on anything
+        }
+        // (k: a sloped base's run-on, or minus an eye's distance from its axis)
+        let (lo, hi) = (t0 - k0, t1 + k1);
+        if hi - lo < TOL {
+            continue;
+        }
+        let mut faces = vec![i];
+        faces.extend([f0, f1].into_iter().flatten());
+        out.push((add(line.f, mul(line.d, lo)), line.d, r, hi - lo, faces));
     }
     out
 }
@@ -3058,7 +3379,7 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
             Surf::Cyl { .. } | Surf::Cone { .. } if f.reversed => {}
             _ => {
                 if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
-                    eprintln!("  face {i} stops the plate along {d:?}: {}{} {:?} centre {:?}", if f.reversed { "inside " } else { "" }, f.kind(), f.surf, f.centre());
+                    eprintln!("  face {i} stops the plate along {d:?}: {}{} {:?} centre {:?} sweep {:.3} ax {:?} area {:.2} nb {:?}", if f.reversed { "inside " } else { "" }, f.kind(), f.surf, f.centre(), f.sweep, f.ax, f.area, f.neighbours);
                 }
                 return Err(format!("a {} face in a plate", f.kind()));
             }
