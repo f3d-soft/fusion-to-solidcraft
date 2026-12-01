@@ -100,9 +100,9 @@ Apache License 2.0 (`LICENSE`); `NOTICE` lists the work this project includes an
 
 ## Credits
 
-Designed and directed by Ken Kroeker. The code, documentation and drawing tools were written
+Designed and directed by f3d-soft. The code, documentation and drawing tools were written
 with [Claude Code](https://claude.com/claude-code), Anthropic's AI coding assistant (Claude
-Opus), working with him session by session; commits carry a `Co-Authored-By: Claude` line.
+Opus), working with its designer session by session; commits carry a `Co-Authored-By: Claude` line.
 Fusion files are read by [cadmpeg](https://github.com/cadmpeg/cadmpeg); fastener dimensions
 come from the [FreeCAD Fasteners workbench](https://github.com/shaise/FreeCAD_FastenersWB)
 and BS 93 / BS 57.
@@ -157,7 +157,8 @@ For each file:
    Every sketch is fully constrained: the block and the holes are drawn with their sizes and
    positions as dimensions, and every other sketch is given its constraints and dimensions
    by SolidCraft's Auto Constrain (only what holds exactly), so a size can be changed in the
-   timeline. A body SolidCraft can't build that way, or whose build doesn't match, is built
+   timeline. (A sketch of more than 250 pieces, such as a gear's teeth, is left unconstrained:
+   Auto Constrain would take minutes over it.) A body SolidCraft can't build that way, or whose build doesn't match, is built
    again the plain way (a box, cylinder cuts, unconstrained sketches) before it is imported.
    Each body is built on its own in SolidCraft (each feature checked by its kernel as it
    is made), exported and compared with the original (`src/verify.rs`): every face of the
@@ -240,6 +241,12 @@ move the `rev` of all six in `Cargo.toml` and `CADMPEG_REV` in `build.rs` togeth
 and run the regression set. Until then nothing about cadmpeg changes.
 
 Settings: `%APPDATA%\Fusion to SolidCraft\config.ini`.
+
+New versions: the window's title shows the version, and at start the app asks GitHub's API
+for the latest release of f3d-soft/fusion-to-solidcraft (the only time it goes online; nothing
+about you or your files is sent). A newer release shows a **Download** button beside Help that
+opens the release page. Help › About has the setting to turn the check off
+(`check_updates=0` in the settings file).
 
 ## Build
 

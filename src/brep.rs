@@ -301,6 +301,20 @@ fn refit(faces: &mut [Face], samples: &Value) {
     // (a free-form face among other free-form faces may be a thread's; one among plain faces
     // only, such as a drafted corner a kernel stored as a spline, may be any plain shape)
     let lone: Vec<bool> = faces.iter().map(|f| f.neighbours.iter().all(|&j| !matches!(faces[j].surf, Surf::Other(_)))).collect();
+    // (a lone face between flat faces only, such as a dished end in a turned cap, has no
+    // neighbour's axis: it may be round any axis in the body)
+    let body_axes: Vec<(V3, V3)> = {
+        let mut v: Vec<(V3, V3)> = Vec::new();
+        for f in faces.iter() {
+            if let Some((o, a)) = axis_of(f) {
+                if !v.iter().any(|(o2, a2)| norm(sub(a, *a2)) < 1e-6 && dist(line_foot(o, a), line_foot(*o2, *a2)) < 1e-4) {
+                    v.push((o, a));
+                }
+            }
+        }
+        v
+    };
+    let near_axes: Vec<Vec<(V3, V3)>> = near_axes.into_iter().enumerate().map(|(i, v)| if v.is_empty() && lone[i] { body_axes.clone() } else { v }).collect();
     // (the normals of the flat faces next to each face)
     let near_planes: Vec<Vec<V3>> = faces
         .iter()

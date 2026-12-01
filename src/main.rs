@@ -68,6 +68,7 @@ fn get_state() -> Value {
         "ignore_breaks": flag(&ini, "ignore_breaks", true),
         "recurse": flag(&ini, "recurse", true),
         "show_added": flag(&ini, "show_added", true),
+        "check_updates": flag(&ini, "check_updates", true),
         "out_mode": ini.get(PREFS, "out_mode").unwrap_or("beside"),
         "out_folder": ini.get(PREFS, "out_folder").unwrap_or(""),
         "last_folder": ini.get(PREFS, "last_folder").unwrap_or(""),
@@ -301,6 +302,17 @@ fn open_path(path: String) -> Result<(), String> {
     cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// The project's page on GitHub (a new release): opened in the default browser. Only that
+/// site's pages, so the window can't be made to open anything else.
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    const SITE: &str = "https://github.com/f3d-soft/fusion-to-solidcraft";
+    if !(url == SITE || url.starts_with(&format!("{SITE}/"))) || url.chars().any(|c| c == '"' || c.is_whitespace()) {
+        return Err("not the project's page".into());
+    }
+    std::process::Command::new("explorer.exe").arg(&url).spawn().map(|_| ()).map_err(|e| e.to_string())
+}
+
 fn cli(args: &[String]) -> i32 {
     let mut native = true;
     let mut overwrite = false;
@@ -366,6 +378,15 @@ fn main() {
             }
         };
         let breaks = std::env::var("F3DCONVERT_BREAKS").ok().and_then(|v| v.parse().ok()).unwrap_or(BREAKS_MM);
+        if std::env::var_os("F3DCONVERT_FACES").is_some() {
+            for (i, f) in b.faces.iter().enumerate() {
+                let c = f.centre();
+                println!("face {i}: {}{} area {:.4} centre [{:.3}, {:.3}, {:.3}] nb {:?} {:?}", if f.reversed { "inside " } else { "" }, f.kind(), f.area, c[0], c[1], c[2], f.neighbours, f.surf);
+                if std::env::var("F3DCONVERT_FACES").as_deref() == Ok("2") {
+                    println!("  verts {:?}", f.verts.iter().map(|p| p.map(|x| (x * 1000.0).round() / 1000.0)).collect::<Vec<_>>());
+                }
+            }
+        }
         match recognise::plan(&b, bbox, &[], breaks) {
             Ok(p) => {
                 println!("{} pockets, {} holes", p.pockets.len(), p.holes.len());
@@ -409,7 +430,14 @@ fn main() {
                 let _ = w.set_focus();
             }
         }))
-        .invoke_handler(tauri::generate_handler![get_state, set_pref, scan, check_setup, convert_files, cancel, open_path, fastener_catalog, make_fasteners, view_part])
+        .setup(|app| {
+            // the version beside the name in the title bar
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.set_title(&format!("Fusion to SolidCraft {}", env!("CARGO_PKG_VERSION")));
+            }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![get_state, set_pref, scan, check_setup, convert_files, cancel, open_path, open_url, fastener_catalog, make_fasteners, view_part])
         .run(tauri::generate_context!())
         .expect("error while running Fusion to SolidCraft");
 }

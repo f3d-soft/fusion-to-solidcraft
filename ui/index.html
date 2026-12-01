@@ -9,6 +9,7 @@
   <nav class="tabs">
     <button class="tab on" data-page="convert">Convert Fusion files</button>
     <button class="tab" data-page="fasteners">Make fasteners</button>
+    <span id="update" class="update" hidden><span id="update-text"></span> <button id="update-get">Download</button></span>
     <button id="help" class="help-btn" title="How to use Fusion to SolidCraft (F1)">? Help</button>
   </nav>
   <main id="page-convert" class="page">
@@ -198,7 +199,7 @@
           <section id="h-options">
             <h3>Options</h3>
             <ul>
-              <li><b>Rebuild as native SolidCraft features where possible</b>: a part machined from a block or bar (a block at any angle, a turned part, stacked plates, a hex or square fastener) is built again from SolidCraft features you can edit: holes with their counterbores, tapped holes named for their thread, pockets, slots, flats, chamfers and fillets. Its sketches are fully constrained, so each size is a dimension you can change in SolidCraft's timeline. Each rebuild is checked against the original (size to 0.01 mm, volume to 0.05 %); a body that doesn't match stays imported. Off, every part is imported as a plain solid.</li>
+              <li><b>Rebuild as native SolidCraft features where possible</b>: a part machined from a block or bar (a block at any angle, a turned part, stacked plates, a hex or square fastener) is built again from SolidCraft features you can edit: holes with their counterbores, tapped holes named for their thread, pockets, slots, flats, chamfers and fillets. Its sketches are fully constrained (all but very large ones, such as a gear's teeth), so each size is a dimension you can change in SolidCraft's timeline. Each rebuild is checked against the original (size to 0.01 mm, volume to 0.05 %); a body that doesn't match stays imported. Off, every part is imported as a plain solid.</li>
               <li><b>Leave off small edge breaks (0.010&Prime; or less)</b>: deburring chamfers and rounds of 0.25 mm or less don't stop a part being rebuilt; those edges come out sharp.</li>
               <li><b>Save a preview picture (.png)</b> beside each .sc.</li>
               <li><b>Save the Fusion timeline listing (.timeline.txt)</b>: the order and kinds of Fusion's features and their named parameters, for reference.</li>
@@ -259,9 +260,11 @@ f3dconvert --view FILE OUT.json</pre>
           </section>
           <section id="h-about">
             <h3>About</h3>
-            <p>Designed and directed by Ken Kroeker; written with Claude Code, Anthropic's AI coding assistant. Fusion files are read by <b>cadmpeg</b> (Apache-2.0), built into the app. Fastener dimensions come from the FreeCAD Fasteners workbench and BS 93 / BS 57.</p>
-            <p>Free software under the Apache License 2.0; see LICENSE and NOTICE in the source at <code>github.com/kjkroeker/fusion-to-solidcraft</code>.</p>
+            <p>Designed and directed by f3d-soft; written with Claude Code, Anthropic's AI coding assistant. Fusion files are read by <b>cadmpeg</b> (Apache-2.0), built into the app. Fastener dimensions come from the FreeCAD Fasteners workbench and BS 93 / BS 57.</p>
+            <p>Free software under the Apache License 2.0; see LICENSE and NOTICE in the source at <code>github.com/f3d-soft/fusion-to-solidcraft</code>.</p>
             <p>Not made by or affiliated with Autodesk or SolidCraft.</p>
+            <p><label><input type="checkbox" id="check-updates"> Tell me when a new version is out</label><br>
+            <span class="note">At start the app asks GitHub for the latest release (nothing about you or your files is sent); a newer one shows a <b>Download</b> button beside Help.</span></p>
           </section>
         </div>
       </div>

@@ -99,6 +99,11 @@ summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
 }
 
 /* help */
+.update { margin-left: auto; align-self: center; display: flex; align-items: center; gap: 8px; padding: 2px 4px 2px 12px; border-radius: 15px; background: #e8f6ee; border: 1px solid #a7dcbc; color: #146c3c; font-weight: 600; }
+.update[hidden] { display: none; }
+.update button { height: 24px; padding: 0 12px; border-radius: 12px; background: #1d8a4f; border-color: #1d8a4f; color: #fff; font-weight: 600; }
+.update:not([hidden]) + .help-btn { margin-left: 8px; }
+.note { color: var(--muted); font-size: 12px; }
 .help-btn { margin-left: auto; align-self: center; height: 26px; padding: 0 12px; border-radius: 13px; color: var(--accent); border-color: #b9cdf7; background: #fff; font-weight: 600; }
 .card.help { width: min(900px, 100%); height: min(720px, 100%); }
 #help-title { font-weight: 700; font-size: 15px; }

@@ -1,8 +1,8 @@
 {
   "productName": "Fusion to SolidCraft",
   "mainBinaryName": "f3dconvert",
-  "version": "1.7.0",
-  "identifier": "com.ken.f3dconvert",
+  "version": "1.8.0",
+  "identifier": "com.f3d-soft.f3dconvert",
   "build": {
     "frontendDist": "ui"
   },
@@ -27,8 +27,8 @@
   "bundle": {
     "active": true,
     "targets": ["nsis"],
-    "publisher": "Ken Kroeker",
-    "copyright": "Ken Kroeker",
+    "publisher": "f3d-soft",
+    "copyright": "Copyright 2026 f3d-soft",
     "category": "Utility",
     "shortDescription": "Converts Fusion .f3d/.f3z files to SolidCraft designs",
     "longDescription": "Batch conversion of Autodesk Fusion designs and assemblies to SolidCraft .sc designs. Parts machined from a block or bar are rebuilt as native SolidCraft features and checked against the original; others are imported.",

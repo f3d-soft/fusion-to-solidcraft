@@ -490,6 +490,38 @@ $("#stop").onclick = () => {
 };
 $("#open-out").onclick = () => lastOut && invoke("open_path", { path: lastOut }).catch(fail);
 
+// ----- a newer release ---------------------------------------------------------------
+// Asks GitHub once at start for the latest release; a newer one shows a Download button.
+const RELEASES = "https://github.com/f3d-soft/fusion-to-solidcraft/releases";
+const newer = (a, b) => {
+  const pa = a.split(".").map(Number), pb = b.split(".").map(Number);
+  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
+    const x = pa[i] || 0, y = pb[i] || 0;
+    if (x !== y) return x > y;
+  }
+  return false;
+};
+async function checkUpdate(current) {
+  try {
+    const ctl = new AbortController();
+    setTimeout(() => ctl.abort(), 10000);
+    const r = await fetch("https://api.github.com/repos/f3d-soft/fusion-to-solidcraft/releases/latest",
+      { headers: { Accept: "application/vnd.github+json" }, signal: ctl.signal, cache: "no-store" });
+    if (!r.ok) return;
+    const rel = await r.json();
+    const v = String(rel.tag_name || "").replace(/^v/i, "");
+    if (!/^\d+(\.\d+)*$/.test(v) || !newer(v, current)) return;
+    const url = String(rel.html_url || "").startsWith(RELEASES) ? rel.html_url : RELEASES;
+    $("#update-text").textContent = `Version ${v} is available`;
+    $("#update-get").onclick = () => (T ? invoke("open_url", { url }) : Promise.resolve(window.open(url))).catch(fail);
+    $("#update").hidden = false;
+    log(`Version ${v} is available: ${url}`);
+  } catch (e) {
+    // offline, or GitHub not answering: say nothing
+  }
+}
+$("#check-updates").onchange = (e) => invoke("set_pref", { key: "check_updates", value: e.target.checked ? "1" : "0" }).catch(fail);
+
 // ----- start ------------------------------------------------------------------------
 (async () => {
   try {
@@ -508,6 +540,8 @@ $("#open-out").onclick = () => lastOut && invoke("open_path", { path: lastOut })
     render();
     log(`Fusion to SolidCraft ${s.version}, ${s.cadmpeg_version || "cadmpeg"}; settings in ${s.config}`);
     $("#help-ver").textContent = s.version;
+    $("#check-updates").checked = s.check_updates !== false;
+    if (s.check_updates !== false) checkUpdate(s.version);
     if (s.config) $("#help-config").textContent = s.config;
     const c = await invoke("check_setup");
     const el = $("#setup");
