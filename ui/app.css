@@ -145,3 +145,7 @@ summary { cursor: pointer; color: var(--muted); font-size: 12.5px; }
 .card-pos { color: var(--muted); margin-right: 4px; }
 .card-foot .ok { background: var(--accent); border-color: var(--accent); color: #fff; min-width: 80px; }
 .card-foot .ok:hover:not(:disabled) { background: #1d4fd0; }
+th[data-sort] { cursor: pointer; user-select: none; }
+th[data-sort]:hover { color: var(--ink); }
+th[data-sort].asc::after { content: " B2"; font-size: 9px; }
+th[data-sort].desc::after { content: " BC"; font-size: 9px; }

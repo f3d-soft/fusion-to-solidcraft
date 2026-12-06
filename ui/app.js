@@ -64,6 +64,45 @@ function render() {
   void done;
 }
 
+// ----- sorting: a header click sorts the list by that column, again the other way ----------
+// (Result puts what still needs work first: imported, partly native, failed, then native)
+const RANK = { imported: 0, partial: 1, failed: 2, native: 3, skipped: 4, working: 5 };
+const KEY = {
+  name: (r) => split(r.path)[0].toLowerCase(),
+  folder: (r) => split(r.path)[1].toLowerCase(),
+  result: (r) => RANK[r.result] ?? 6,
+  note: (r) => (r.note || "￿").toLowerCase(),
+};
+let sortBy = null; // {col, dir}
+function applySort() {
+  if (!sortBy) return;
+  const key = KEY[sortBy.col];
+  const picked = new Set([...sel].map((i) => rows[i]));
+  const anchorRow = rows[anchor];
+  const name = KEY.name;
+  rows = rows
+    .map((r, i) => [r, i])
+    .sort(([a, i], [b, j]) => {
+      const x = key(a), y = key(b);
+      const c = x < y ? -1 : x > y ? 1 : 0;
+      // (ties by file name, then as they were)
+      return sortBy.dir * c || (name(a) < name(b) ? -1 : name(a) > name(b) ? 1 : i - j);
+    })
+    .map(([r]) => r);
+  sel = new Set(rows.flatMap((r, i) => (picked.has(r) ? [i] : [])));
+  anchor = anchorRow ? rows.indexOf(anchorRow) : -1;
+}
+for (const th of document.querySelectorAll("#list th[data-sort]")) {
+  th.addEventListener("click", () => {
+    const col = th.dataset.sort;
+    sortBy = { col, dir: sortBy?.col === col ? -sortBy.dir : 1 };
+    for (const h of document.querySelectorAll("#list th[data-sort]")) h.classList.remove("asc", "desc");
+    th.classList.add(sortBy.dir > 0 ? "asc" : "desc");
+    applySort();
+    render();
+  });
+}
+
 function addPaths(paths) {
   const have = new Set(rows.map((r) => r.path.toLowerCase()));
   const added = [];
@@ -74,8 +113,9 @@ function addPaths(paths) {
     added.push(p);
   }
   const n = added.length;
+  applySort();
   render();
-  status(n ? `Added ${n} file${n === 1 ? "" : "s"}.` : "No new .f3d or .f3z files there.");
+  status(n ? `Added ${n} file${n === 1 ? "" : "s"}.` : "No new .f3d, .f3z or STEP files there.");
   return added;
 }
 async function addScanned(paths) {
@@ -109,10 +149,18 @@ $("#list").addEventListener("mousedown", (ev) => {
   } else {
     sel = new Set([i]);
     anchor = i;
+    // a plain click shows the part (the card steps through the whole list); held back a
+    // moment so a double-click still opens the file instead
+    if (ev.button === 0 && ev.detail === 1) {
+      clearTimeout(clickView);
+      clickView = setTimeout(() => openCard(rows.map((r) => r.path), i), 300);
+    }
   }
   render();
 });
+let clickView = 0;
 $("#list").addEventListener("dblclick", (ev) => {
+  clearTimeout(clickView);
   const tr = ev.target.closest("tr[data-i]");
   if (!tr) return;
   const r = rows[+tr.dataset.i];
@@ -135,7 +183,7 @@ $("#add-files").onclick = async () => {
   try {
     const last = await invoke("get_state").then((s) => s.last_folder).catch(() => "");
     const picked = T
-      ? await T.dialog.open({ multiple: true, defaultPath: last || undefined, filters: [{ name: "Fusion designs", extensions: ["f3d", "f3z"] }] })
+      ? await T.dialog.open({ multiple: true, defaultPath: last || undefined, filters: [{ name: "Fusion designs and STEP parts", extensions: ["f3d", "f3z", "step", "stp"] }] })
       : ["G:\\parts\\bracket.f3d"];
     if (!picked) return;
     const list = Array.isArray(picked) ? picked : [picked];
@@ -380,7 +428,7 @@ document.addEventListener("keydown", (e) => {
 }, true);
 
 // ----- options ----------------------------------------------------------------------
-const CHECKS = { native: "native", preview: "preview", timeline: "timeline", "keep-step": "keep_step", overwrite: "overwrite", recurse: "recurse", "ignore-breaks": "ignore_breaks" };
+const CHECKS = { native: "native", preview: "preview", timeline: "timeline", "save-step": "save_step", overwrite: "overwrite", recurse: "recurse", "ignore-breaks": "ignore_breaks" };
 for (const [id, key] of Object.entries(CHECKS)) {
   $("#" + id).onchange = (e) => invoke("set_pref", { key, value: e.target.checked ? "1" : "0" }).catch(fail);
 }
@@ -413,7 +461,7 @@ $("#browse-out").onclick = async () => {
 // ----- converting -------------------------------------------------------------------
 function setBusy(b) {
   busy = b;
-  for (const id of ["#add-files", "#add-folders", "#recurse", "#native", "#ignore-breaks", "#preview", "#timeline", "#keep-step", "#overwrite"]) $(id).disabled = b;
+  for (const id of ["#add-files", "#add-folders", "#recurse", "#native", "#ignore-breaks", "#preview", "#timeline", "#save-step", "#overwrite"]) $(id).disabled = b;
   for (const r of document.querySelectorAll("input[name=out]")) r.disabled = b;
   $("#stop").disabled = !b;
   outState();
@@ -434,18 +482,18 @@ $("#convert").onclick = async () => {
   $("#progress").value = 0;
   $("#log-box").open = true;
   log(`Converting ${idx.length} file${idx.length === 1 ? "" : "s"}...`);
-  const map = idx; // job index -> row index
+  const jobs = idx.map((i) => rows[i]); // job index -> its row (the list can be re-sorted meanwhile)
   const offs = [];
   if (T) {
     offs.push(await T.event.listen("progress", (e) => {
-      const r = rows[map[e.payload.index]];
+      const r = jobs[e.payload.index];
       if (r) r.result = "working";
       $("#progress").value = e.payload.index;
       status(`${e.payload.index + 1} of ${e.payload.total}: ${split(e.payload.file)[0]}`);
       render();
     }));
     offs.push(await T.event.listen("result", (e) => {
-      const r = rows[map[e.payload.index]];
+      const r = jobs[e.payload.index];
       const o = e.payload.outcome;
       if (r) Object.assign(r, { result: o.result, note: o.note, output: o.output });
       if (o.result !== "failed" && o.result !== "skipped") lastOut = o.output;
@@ -458,11 +506,11 @@ $("#convert").onclick = async () => {
   try {
     const s = await invoke("convert_files", {
       job: {
-        files: idx.map((i) => rows[i].path),
+        files: jobs.map((r) => r.path),
         native: $("#native").checked,
         preview: $("#preview").checked,
         timeline: $("#timeline").checked,
-        keep_step: $("#keep-step").checked,
+        save_step: $("#save-step").checked,
         ignore_breaks: $("#ignore-breaks").checked,
         overwrite: $("#overwrite").checked,
         out_folder: outFolder,
@@ -481,6 +529,8 @@ $("#convert").onclick = async () => {
   } finally {
     offs.forEach((off) => off());
     for (const r of rows) if (r.result === "working") r.result = undefined;
+    // (sorted by a column: the finished results take their places)
+    applySort();
     setBusy(false);
   }
 };
@@ -529,7 +579,7 @@ $("#check-updates").onchange = (e) => invoke("set_pref", { key: "check_updates",
     $("#native").checked = s.native;
     $("#preview").checked = s.preview;
     $("#timeline").checked = s.timeline;
-    $("#keep-step").checked = s.keep_step;
+    $("#save-step").checked = s.save_step;
     $("#ignore-breaks").checked = s.ignore_breaks !== false;
     $("#overwrite").checked = s.overwrite;
     $("#recurse").checked = s.recurse;
@@ -560,7 +610,7 @@ $("#check-updates").onchange = (e) => invoke("set_pref", { key: "check_updates",
 
 // Outside the app (a browser, for a look at the layout): sample data, nothing converted.
 function mockInvoke(cmd) {
-  const state = { native: true, preview: true, timeline: true, keep_step: false, overwrite: false, ignore_breaks: true, recurse: true, out_mode: "beside", out_folder: "", version: "1.0.0", cadmpeg_version: "cadmpeg 0.6.12 (f752d32, linked)", config: "config.ini" };
+  const state = { native: true, preview: true, timeline: true, save_step: true, overwrite: false, ignore_breaks: true, recurse: true, out_mode: "beside", out_folder: "", version: "1.0.0", cadmpeg_version: "cadmpeg 0.6.12 (f752d32, linked)", config: "config.ini" };
   if (cmd === "get_state") {
     setTimeout(() => {
       rows = [

@@ -1,5 +1,5 @@
 //! Fusion to SolidCraft (f3dconvert): converts Autodesk Fusion designs (.f3d) and
-//! assemblies (.f3z) to SolidCraft designs (.sc), many at a time.
+//! assemblies (.f3z), and STEP parts (.step, .stp), to SolidCraft designs (.sc), many at a time.
 //!
 //! - cadmpeg (linked in, pinned to one commit: src/cad.rs) reads the Fusion file and writes a STEP.
 //! - SolidCraft's command-line tool (solidcraft-cli) opens the STEP and saves the .sc.
@@ -8,7 +8,7 @@
 //!   part that can't be, or doesn't check out, is saved as the plain import instead.
 //!
 //! Settings: %APPDATA%\Fusion to SolidCraft\config.ini.
-//! `f3dconvert --cli [--no-native] [--keep-breaks] [-o DIR] [--overwrite] FILE|FOLDER...` runs without the
+//! `f3dconvert --cli [--no-native] [--keep-breaks] [--at-origin] [-o DIR] [--overwrite] FILE|FOLDER...` runs without the
 //! window (for tests; a debug build prints to its console).
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -63,7 +63,7 @@ fn get_state() -> Value {
         "native": flag(&ini, "native", true),
         "preview": flag(&ini, "preview", true),
         "timeline": flag(&ini, "timeline", true),
-        "keep_step": flag(&ini, "keep_step", false),
+        "save_step": flag(&ini, "save_step", true),
         "overwrite": flag(&ini, "overwrite", false),
         "ignore_breaks": flag(&ini, "ignore_breaks", true),
         "recurse": flag(&ini, "recurse", true),
@@ -124,7 +124,7 @@ struct Job {
     native: bool,
     preview: bool,
     timeline: bool,
-    keep_step: bool,
+    save_step: bool,
     overwrite: bool,
     #[serde(default = "yes")]
     ignore_breaks: bool,
@@ -142,7 +142,7 @@ fn options(j: &Job) -> convert::Options {
     let ini = Ini::load(&ini_path());
     convert::Options {
         native: j.native,
-        keep_step: j.keep_step,
+        save_step: j.save_step,
         preview: j.preview,
         timeline: j.timeline,
         overwrite: j.overwrite,
@@ -150,6 +150,7 @@ fn options(j: &Job) -> convert::Options {
         sc_cli: sc_cli_path(&ini),
         timeout: Duration::from_secs(1800),
         breaks: if j.ignore_breaks { BREAKS_MM } else { 0.0 },
+        at_origin: false,
     }
 }
 
@@ -316,6 +317,7 @@ fn cli(args: &[String]) -> i32 {
     let mut native = true;
     let mut overwrite = false;
     let mut breaks = BREAKS_MM;
+    let mut at_origin = false;
     let mut out_dir = None;
     let mut inputs = Vec::new();
     let mut it = args.iter();
@@ -324,6 +326,7 @@ fn cli(args: &[String]) -> i32 {
             "--no-native" => native = false,
             "--overwrite" => overwrite = true,
             "--keep-breaks" => breaks = 0.0,
+            "--at-origin" => at_origin = true,
             "-o" => out_dir = it.next().map(|d| std::path::absolute(d).unwrap_or_else(|_| PathBuf::from(d))),
             _ => inputs.push(PathBuf::from(a)),
         }
@@ -339,7 +342,7 @@ fn cli(args: &[String]) -> i32 {
     let ini = Ini::load(&ini_path());
     let o = convert::Options {
         native,
-        keep_step: false,
+        save_step: true,
         preview: true,
         timeline: true,
         overwrite,
@@ -347,6 +350,7 @@ fn cli(args: &[String]) -> i32 {
         sc_cli: sc_cli_path(&ini),
         timeout: Duration::from_secs(1800),
         breaks,
+        at_origin,
     };
     let mut bad = 0;
     for f in &files {

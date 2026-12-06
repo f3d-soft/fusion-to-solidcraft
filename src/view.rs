@@ -248,6 +248,27 @@ pub fn view(path: &Path, with_mesh: bool, timeout: Duration) -> Value {
     }
 }
 
+/// Every place a body of the design is shown: the transform from its component's own frame to
+/// the design's, each once. All identity in a design of one component.
+pub fn transforms(path: &Path, timeout: Duration) -> Result<Vec<[[f64; 4]; 3]>, String> {
+    let src = path.to_path_buf();
+    crate::cad::guarded_pub(timeout, move || {
+        let doc = crate::cad::load(&src, crate::cad::depth_for(Format::Step))?;
+        let mut out: Vec<M> = Vec::new();
+        for (_, m) in placements(&doc.ir) {
+            if !out.iter().any(|x| (0..3).all(|i| (0..4).all(|j| (x[i][j] - m[i][j]).abs() < 1e-9))) {
+                out.push(m);
+            }
+        }
+        Ok(out)
+    })
+}
+
+/// A transform applied to a point.
+pub fn place(m: &[[f64; 4]; 3], p: [f64; 3]) -> [f64; 3] {
+    point(m, p)
+}
+
 /// Base64 without another crate.
 mod base64_lite {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

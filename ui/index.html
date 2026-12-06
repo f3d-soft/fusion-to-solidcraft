@@ -7,7 +7,7 @@
 </head>
 <body>
   <nav class="tabs">
-    <button class="tab on" data-page="convert">Convert Fusion files</button>
+    <button class="tab on" data-page="convert">Convert files</button>
     <button class="tab" data-page="fasteners">Make fasteners</button>
     <span id="update" class="update" hidden><span id="update-text"></span> <button id="update-get">Download</button></span>
     <button id="help" class="help-btn" title="How to use Fusion to SolidCraft (F1)">? Help</button>
@@ -15,10 +15,10 @@
   <main id="page-convert" class="page">
     <section class="panel files">
       <div class="head">
-        <h2>Fusion files <span id="count" class="count"></span></h2>
+        <h2>Files <span id="count" class="count"></span></h2>
         <div class="tools">
-          <button id="add-files" title="Pick .f3d/.f3z files; use it again for files in other folders">Add files...</button>
-          <button id="add-folders" title="Pick one or more folders: every .f3d/.f3z in them is added">Add folders...</button>
+          <button id="add-files" title="Pick .f3d/.f3z/.step/.stp files; use it again for files in other folders">Add files...</button>
+          <button id="add-folders" title="Pick one or more folders: every .f3d/.f3z/.step/.stp in them is added">Add folders...</button>
           <label class="check" title="Add folders with the files in their subfolders"><input type="checkbox" id="recurse"> Include subfolders</label>
           <label class="check" title="After Add files, show each file you picked, so you can check it is the right part"><input type="checkbox" id="show-added"> Show added files</label>
           <button id="view" title="Show the selected file's part (Space)">View part</button>
@@ -28,10 +28,10 @@
       </div>
       <div id="drop" class="table-wrap" tabindex="0">
         <table id="list">
-          <thead><tr><th class="c-name">File</th><th class="c-folder">Folder</th><th class="c-res">Result</th><th class="c-note">Notes</th></tr></thead>
+          <thead><tr><th class="c-name" data-sort="name" title="Sort by file name">File</th><th class="c-folder" data-sort="folder" title="Sort by folder">Folder</th><th class="c-res" data-sort="result" title="Sort by result: imported and failed first">Result</th><th class="c-note" data-sort="note" title="Sort by notes">Notes</th></tr></thead>
           <tbody></tbody>
         </table>
-        <div id="empty" class="empty">Add files or folders, or drop them here.<br><span>Click, Ctrl-click and Shift-click select rows; Space shows the selected part; double-click a converted file to open it.</span></div>
+        <div id="empty" class="empty">Add files or folders, or drop them here.<br><span>Click a row to see its part; Ctrl-click and Shift-click select several rows; double-click a converted file to open it.</span></div>
       </div>
     </section>
 
@@ -39,7 +39,7 @@
       <div class="opts">
         <div class="col">
           <h2>Save the .sc files</h2>
-          <label class="radio"><input type="radio" name="out" value="beside" checked> Next to each Fusion file</label>
+          <label class="radio"><input type="radio" name="out" value="beside" checked> Next to each file</label>
           <div class="row">
             <label class="radio"><input type="radio" name="out" value="folder"> All in</label>
             <input id="out-folder" class="grow" spellcheck="false" placeholder="a folder">
@@ -52,7 +52,7 @@
           <label class="check" title="Deburring chamfers and rounds of 0.010 in (0.25 mm) or less, on outside edges and round the mouths of holes, have no bearing on the part. Left off, they don't stop a part being rebuilt as features; its edges there come out sharp."><input type="checkbox" id="ignore-breaks"> Leave off small edge breaks (0.010&Prime; or less)</label>
           <label class="check"><input type="checkbox" id="preview"> Save a preview picture (.png)</label>
           <label class="check"><input type="checkbox" id="timeline"> Save the Fusion timeline listing (.timeline.txt)</label>
-          <label class="check"><input type="checkbox" id="keep-step"> Keep the STEP file</label>
+          <label class="check"><input type="checkbox" id="save-step"> Save a STEP file beside it (for CAM)</label>
           <label class="check"><input type="checkbox" id="overwrite"> Replace .sc files that are already there</label>
         </div>
       </div>
@@ -165,10 +165,10 @@
         <div id="help-body" tabindex="0">
           <section id="h-start">
             <h3>Getting started</h3>
-            <p>Fusion to SolidCraft turns Autodesk Fusion designs (<b>.f3d</b>) and assemblies (<b>.f3z</b>) into SolidCraft designs (<b>.sc</b>), many files at a time.</p>
+            <p>Fusion to SolidCraft turns Autodesk Fusion designs (<b>.f3d</b>) and assemblies (<b>.f3z</b>), and STEP files (<b>.step</b>, <b>.stp</b>) from any CAD program, into SolidCraft designs (<b>.sc</b>), many files at a time. Where it can, it rebuilds each part as SolidCraft features you can edit (sketches, extrudes, revolves, holes, rounds, chamfers, patterns, threads) instead of the plain solid SolidCraft makes when it opens a STEP file.</p>
             <ol>
-              <li>Add the Fusion files: <b>Add files...</b>, <b>Add folders...</b>, or drop them on the list.</li>
-              <li>Choose where the .sc files go: next to each Fusion file, or all in one folder.</li>
+              <li>Add the files: <b>Add files...</b>, <b>Add folders...</b>, or drop them on the list.</li>
+              <li>Choose where the .sc files go: next to each file, or all in one folder.</li>
               <li>Press <b>Convert</b>. With more than one row selected, only those rows are converted.</li>
             </ol>
             <p>SolidCraft must be installed: the converter uses its command-line tool. The line beside <b>Log</b> at the bottom says whether it was found.</p>
@@ -176,19 +176,20 @@
           <section id="h-files">
             <h3>Adding files</h3>
             <ul>
-              <li><b>Add files...</b> picks .f3d/.f3z files from one folder; use it again for files in other folders. It opens in the folder you last used.</li>
-              <li><b>Add folders...</b> adds every Fusion file in the folders you pick; with <b>Include subfolders</b> ticked, the files in their subfolders too.</li>
+              <li><b>Add files...</b> picks .f3d/.f3z/.step/.stp files from one folder; use it again for files in other folders. It opens in the folder you last used.</li>
+              <li><b>Add folders...</b> adds every Fusion and STEP file in the folders you pick; with <b>Include subfolders</b> ticked, the files in their subfolders too.</li>
               <li>Files and folders dropped on the list are added the same way.</li>
               <li>A file already on the list isn't added twice.</li>
               <li>Click a row to select it; Ctrl-click and Shift-click select more. <b>Remove</b> (or Delete) takes the selected rows off the list, <b>Clear</b> empties it.</li>
-              <li>Double-click a converted file to open its .sc; double-click one not converted yet to open the Fusion file.</li>
+              <li>Double-click a converted file to open its .sc; double-click one not converted yet to open the original file.</li>
             </ul>
+            <p><b>STEP files</b> are rebuilt the same way as Fusion files. A STEP file holds only the shape, with no history, so a thread is named from the standard size tables rather than from the Fusion thread setting, and there is no timeline listing.</p>
           </section>
           <section id="h-view">
             <h3>Viewing a part</h3>
-            <p>To make sure you have the right part before converting it, select its row and press <b>View part</b> (or Space). A card shows the part:</p>
+            <p>To make sure you have the right part before converting it, click its row (or select rows and press <b>View part</b> or Space). A card shows the part, and its arrows step through the other files in the list:</p>
             <ul>
-              <li><b>Fusion picture</b>: the picture Fusion saved with the design. Not every file has one.</li>
+              <li><b>Fusion picture</b>: the picture Fusion saved with the design. Not every file has one, and a STEP file never does.</li>
               <li><b>3D</b>: the part drawn from the file, every body where the design places it. Drag to turn it, Shift-drag (or right-drag) to move it, the wheel to zoom; double-click goes back to the starting view. Below it: the number of bodies and the overall size in mm and inches.</li>
               <li><b>Previous</b> / <b>Next</b> (or the arrow keys) step through the list, or through the selected rows when several are selected.</li>
               <li><b>Remove from list</b> (or Delete) takes a wrong pick off the list.</li>
@@ -199,11 +200,11 @@
           <section id="h-options">
             <h3>Options</h3>
             <ul>
-              <li><b>Rebuild as native SolidCraft features where possible</b>: a part machined from a block or bar (a block at any angle, a turned part, stacked plates, a hex or square fastener) is built again from SolidCraft features you can edit: holes with their counterbores, tapped holes named for their thread, pockets, slots, flats, chamfers and fillets. Its sketches are fully constrained (all but very large ones, such as a gear's teeth), so each size is a dimension you can change in SolidCraft's timeline. Each rebuild is checked against the original (size to 0.01 mm, volume to 0.05 %); a body that doesn't match stays imported. Off, every part is imported as a plain solid.</li>
+              <li><b>Rebuild as native SolidCraft features where possible</b>: a part machined from a block or bar (a block at any angle, a turned part, stacked plates, a hex or square fastener) is built again from SolidCraft features you can edit: holes with their counterbores, tapped holes named for their thread, pockets, slots, flats, chamfers and fillets. Its sketches are fully constrained (all but very large ones, such as a gear's teeth), so each size is a dimension you can change in SolidCraft's timeline. They are dimensioned as a drawing would be: sizes that repeat are tied together (holes of one size in a sketch share one diameter, a mirrored pair is held symmetric), and a turned part's profile is dimensioned as a lathe drawing, with lengths from its end faces, radii from the axis and chamfers by their size, so any one size can be changed on its own. From a Fusion file, a size that is the same as one of Fusion's dimensions is written as Fusion wrote it (<code>0.1875 in</code>, or <code>0.31 in / 2</code> for the radius of a diameter), with a comment naming that Fusion dimension and what it belonged to, and takes Fusion's name when it was one you gave it; in an inch design the other sizes that come to a whole ten-thousandth of an inch are written in inches too. Each rebuild is checked against the original (size to 0.01 mm, volume to 0.05 %); a body that doesn't match stays imported. Off, every part is imported as a plain solid.</li>
               <li><b>Leave off small edge breaks (0.010&Prime; or less)</b>: deburring chamfers and rounds of 0.25 mm or less don't stop a part being rebuilt; those edges come out sharp.</li>
               <li><b>Save a preview picture (.png)</b> beside each .sc.</li>
-              <li><b>Save the Fusion timeline listing (.timeline.txt)</b>: the order and kinds of Fusion's features and their named parameters, for reference.</li>
-              <li><b>Keep the STEP file</b> the design was carried over in.</li>
+              <li><b>Save the Fusion timeline listing (.timeline.txt)</b>: the order and kinds of Fusion's features and their named parameters, for reference (Fusion files only).</li>
+              <li><b>Save a STEP file beside it</b>: the converted design as STEP (SolidCraft's export of the .sc), for CAM programs that read STEP. On by default. A STEP file that was converted is never written over.</li>
               <li><b>Replace .sc files that are already there</b>: off, a file whose .sc exists is skipped.</li>
             </ul>
             <p>The options and folders are remembered for next time.</p>

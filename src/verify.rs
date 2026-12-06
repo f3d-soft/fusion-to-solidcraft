@@ -105,7 +105,7 @@ pub struct Measure {
 /// a thread's major diameter stands for the thread's faces.
 /// `skip`: the original's faces the rebuild leaves out on purpose (a thread's own, edge
 /// breaks left off); `break_volume`: what those breaks took off, which the rebuild keeps.
-pub fn compare(orig: &Brep, skip: &[usize], orig_m: &Measure, native: &Brep, native_m: &Measure, thread_volume: f64, thread_cyls: &[(V3, V3, f64)], break_volume: f64, break_size: f64) -> Result<(), String> {
+pub fn compare(orig: &Brep, skip: &[usize], patch_faces: &[usize], orig_m: &Measure, native: &Brep, native_m: &Measure, thread_volume: f64, thread_cyls: &[(V3, V3, f64)], break_volume: f64, break_size: f64) -> Result<(), String> {
     // (a modelled thread's helix doesn't fill the box its plain rebuild does, and its
     // free-form faces may be boxed loosely: up to 0.5 mm either way then)
     // (and a sharp corner left where a break was may stand out a little further, on a part
@@ -116,12 +116,66 @@ pub fn compare(orig: &Brep, skip: &[usize], orig_m: &Measure, native: &Brep, nat
             return Err(format!("the rebuild's size differs ({:.3} mm against {:.3} mm)", native_m.bbox[i], orig_m.bbox[i]));
         }
     }
+    // A coil must wind the same way, round the same axis, at the same pitch.
+    if let Some((o1, a1, p1, h1)) = crate::recognise::coil_winding(orig) {
+        match crate::recognise::coil_winding(native) {
+            Some((o2, a2, p2, h2)) if h1 == h2 && (p1 - p2).abs() < 0.02 * p1 && norm(sub(a1, a2)) < 2e-3 && dist(o1, o2) < 0.05 => {}
+            Some((_, _, _, h2)) if h1 != h2 => return Err("the rebuilt coil winds the other way".into()),
+            _ => return Err("the rebuilt coil's axis or pitch differs".into()),
+        }
+    }
     // Every face of the original but a thread's own must be in the rebuild; every face of
     // the rebuild must be in the original (a thread's tap-drill floor is, its grooves aren't).
+    // (and a sliver of flat face within 0.01 mm of the part's outside, a hole's floor left
+    // 0.005 mm under the surface, which the rebuild takes through)
+    let mut skip: Vec<usize> = skip.to_vec();
+    for (i, f) in orig.faces.iter().enumerate() {
+        if let Some((o, n)) = f.plane_normal() {
+            if f.area < 5.0 {
+                if let Some(k) = (0..3).find(|&k| n[k].abs() > 1.0 - 1e-6) {
+                    if (o[k] - orig_m.bbox[k]).abs() < 0.01 || (o[k] - orig_m.bbox[k + 3]).abs() < 0.01 {
+                        skip.push(i);
+                    }
+                }
+            }
+        }
+    }
+    let skip = &skip[..];
     let a = sigs(orig, skip);
     let all = sigs(orig, &[]);
-    let b = sigs(native, &[]);
-    let missing: Vec<&Sig> = a.iter().filter(|s| !b.iter().any(|t| same(s, t))).collect();
+    // (a corner patch where rounds meet, free-form in the original and left out of it (not a
+    // thread's faces, whose box holds the tap drill), may be
+    // the kernel's own blend in the rebuild: a face of the rebuild that lies within one of them)
+    let patches: Vec<[f64; 6]> = patch_faces.iter().map(|&i| &orig.faces[i]).filter(|f| matches!(f.surf, crate::brep::Surf::Other(_))).map(|f| f.bbox).collect();
+    let in_patch: Vec<usize> = (0..native.faces.len())
+        .filter(|&j| {
+            let f = &native.faces[j];
+            !matches!(f.surf, crate::brep::Surf::Plane { .. }) && patches.iter().any(|p| (0..3).all(|k| f.bbox[k] > p[k] - 0.05 && f.bbox[k + 3] < p[k + 3] + 0.05))
+        })
+        .collect();
+    let b = sigs(native, &in_patch);
+    // (a round face the rebuild makes free-form, a swept rod's bend: its sampled points all on
+    // the original's surface count as that face)
+    let on_free = |s: &Sig| -> bool {
+        native.faces.iter().any(|f| {
+            matches!(f.surf, Surf::Other(_))
+                && f.mesh.len() >= 4
+                && f.mesh.iter().all(|(p, _)| match s {
+                    Sig::Torus { c, d, major, minor } => {
+                        let v = sub(*p, *c);
+                        let h = dot(v, *d);
+                        let rho = norm(sub(v, mul(*d, h)));
+                        ((rho - major).hypot(h) - minor).abs() < 0.01
+                    }
+                    Sig::Cyl { d, f: o, r } => {
+                        let v = sub(*p, *o);
+                        (norm(sub(v, mul(*d, dot(v, *d)))) - r).abs() < 0.01
+                    }
+                    _ => false,
+                })
+        })
+    };
+    let missing: Vec<&Sig> = a.iter().filter(|s| !b.iter().any(|t| same(s, t)) && !on_free(s)).collect();
     let thread_sigs: Vec<Sig> = thread_cyls.iter().map(|(d, f, r)| Sig::Cyl { d: canon_dir(*d), f: line_foot(*f, canon_dir(*d)), r: *r }).collect();
     let extra: Vec<&Sig> = b.iter().filter(|s| !all.iter().any(|t| same(s, t)) && !thread_sigs.iter().any(|t| same(s, t))).collect();
     if !missing.is_empty() || !extra.is_empty() {
@@ -133,6 +187,12 @@ pub fn compare(orig: &Brep, skip: &[usize], orig_m: &Measure, native: &Brep, nat
             why.push(format!("{} face(s) not in the original, e.g. {}", extra.len(), describe(m)));
         }
         return Err(why.join("; "));
+    }
+    // (an original nothing could measure the volume of, which the converter marks NaN: a
+    // modelled thread's dense spline faces can defeat both cadmpeg and SolidCraft; its rebuild
+    // is checked by its faces and size alone)
+    if orig_m.volume.is_nan() {
+        return Ok(());
     }
     let diff = native_m.volume - orig_m.volume;
     let slack = (orig_m.volume * 5e-4).max(0.02);

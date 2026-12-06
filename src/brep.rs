@@ -69,6 +69,11 @@ pub struct Face {
     pub neighbours: Vec<usize>,
     /// A free-form face taken as the plain surface its mesh lies on (see `refit`).
     pub refit: bool,
+    /// A free-form face's mesh: points and their normals (empty for other faces).
+    pub mesh: Vec<(V3, V3)>,
+    /// A free-form edge round taken as a cylinder that it is close to, not on: Fusion's
+    /// curvature-continuous round.
+    pub g2: bool,
 }
 
 impl Face {
@@ -123,6 +128,13 @@ fn ids(v: &Value) -> Vec<String> {
 
 pub fn load(cadir: &Path, tsv: &Path) -> Result<Brep, String> {
     let text = std::fs::read_to_string(cadir).map_err(|e| format!("can't read {}: {e}", cadir.display()))?;
+    let tsv_text = std::fs::read_to_string(tsv).map_err(|e| format!("can't read {}: {e}", tsv.display()))?;
+    let samples = std::fs::read(tsv.with_extension("samples.json")).ok().and_then(|t| serde_json::from_slice::<Value>(&t).ok());
+    load_text(&text, &tsv_text, samples.as_ref())
+}
+
+/// `load` from the files' text (and the face samples, if any): the plugin's way in.
+pub fn load_text(text: &str, tsv_text: &str, samples: Option<&Value>) -> Result<Brep, String> {
     let d: Value = serde_json::from_str(&text).map_err(|e| format!("bad CADIR JSON: {e}"))?;
     let g = d.get("geometry").ok_or("CADIR has no geometry")?;
     let arr = |k: &str| g.get(k).and_then(|v| v.as_array()).cloned().unwrap_or_default();
@@ -186,7 +198,6 @@ pub fn load(cadir: &Path, tsv: &Path) -> Result<Brep, String> {
         arr("loops").iter().filter_map(|l| Some((l["id"].as_str()?.to_string(), ids(&l["boundary"]["coedges"])))).collect();
 
     // The measured faces.
-    let tsv_text = std::fs::read_to_string(tsv).map_err(|e| format!("can't read {}: {e}", tsv.display()))?;
     let mut lines = tsv_text.lines();
     let head: Vec<&str> = lines.next().ok_or("empty face table")?.split('\t').collect();
     let col = |n: &str| head.iter().position(|h| *h == n);
@@ -245,7 +256,7 @@ pub fn load(cadir: &Path, tsv: &Path) -> Result<Brep, String> {
         // (a seam, the join of a closed cylinder with itself, is in the loop twice and is no
         // boundary)
         let segs: Vec<(V3, V3)> = segs.into_iter().zip(&seg_edges).filter(|(_, e)| seg_edges.iter().filter(|x| x == e).count() == 1).map(|(s, _)| s).collect();
-        faces.push(Face { id, surf, reversed: f["sense"] == "reversed", bbox, ax, sweep, area, verts, segs, neighbours: Vec::new(), refit: false });
+        faces.push(Face { id, surf, reversed: f["sense"] == "reversed", bbox, ax, sweep, area, verts, segs, neighbours: Vec::new(), refit: false, mesh: Vec::new(), g2: false });
     }
     for list in edge_faces.values() {
         for &a in list {
@@ -257,10 +268,8 @@ pub fn load(cadir: &Path, tsv: &Path) -> Result<Brep, String> {
         }
     }
     // free-form faces that are really rounds or plain shapes, from cadmpeg's mesh of them
-    if let Ok(t) = std::fs::read(tsv.with_extension("samples.json")) {
-        if let Ok(samples) = serde_json::from_slice::<Value>(&t) {
-            refit(&mut faces, &samples);
-        }
+    if let Some(samples) = samples {
+        refit(&mut faces, samples);
     }
     let mut bbox = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     for f in &faces {
@@ -314,7 +323,9 @@ fn refit(faces: &mut [Face], samples: &Value) {
         }
         v
     };
-    let near_axes: Vec<Vec<(V3, V3)>> = near_axes.into_iter().enumerate().map(|(i, v)| if v.is_empty() && lone[i] { body_axes.clone() } else { v }).collect();
+    // (and one with free-form neighbours but none with an axis, a dome in two halves: any axis,
+    // taken only as a round, below)
+    let near_axes: Vec<Vec<(V3, V3)>> = near_axes.into_iter().map(|v| if v.is_empty() { body_axes.clone() } else { v }).collect();
     // (the normals of the flat faces next to each face)
     let near_planes: Vec<Vec<V3>> = faces
         .iter()
@@ -331,6 +342,11 @@ fn refit(faces: &mut [Face], samples: &Value) {
             v
         })
         .collect();
+    // (the flat faces next to each face: outward normal and offset)
+    let near_flats: Vec<Vec<(V3, f64)>> = faces
+        .iter()
+        .map(|f| f.neighbours.iter().filter_map(|&j| faces[j].plane_normal().map(|(po, n)| (n, dot(po, n)))).collect())
+        .collect();
     let v3s = |v: &Value| -> Vec<V3> {
         v.as_array().map(|a| a.iter().filter_map(|p| Some([p[0].as_f64()?, p[1].as_f64()?, p[2].as_f64()?])).collect()).unwrap_or_default()
     };
@@ -345,6 +361,7 @@ fn refit(faces: &mut [Face], samples: &Value) {
         if pts.len() < 6 || nrm.len() != pts.len() {
             continue;
         }
+        f.mesh = pts.iter().copied().zip(nrm.iter().copied()).collect();
         // a face cadmpeg couldn't measure: its box and area from the mesh
         if !f.bbox.iter().all(|x| x.is_finite()) || f.area <= 0.0 {
             let mut bb = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
@@ -454,6 +471,97 @@ fn refit(faces: &mut [Face], samples: &Value) {
             f.surf = surf;
             f.reversed = rev;
             break;
+        }
+        // a round along a straight edge between two flat faces square to each other (Fusion's
+        // curvature-continuous edge round is close to, not on, a circle): reaching the same
+        // distance r from the corner along both faces, and within 0.05 mm of the r round
+        if matches!(f.surf, Surf::Other(_)) {
+            let flats = &near_flats[fi];
+            'pairs: for ia in 0..flats.len() {
+                for ib in ia + 1..flats.len() {
+                    let ((n1, h1), (n2, h2)) = (flats[ia], flats[ib]);
+                    if dot(n1, n2).abs() > 1e-6 {
+                        continue;
+                    }
+                    let d = unit(cross(n1, n2));
+                    if nrm.iter().any(|n| dot(unit(*n), d).abs() > 1e-3) {
+                        continue;
+                    }
+                    let r1 = pts.iter().map(|p| h1 - dot(*p, n1)).fold(f64::NEG_INFINITY, f64::max);
+                    let r2 = pts.iter().map(|p| h2 - dot(*p, n2)).fold(f64::NEG_INFINITY, f64::max);
+                    if r1 <= 1e-3 || (r1 - r2).abs() > 0.01 * r1.max(r2) + 1e-3 {
+                        continue;
+                    }
+                    let r = (r1 + r2) / 2.0;
+                    let c = add(add(mul(n1, h1 - r), mul(n2, h2 - r)), mul(d, dot(pts[0], d)));
+                    let radial = |p: V3| {
+                        let v = sub(p, c);
+                        sub(v, mul(d, dot(v, d)))
+                    };
+                    let worst = pts.iter().map(|p| (norm(radial(*p)) - r).abs()).fold(0.0, f64::max);
+                    if worst > 0.05 {
+                        continue;
+                    }
+                    let k: f64 = pts.iter().zip(&nrm).map(|(p, n)| dot(unit(radial(*p)), unit(*n))).sum();
+                    if k.abs() < 0.5 * pts.len() as f64 {
+                        continue;
+                    }
+                    let ts: Vec<f64> = pts.iter().map(|p| dot(sub(*p, c), d)).collect();
+                    f.ax = (ts.iter().copied().fold(f64::INFINITY, f64::min), ts.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+                    f.sweep = std::f64::consts::FRAC_PI_2;
+                    f.surf = Surf::Cyl { o: c, a: d, r };
+                    f.reversed = k < 0.0;
+                    f.refit = true;
+                    f.g2 = worst > FIT;
+                    if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                        eprintln!("free-form face {} is an edge round r {r:.4} (worst {worst:.4})", f.id);
+                    }
+                    break 'pairs;
+                }
+            }
+        }
+        // a round in a straight wall (a small fillet where a lever's web meets its eye, saved as
+        // NURBS): straight along the normal of a flat face next to it, its section a circle
+        // about an axis of its own
+        // (a lone face only: a modelled thread's crests and roots are exact cylinders too)
+        if lone[fi] && matches!(f.surf, Surf::Other(_)) {
+            for &d in &near_planes[fi] {
+                if nrm.iter().any(|n| dot(unit(*n), d).abs() > 1e-3) {
+                    continue;
+                }
+                let h = if d[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+                let u = unit(sub(h, mul(d, dot(h, d))));
+                let w = cross(d, u);
+                let q: Vec<(f64, f64)> = pts.iter().map(|p| (dot(*p, u), dot(*p, w))).collect();
+                let Some((c2, r, worst)) = circle_fit(&q).filter(|x| x.2 < FIT && x.1 > FIT && x.1 < 1e3) else { continue };
+                let ts: Vec<f64> = pts.iter().map(|p| dot(*p, d)).collect();
+                let o = add(add(mul(u, c2[0]), mul(w, c2[1])), mul(d, ts[0]));
+                let radial = |p: V3| {
+                    let v = sub(p, o);
+                    unit(sub(v, mul(d, dot(v, d))))
+                };
+                let k: f64 = pts.iter().zip(&nrm).map(|(p, n)| dot(radial(*p), *n)).sum();
+                if k.abs() < 0.5 * pts.len() as f64 {
+                    continue;
+                }
+                let mut ang: Vec<f64> = q.iter().map(|p| (p.1 - c2[1]).atan2(p.0 - c2[0])).collect();
+                ang.sort_by(|x, y| x.total_cmp(y));
+                let tau = 2.0 * std::f64::consts::PI;
+                let mut gap = tau - (ang[ang.len() - 1] - ang[0]);
+                for j in 1..ang.len() {
+                    gap = gap.max(ang[j] - ang[j - 1]);
+                }
+                let surf = Surf::Cyl { o, a: d, r };
+                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                    eprintln!("free-form face {} is {:?} (reversed {}, worst {worst:.6})", f.id, surf, k < 0.0);
+                }
+                f.ax = (ts.iter().copied().fold(f64::INFINITY, f64::min) - ts[0], ts.iter().copied().fold(f64::NEG_INFINITY, f64::max) - ts[0]);
+                f.sweep = tau - gap;
+                f.refit = true;
+                f.surf = surf;
+                f.reversed = k < 0.0;
+                break;
+            }
         }
         // an elliptic wall (an ellipse drawn and extruded): straight along the normal of a flat
         // face next to it, its section an ellipse

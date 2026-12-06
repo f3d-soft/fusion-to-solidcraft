@@ -31,12 +31,31 @@ pub enum Stock {
     /// `prisms`: flat-sided sections (a hex head, a square, flats), cut after the revolve.
     /// `outer_thread`: a modelled external thread's faces, the material its grooves take
     /// and its major radii.
-    Turned { f: V3, d: V3, u: V3, ents: Vec<Ent>, prisms: Vec<Prism>, outer_thread: Option<(Vec<usize>, f64, Vec<f64>)> },
+    Turned { f: V3, d: V3, u: V3, ents: Vec<Ent>, prisms: Vec<Prism>, outer_thread: Option<(Vec<usize>, f64, Vec<f64>, Vec<CosThread>)> },
     /// A plate, lever or link: flat sections stacked along d, each from t0 to t1 (along d
     /// from the world's origin), its outline drawn in (u, d x u) at the layer's middle, and
     /// each piece of it with its wall's slope (sin of the draft: the wall's outward normal
     /// along d; 0 for a straight wall).
-    Plate { d: V3, u: V3, slabs: Vec<(f64, f64, Vec<Ent>, Vec<f64>)> },
+    /// `cuts`: rounded tops across d (a tab's rounded end), cut from the side after the layers.
+    Plate { d: V3, u: V3, slabs: Vec<(f64, f64, Vec<Ent>, Vec<f64>)>, cuts: Vec<SideCut> },
+    /// A coil (a spring, Fusion's Coil): a round wire section of radius r, centred at `start`
+    /// in the plane through the axis (o, a) spanned by a and `u` (from the axis out to it),
+    /// swept round the axis and along a, `turns` turns of `pitch`; `clockwise` winds it
+    /// left-handed, as SolidCraft's Coil reads it.
+    Coil { start: V3, u: V3, o: V3, a: V3, r: f64, turns: f64, pitch: f64, clockwise: bool },
+    /// A bent rod: a round section of radius r swept along a path of straights and bends in
+    /// one plane (origin, x, y), the path drawn in that plane from the rod's start.
+    Bent { origin: V3, x: V3, y: V3, path: Vec<Ent>, r: f64 },
+    /// Two extrusions crossing: outline p1 (in u1, w1) extruded along d1 over s1, intersected
+    /// with p2 (in u2, w2) along d2 over s2 (distances along each from the world's origin).
+    TwoWay { d1: V3, u1: V3, w1: V3, p1: Vec<Ent>, s1: (f64, f64), d2: V3, u2: V3, w2: V3, p2: Vec<Ent>, s2: (f64, f64) },
+    /// Outline p (in u, w) extruded along d over s, then each cut's outside taken away: a cut
+    /// is flat faces (a point on each and its outward normal), what lies outside all of them
+    /// removed. `mid` and `size`: the part's middle and the diagonal of its box.
+    CutExtrusion { d: V3, u: V3, w: V3, p: Vec<Ent>, s: (f64, f64), cuts: Vec<Vec<(V3, V3)>>, mid: V3, size: f64 },
+    /// Pieces each built as a body of its own (mirrored where one is another's mirror image),
+    /// then joined.
+    Compound { pieces: Vec<Piece> },
 }
 
 /// A cut across a turned part's axis, from t0 to t1 along it: the outline (in the sketch
@@ -59,6 +78,8 @@ pub struct Hole {
     pub r: f64,
     pub len: f64,
     pub thread: Option<String>,
+    /// A drill point at the far end: how far its tip lies past `len` (0: a flat end).
+    pub tip: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -78,6 +99,8 @@ pub struct Pocket {
     pub ents: Vec<Ent>,
     pub depth: f64,
     pub boss: bool,
+    /// A pad standing up from a face (joined, not cut): the sketch on its top, run down into the part.
+    pub raise: bool,
 }
 
 #[derive(Debug)]
@@ -103,10 +126,81 @@ pub struct Plan {
     /// Round bosses standing out of a plate's side: where each starts (on the face it stands
     /// on), its axis (out of that face), radius and length. Joined after the plate's layers.
     pub bosses: Vec<(V3, V3, f64, f64)>,
+    /// Bores cut again after the bosses (a branch joined across a pipe's bore): start, axis,
+    /// radius, length.
+    pub recut: Vec<(V3, V3, f64, f64)>,
+    /// Curved hole floors joined back after the holes: a cylinder round the turned part's
+    /// axis over each hole's width (start, axis, radius, length).
+    pub floors: Vec<(V3, V3, f64, f64)>,
     /// Rounded outside edges, made sharp and then filleted.
     pub fillets: Vec<Fillet>,
     /// Flat-chamfered edges, made sharp and then chamfered.
     pub chamfers: Vec<Chamfer>,
+    /// Modelled threads put back as cosmetic threads, with their SolidCraft designations.
+    pub threads: Vec<(CosThread, String)>,
+}
+
+/// A cut from the side: outline `ents` drawn in (x, y) on the plane through `o`, extruded
+/// `len` along x × y.
+#[derive(Debug, Clone)]
+pub struct SideCut {
+    pub o: V3,
+    pub x: V3,
+    pub y: V3,
+    pub len: f64,
+    pub ents: Vec<Ent>,
+}
+
+/// Where a cosmetic thread goes: a point on the cylinder it is on (the crests outside, the
+/// bore inside), a point at the end of that face it starts from, how far in from there it
+/// starts, how long it runs, and its major diameter as measured.
+#[derive(Debug, Clone)]
+pub struct CosThread {
+    pub face: V3,
+    pub from: V3,
+    pub offset: f64,
+    pub length: f64,
+    pub major: f64,
+    /// The diameter of the cylinder it is on.
+    pub on: f64,
+    pub internal: bool,
+}
+
+/// A thread's size as SolidCraft writes it, from Fusion's (or the size tables'): TR26x8 is
+/// Tr26x8, with its nominal diameter (mm). None for a size it wouldn't know.
+pub fn sc_size(name: &str) -> Option<(String, f64)> {
+    let n = name.trim();
+    let num = |t: &str| -> Option<f64> {
+        let k = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
+        t[..k].parse::<f64>().ok()
+    };
+    let (d, out) = if n.len() > 2 && n[..2].eq_ignore_ascii_case("tr") && n.as_bytes()[2].is_ascii_digit() {
+        (num(&n[2..])?, format!("Tr{}", &n[2..]))
+    } else if n.starts_with('M') && n.len() > 1 && n.as_bytes()[1].is_ascii_digit() {
+        (num(&n[1..])?, n.to_string())
+    } else if n.contains(" UNC") || n.contains(" UNF") || n.contains(" UNEF") {
+        let size = n.split('-').next()?.trim();
+        let inch = if let Some(k) = size.strip_prefix('#') {
+            0.060 + 0.013 * k.parse::<f64>().ok()?
+        } else if let Some((a, b)) = size.split_once('/') {
+            a.parse::<f64>().ok()? / b.parse::<f64>().ok()?
+        } else {
+            size.parse::<f64>().ok()?
+        };
+        (inch * 25.4, n.to_string())
+    } else {
+        return None;
+    };
+    Some((out, d))
+}
+
+/// The designation for a thread on a shaft (`internal` false: `d` its crests) or in a hole
+/// (`d` the drill): None when the size doesn't fit it. SolidCraft refuses a thread on a shaft
+/// thicker than the thread, and widens nothing only for a hole narrower than it.
+pub fn sc_designation(name: &str, d: f64, internal: bool) -> Option<String> {
+    let (n, nominal) = sc_size(name)?;
+    let fits = if internal { d < nominal - 1e-6 && d > 0.6 * nominal } else { d < nominal + 1e-6 && d > 0.8 * nominal };
+    fits.then_some(n)
 }
 
 /// A flat chamfer between two flat faces: how far it cuts back along each (`first` along
@@ -124,6 +218,16 @@ pub struct Chamfer {
     /// the chamfers of its size it runs into end to end (one chamfer round a top edge that
     /// turns chamfered corners is cut once the corners are).
     pub pass: usize,
+}
+
+/// The material Fusion's curvature-continuous rounds took off beyond the circular rounds
+/// the rebuild makes of the same radius: 0.0368 r^2 per mm of edge (measured on a 1 mm round).
+pub fn g2_volume(b: &Brep, plan: &Plan) -> f64 {
+    plan.fillets.iter().filter(|f| f.g2).map(|f| {
+        let face = &b.faces[f.face];
+        let len = if face.ax.0.is_finite() && face.ax.1.is_finite() { face.ax.1 - face.ax.0 } else { 0.0 };
+        0.0368 * f.r * f.r * len
+    }).sum()
 }
 
 /// Each chamfer's pass (see `Chamfer::pass`).
@@ -207,7 +311,8 @@ fn edge_chamfers(b: &Brep) -> Vec<Chamfer> {
                 // narrow beside the faces either side (a hexagon's flat lies between its
                 // neighbours as a chamfer would, but is as wide as they are)
                 let width = |k: usize| b.faces[k].verts.iter().map(|p| to_line(*p)).fold(0.0, f64::max);
-                if sa > 0.5 * width(ka) || sb > 0.5 * width(kb) {
+                // (a regular hexagon's flat is exactly half: kept out with a margin)
+                if sa > 0.45 * width(ka) || sb > 0.45 * width(kb) {
                     continue;
                 }
                 // a straight cut, its sharp edge outside the material, not too big
@@ -241,6 +346,32 @@ pub struct Fillet {
     /// A rounded hole mouth: the hole's axis, where its cylinder ends and where the
     /// sharp hole meets the face (along the axis).
     pub hole_end: Option<(Line, f64, f64)>,
+    /// Curvature-continuous (Fusion's G2 round), as SolidCraft's `type: curvature` makes it.
+    pub g2: bool,
+    /// 1: filleted after the others, its tangent chain with it (a pocket's floor fillet, once
+    /// the corners it turns round are rounded).
+    pub pass: u8,
+}
+
+/// A way out from a round's axis where the round is: square to the axis, and inside every flat
+/// face next to it along the axis (flats that cut a ring round a boss short).
+fn round_side(b: &Brep, f: &Face, line: &Line) -> V3 {
+    let h = if line.d[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let u = unit(sub(h, mul(line.d, dot(h, line.d))));
+    let w = cross(line.d, u);
+    let flats: Vec<(V3, V3)> = f.neighbours.iter().filter_map(|&j| b.faces[j].plane_normal().filter(|(_, n)| dot(*n, line.d).abs() < ANG)).collect();
+    // (how far out the round reaches: its farthest corner)
+    let reach = f.verts.iter().map(|p| line.dist(*p)).fold(0.0, f64::max).max(1e-3);
+    let t = f.verts.first().map(|p| line.t(*p)).unwrap_or(0.0);
+    for k in 0..32 {
+        let a = k as f64 * PI / 16.0;
+        let dir = add(mul(u, a.cos()), mul(w, a.sin()));
+        let p = add(add(line.f, mul(line.d, t)), mul(dir, reach * 0.999));
+        if flats.iter().all(|(o, n)| dot(sub(p, *o), *n) < -1e-6) {
+            return dir;
+        }
+    }
+    [0.0; 3]
 }
 
 /// Outside cylinders tangent to two flat faces either side: rounded edges.
@@ -267,7 +398,7 @@ fn edge_fillets(b: &Brep) -> Vec<Fillet> {
         let (n1, n2) = (sides[0].0, sides[1].0);
         let c = add(o, mul(a, (f.ax.0 + f.ax.1) / 2.0));
         let k = r / (1.0 + dot(n1, n2));
-        out.push(Fillet { r, at: add(c, mul(add(n1, n2), side * k)), face: i, concave: f.reversed, hole_end: None });
+        out.push(Fillet { r, at: add(c, mul(add(n1, n2), side * k)), face: i, concave: f.reversed, hole_end: None, g2: f.g2, pass: 0 });
     }
     // A hole's mouth rounded over: a torus between the hole's cylinder and the flat face
     // across its axis. The hole is cut sharp to the face, then the edge is filleted.
@@ -297,12 +428,17 @@ fn edge_fillets(b: &Brep) -> Vec<Fillet> {
         // the edge: on the face at the hole's radius, towards the round's middle
         let ctr = f.centre();
         let foot = add(line.f, mul(line.d, line.t(ctr)));
-        let radial = sub(ctr, foot);
+        let mut radial = sub(ctr, foot);
+        // (a round all the way round has its middle on the axis: then a way round it that no flat
+        // next to it cuts off)
+        if norm(radial) < 1e-9 {
+            radial = round_side(b, f, &line);
+        }
         if norm(radial) < 1e-9 {
             continue;
         }
         let at = add(add(line.f, mul(line.d, tp)), mul(unit(radial), rh));
-        out.push(Fillet { r: minor, at, face: i, concave: false, hole_end: is_hole.then(|| (line, line.t(c), tp)) });
+        out.push(Fillet { r: minor, at, face: i, concave: false, hole_end: is_hole.then(|| (line, line.t(c), tp)), g2: false, pass: 0 });
     }
     // A pocket's floor fillet turning a rounded corner: an inside torus between the corner's
     // wall (an inside cylinder of the ring's radius plus the round's, on its axis) and the
@@ -314,23 +450,69 @@ fn edge_fillets(b: &Brep) -> Vec<Fillet> {
             continue;
         }
         let line = Line::of(c, a);
-        let rw = major + minor;
-        let wall = f.neighbours.iter().any(|&j| {
+        // (or the foot of a round boss or journal: an outside cylinder of the ring's radius less
+        // the round's, the round between it and a face across it)
+        let walls = f.neighbours.iter().find_map(|&j| {
             let g = &b.faces[j];
-            matches!(g.surf, Surf::Cyl { o, a: a2, r } if g.reversed && (r - rw).abs() < TOL && Line::of(o, a2).same(&line))
+            match g.surf {
+                Surf::Cyl { o, a: a2, r } if Line::of(o, a2).same(&line) && g.reversed && (r - (major + minor)).abs() < TOL => Some(r),
+                Surf::Cyl { o, a: a2, r } if Line::of(o, a2).same(&line) && !g.reversed && (r - (major - minor)).abs() < TOL => Some(r),
+                _ => None,
+            }
         });
+        let wall = walls.is_some();
+        let rw = walls.unwrap_or(major + minor);
+
         let floor = f.neighbours.iter().find_map(|&j| {
             let (po, n) = b.faces[j].plane_normal()?;
             (dot(n, a).abs() > 1.0 - ANG && ((line.t(po) - line.t(c)).abs() - minor).abs() < TOL).then(|| line.t(po))
         });
         let (true, Some(tp)) = (wall, floor) else { continue };
         let ctr = f.centre();
-        let radial = sub(ctr, add(line.f, mul(line.d, line.t(ctr))));
+        let mut radial = sub(ctr, add(line.f, mul(line.d, line.t(ctr))));
+        // (a round all the way round has its middle on the axis: then a way round it that no flat
+        // next to it cuts off)
+        if norm(radial) < 1e-9 {
+            radial = round_side(b, f, &line);
+        }
         if norm(radial) < 1e-9 {
             continue;
         }
         let at = add(add(line.f, mul(line.d, tp)), mul(unit(radial), rw));
-        out.push(Fillet { r: minor, at, face: i, concave: true, hole_end: None });
+        out.push(Fillet { r: minor, at, face: i, concave: true, hole_end: None, g2: false, pass: 0 });
+    }
+    // A pocket's floor fillet turning a corner rounded to its own radius: an inside sphere
+    // between the floor fillet's runs (inside cylinders of its radius) and the corner's wall (an
+    // inside cylinder of its radius on an axis through its centre). The sharp edge is the
+    // corner's arc on the floor, the sphere's radius below its centre.
+    for (i, f) in b.faces.iter().enumerate() {
+        let Surf::Sphere { c, r } = f.surf else { continue };
+        if !f.reversed {
+            continue;
+        }
+        let wall = f.neighbours.iter().find_map(|&j| match b.faces[j].surf {
+            Surf::Cyl { o, a, r: rw } if b.faces[j].reversed && (rw - r).abs() < TOL && Line::of(o, a).dist(c) < TOL => Some((j, Line::of(o, a))),
+            _ => None,
+        });
+        let Some((wj, axis)) = wall else { continue };
+        // (a corner wall that is itself a round, filleted with the rest, leaves no arc: the
+        // fillets round the corner themselves; see fillet_corners)
+        if out.iter().any(|fl| fl.face == wj) {
+            continue;
+        }
+        let runs = f.neighbours.iter().filter(|&&j| matches!(b.faces[j].surf, Surf::Cyl { a, r: rr, .. } if b.faces[j].reversed && (rr - r).abs() < TOL && dot(a, axis.d).abs() < ANG)).count();
+        if runs == 0 {
+            continue;
+        }
+        // (the floor: the side of the centre the sphere face lies, along the wall's axis)
+        let fc = f.centre();
+        let down = if dot(sub(fc, c), axis.d) < 0.0 { mul(axis.d, -1.0) } else { axis.d };
+        let out_h = sub(sub(fc, c), mul(axis.d, dot(sub(fc, c), axis.d)));
+        if norm(out_h) < 1e-9 {
+            continue;
+        }
+        let at = add(add(c, mul(down, r)), mul(unit(out_h), r));
+        out.push(Fillet { r, at, face: i, concave: true, hole_end: None, g2: false, pass: 0 });
     }
     out
 }
@@ -341,8 +523,21 @@ fn fillet_corners(b: &Brep, fillets: &[Fillet]) -> Vec<usize> {
         .iter()
         .enumerate()
         .filter(|(_, f)| {
-            matches!(f.surf, Surf::Sphere { r, .. } if !f.reversed && f.neighbours.len() >= 2
-                && f.neighbours.iter().all(|n| fillets.iter().any(|fl| fl.face == *n && !fl.concave && (fl.r - r).abs() < TOL)))
+            matches!(f.surf, Surf::Sphere { r, .. } if f.neighbours.len() >= 2
+                && f.neighbours.iter().all(|n| fillets.iter().any(|fl| fl.face == *n && fl.concave == f.reversed && (fl.r - r).abs() < TOL)))
+            // (or a small free-form patch where rounds of one radius meet, a concave one at a
+            // rounded corner's foot: the fillets make it, run round the corner together)
+            || matches!(f.surf, Surf::Other(_)) && f.neighbours.len() >= 2 && {
+                let rs: Vec<f64> = f.neighbours.iter().filter_map(|n| fillets.iter().find(|fl| fl.face == *n).map(|fl| fl.r)).collect();
+                // (rounds running different ways meet at a corner; a thread's strips, all
+                // round one axis, don't make one)
+                let axes: Vec<V3> = f.neighbours.iter().filter_map(|&n| match b.faces[n].surf {
+                    Surf::Cyl { a, .. } | Surf::Torus { a, .. } => Some(a),
+                    _ => None,
+                }).collect();
+                let turns = axes.iter().any(|a| axes.iter().any(|c| dot(*a, *c).abs() < 0.9));
+                turns && rs.len() == f.neighbours.len() && rs.iter().all(|r| (r - rs[0]).abs() < TOL) && f.area < 4.0 * PI * rs[0] * rs[0]
+            }
         })
         .map(|(i, _)| i)
         .collect()
@@ -448,6 +643,742 @@ fn find_box(b: &Brep, bb: [f64; 6]) -> Option<(Stock, Vec<usize>)> {
 
 }
 
+/// A sketch frame square to d: x and y directions in the plane (x × y = d).
+fn frame_of(d: V3) -> (V3, V3) {
+    let h = if d[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+    let u = unit(sub(h, mul(d, dot(h, d))));
+    (u, cross(d, u))
+}
+
+/// A face along d (a flat face whose normal is square to d, a cylinder along d) seen along d:
+/// a line or an arc in the frame (u, w), or a whole circle.
+fn face_along(b: &Brep, i: usize, d: V3, u: V3, w: V3) -> Option<Ent> {
+    let f = &b.faces[i];
+    let q2 = |p: V3| [dot(p, u), dot(p, w)];
+    let pts: Vec<[f64; 2]> = f.verts.iter().map(|p| q2(*p)).collect();
+    match f.surf {
+        Surf::Plane { o, n } if dot(n, d).abs() < ANG => {
+            let n2 = [dot(n, u), dot(n, w)];
+            let l = n2[0].hypot(n2[1]);
+            let n2 = [n2[0] / l, n2[1] / l];
+            let hh = dot(o, n) / l;
+            let tt = [-n2[1], n2[0]];
+            let sv: Vec<f64> = pts.iter().map(|p| p[0] * tt[0] + p[1] * tt[1]).collect();
+            let (s0, s1) = (sv.iter().copied().fold(f64::INFINITY, f64::min), sv.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+            if !(s1 - s0 > 1e-6) {
+                return None;
+            }
+            let at = |s: f64| [n2[0] * hh + tt[0] * s, n2[1] * hh + tt[1] * s];
+            Some(Ent::Line(at(s0), at(s1)))
+        }
+        Surf::Cyl { o, a, r } if dot(a, d).abs() > 1.0 - ANG => {
+            let c = q2(o);
+            if f.sweep > 2.0 * PI - 0.05 {
+                return Some(Ent::Circle { c, r });
+            }
+            // (its ends, and its middle: the side of the circle the face is on)
+            let mut q = pts.clone();
+            let fc = q2(f.centre());
+            let v = [fc[0] - c[0], fc[1] - c[1]];
+            let l = v[0].hypot(v[1]);
+            if l > 1e-9 {
+                q.push([c[0] + v[0] / l * r, c[1] + v[1] / l * r]);
+            }
+            covering_arc(c, r, &q)
+        }
+        _ => None,
+    }
+}
+
+/// Whether a face lies along d (its section the same all along d).
+fn along(b: &Brep, i: usize, d: V3) -> bool {
+    match b.faces[i].surf {
+        Surf::Plane { n, .. } => dot(n, d).abs() < ANG,
+        Surf::Cyl { a, .. } => dot(a, d).abs() > 1.0 - ANG,
+        _ => false,
+    }
+}
+
+/// The outline of one of a two-way part's extrusions, seen along d: the faces along d only,
+/// and of the faces along both directions, those that close its open ends (an end square to
+/// both, where the outline turns; not the faces inside the outline).
+fn two_way_outline(b: &Brep, own: &[usize], shared: &[usize], d: V3, u: V3, w: V3) -> Result<Vec<Ent>, String> {
+    let mut ents: Vec<Ent> = own.iter().filter_map(|&i| face_along(b, i, d, u, w)).collect();
+    if own.iter().any(|&i| face_along(b, i, d, u, w).is_none()) {
+        return Err("a two-way outline with a face that can't be drawn".into());
+    }
+    let near = |a: [f64; 2], c: [f64; 2]| (a[0] - c[0]).hypot(a[1] - c[1]) < 0.01;
+    let mut cand: Vec<Ent> = shared.iter().filter_map(|&i| face_along(b, i, d, u, w)).collect();
+    loop {
+        let ends: Vec<[f64; 2]> = ents.iter().filter_map(ends_of).flat_map(|(a, c)| [a, c]).collect();
+        let open: Vec<[f64; 2]> = ends.iter().copied().filter(|p| ends.iter().filter(|q| near(*p, **q)).count() == 1).collect();
+        if open.is_empty() {
+            break;
+        }
+        let Some(k) = cand.iter().position(|e| ends_of(e).is_some_and(|(a, c)| open.iter().any(|p| near(*p, a)) && open.iter().any(|p| near(*p, c)))) else {
+            // (two ends left where the other extrusion bounds the part, a face at a slight
+            // slant to this one say: joined straight; the other's outline decides the shape there)
+            // (pushed out past the whole part, so the other's outline, a rounded end bulging
+            // past these corners say, isn't cut off by the join)
+            if open.len() == 2 {
+                let (pa, pb) = (open[0], open[1]);
+                let (dx, dy) = (pb[0] - pa[0], pb[1] - pa[1]);
+                let l = dx.hypot(dy).max(1e-12);
+                let mut nrm = [-dy / l, dx / l];
+                // (outward: away from the rest of this outline)
+                let rest: Vec<[f64; 2]> = ents.iter().filter_map(ends_of).flat_map(|(a, c)| [a, c]).collect();
+                let cm = rest.iter().fold([0.0, 0.0], |m, p| [m[0] + p[0], m[1] + p[1]]);
+                let cm = [cm[0] / rest.len().max(1) as f64, cm[1] / rest.len().max(1) as f64];
+                if (cm[0] - pa[0]) * nrm[0] + (cm[1] - pa[1]) * nrm[1] > 0.0 {
+                    nrm = [-nrm[0], -nrm[1]];
+                }
+                // (far enough: the part's whole extent, its faces' measured boxes)
+                let mut far: f64 = 0.0;
+                for f in &b.faces {
+                    if f.bbox.iter().all(|x| x.is_finite()) {
+                        for k in 0..8 {
+                            let c = [f.bbox[if k & 1 == 0 { 0 } else { 3 }], f.bbox[if k & 2 == 0 { 1 } else { 4 }], f.bbox[if k & 4 == 0 { 2 } else { 5 }]];
+                            let q = [dot(c, u), dot(c, w)];
+                            far = far.max((q[0] - pa[0]) * nrm[0] + (q[1] - pa[1]) * nrm[1]);
+                        }
+                    }
+                }
+                if far > TOL {
+                    let m = far + 1.0;
+                    let (qa, qb) = ([pa[0] + nrm[0] * m, pa[1] + nrm[1] * m], [pb[0] + nrm[0] * m, pb[1] + nrm[1] * m]);
+                    ents.push(Ent::Line(pa, qa));
+                    ents.push(Ent::Line(qa, qb));
+                    ents.push(Ent::Line(qb, pb));
+                } else {
+                    ents.push(Ent::Line(pa, pb));
+                }
+            }
+            break;
+        };
+        ents.push(cand.remove(k));
+    }
+    if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+        eprintln!("  two-way outline along {d:?}: {ents:?}");
+    }
+    close(ents, "a two-way outline")
+}
+
+/// A part made of two extrusions crossing, one outline extruded along d1 and another along d2
+/// square to it (a bent bracket trimmed from the side, a clevis): every face along one of them.
+/// The first extruded, the second intersected with it.
+fn two_way(b: &Brep) -> Option<Stock> {
+    let mut dirs: Vec<V3> = vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for d in plate_dirs(b) {
+        let d = canon_dir(d);
+        if !dirs.iter().any(|x| norm(sub(*x, d)) < 1e-6) {
+            dirs.push(d);
+        }
+    }
+    let n = b.faces.len();
+    for i in 0..dirs.len() {
+        for j in 0..dirs.len() {
+            let (d1, d2) = (dirs[i], dirs[j]);
+            if i == j || dot(d1, d2).abs() > ANG {
+                continue;
+            }
+            let (a1, a2): (Vec<bool>, Vec<bool>) = (0..n).map(|k| (along(b, k, d1), along(b, k, d2))).unzip();
+            if (0..n).any(|k| !a1[k] && !a2[k]) {
+                continue;
+            }
+            let only1: Vec<usize> = (0..n).filter(|&k| a1[k] && !a2[k]).collect();
+            let only2: Vec<usize> = (0..n).filter(|&k| a2[k] && !a1[k]).collect();
+            let both: Vec<usize> = (0..n).filter(|&k| a1[k] && a2[k]).collect();
+            if only1.is_empty() || only2.is_empty() {
+                continue;
+            }
+            let (u1, w1) = frame_of(d1);
+            let (u2, w2) = frame_of(d2);
+            let p1 = two_way_outline(b, &only1, &both, d1, u1, w1);
+            let p2 = two_way_outline(b, &only2, &both, d2, u2, w2);
+            if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                eprintln!("two-way {d1:?} x {d2:?}: {:?} | {:?}", p1.as_ref().map(|e| e.len()), p2.as_ref().map(|e| e.len()));
+            }
+            let (Ok(p1), Ok(p2)) = (p1, p2) else { continue };
+            let span = |d: V3| {
+                let ts: Vec<f64> = b.faces.iter().flat_map(|f| f.verts.iter()).map(|p| dot(*p, d)).collect();
+                (ts.iter().copied().fold(f64::INFINITY, f64::min), ts.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+            };
+            return Some(Stock::TwoWay { d1, u1, w1, p1, s1: span(d1), d2, u2, w2, p2, s2: span(d2) });
+        }
+    }
+    None
+}
+
+/// A part extruded along d (its outline the faces along d) with extra cuts: groups of flat
+/// faces in other directions, each group's outside (where its faces meet in valleys) cut away
+/// as one convex piece, and round holes across d. A bracket trimmed by slanted cuts.
+fn cut_extrusion(b: &Brep) -> Option<(Stock, Vec<Hole>)> {
+    let dbg = std::env::var_os("F3DCONVERT_DEBUG").is_some();
+    let mut dirs: Vec<V3> = vec![[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for d in plate_dirs(b) {
+        let d = canon_dir(d);
+        if !dirs.iter().any(|x| norm(sub(*x, d)) < 1e-6) {
+            dirs.push(d);
+        }
+    }
+    let n = b.faces.len();
+    let pts: Vec<V3> = b.faces.iter().flat_map(|f| f.verts.iter().copied().chain(f.mesh.iter().map(|(p, _)| *p))).collect();
+    'dirs: for d in dirs {
+        let ts: Vec<f64> = b.faces.iter().flat_map(|f| f.verts.iter()).map(|p| dot(*p, d)).collect();
+        let (s0, s1) = (ts.iter().copied().fold(f64::INFINITY, f64::min), ts.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+        let own: Vec<usize> = (0..n).filter(|&k| along(b, k, d)).collect();
+        if own.len() < 3 {
+            continue;
+        }
+        // the ends: flat faces square to d at the span's ends
+        let end = |k: usize| matches!(b.faces[k].plane_normal(), Some((o, nn)) if dot(nn, d).abs() > 1.0 - ANG && ((dot(o, d) - s0).abs() < TOL || (dot(o, d) - s1).abs() < TOL));
+        let rest: Vec<usize> = (0..n).filter(|&k| !along(b, k, d) && !end(k)).collect();
+        if rest.is_empty() {
+            continue;
+        }
+        let mut planes: Vec<usize> = Vec::new();
+        let mut holes: Vec<Hole> = Vec::new();
+        for &k in &rest {
+            let f = &b.faces[k];
+            match f.surf {
+                Surf::Plane { .. } => planes.push(k),
+                Surf::Cyl { o, a, r } if f.reversed => {
+                    let a = canon_dir(a);
+                    let tv: Vec<f64> = f.verts.iter().chain(f.mesh.iter().map(|(p, _)| p)).map(|p| dot(sub(*p, o), a)).collect();
+                    let (t0, t1) = (tv.iter().copied().fold(f64::INFINITY, f64::min), tv.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+                    if !(t1 - t0 > TOL) {
+                        continue 'dirs;
+                    }
+                    // (a little past each end, through the walls it opens in)
+                    holes.push(Hole { start: add(o, mul(a, t0 - 0.5)), dir: a, r, len: t1 - t0 + 1.0, thread: None, tip: 0.0 });
+                }
+                _ => continue 'dirs,
+            }
+        }
+        // group the flat faces meeting in valleys (each one's centre in front of the other's plane)
+        let valley = |i: usize, j: usize| {
+            let (Some((oi, ni)), Some((oj, nj))) = (b.faces[i].plane_normal(), b.faces[j].plane_normal()) else { return false };
+            dot(ni, sub(b.faces[j].centre(), oi)) > -TOL && dot(nj, sub(b.faces[i].centre(), oj)) > -TOL
+        };
+        let mut group: Vec<usize> = (0..planes.len()).collect();
+        for x in 0..planes.len() {
+            for y in 0..planes.len() {
+                if x != y && b.faces[planes[x]].neighbours.contains(&planes[y]) && valley(planes[x], planes[y]) {
+                    let (gx, gy) = (group[x], group[y]);
+                    if gx != gy {
+                        for g in group.iter_mut() {
+                            if *g == gy {
+                                *g = gx;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut cuts: Vec<Vec<(V3, V3)>> = Vec::new();
+        let mut gs: Vec<usize> = group.clone();
+        gs.sort();
+        gs.dedup();
+        for g in gs {
+            let mut cut: Vec<(V3, V3)> = Vec::new();
+            for x in 0..planes.len() {
+                if group[x] != g {
+                    continue;
+                }
+                let (o, nn) = b.faces[planes[x]].plane_normal()?;
+                if !cut.iter().any(|(o2, n2)| norm(sub(*n2, nn)) < 1e-6 && dot(sub(o, *o2), nn).abs() < TOL) {
+                    cut.push((o, nn));
+                }
+            }
+            // what it cuts away holds none of the part
+            if pts.iter().any(|p| cut.iter().all(|(o, nn)| dot(sub(*p, *o), *nn) > 0.01)) {
+                if dbg {
+                    eprintln!("cut extrusion along {d:?}: a cut of {} planes would take part of the part", cut.len());
+                }
+                continue 'dirs;
+            }
+            cuts.push(cut);
+        }
+        // the outline: the faces along d seen along d (a face split by the cuts seen once)
+        let (u, w) = frame_of(d);
+        let mut ents: Vec<Ent> = Vec::new();
+        for &k in &own {
+            let Some(e) = face_along(b, k, d, u, w) else { continue 'dirs };
+            let near = |a: [f64; 2], c: [f64; 2]| (a[0] - c[0]).hypot(a[1] - c[1]) < 0.01;
+            let same = ents.iter().any(|x| match (x, &e) {
+                (Ent::Line(a, c), Ent::Line(p, q)) => near(*a, *p) && near(*c, *q) || near(*a, *q) && near(*c, *p),
+                (Ent::Arc { s, e: ee, m }, Ent::Arc { s: s2, e: e2, m: m2 }) => (near(*s, *s2) && near(*ee, *e2) || near(*s, *e2) && near(*ee, *s2)) && near(*m, *m2),
+                (Ent::Circle { c, r }, Ent::Circle { c: c2, r: r2 }) => near(*c, *c2) && (r - r2).abs() < 0.01,
+                _ => false,
+            });
+            if !same {
+                ents.push(e);
+            }
+        }
+        let p = match close(ents, "a cut extrusion's outline") {
+            Ok(p) => p,
+            Err(e) => {
+                if dbg {
+                    eprintln!("cut extrusion along {d:?}: {e}");
+                }
+                continue;
+            }
+        };
+        if dbg {
+            eprintln!("cut extrusion along {d:?}: {} outline pieces, {} cuts, {} holes", p.len(), cuts.len(), holes.len());
+        }
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for q in &pts {
+            for i in 0..3 {
+                lo[i] = lo[i].min(q[i]);
+                hi[i] = hi[i].max(q[i]);
+            }
+        }
+        let size = norm(sub(hi, lo)).max(1.0);
+        let mid = mul(add(lo, hi), 0.5);
+        return Some((Stock::CutExtrusion { d, u, w, p, s: (s0, s1), cuts, mid, size }, holes));
+    }
+    None
+}
+
+/// One piece of a body built from several (see `compound`), and the plane (a point on it,
+/// its normal) across which its mirror image is another piece, built as a Mirror of it.
+#[derive(Debug)]
+pub struct Piece {
+    pub plan: Plan,
+    pub mirror: Option<(V3, V3)>,
+}
+
+thread_local! {
+    static IN_COMPOUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether constrained sketches are dimensioned as a drawing would be (intent_constraints,
+    /// baseline_dims), or by Auto Constrain alone: the fallback for a sketch the first way
+    /// can't build.
+    pub static DRAWING_DIMS: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    /// How Fusion's timeline made the part's first solid ("extrude", "revolve", ...), when
+    /// the file is a Fusion design of one body: a guide to the recogniser to try first.
+    pub static FUSION_FIRST: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+
+/// The body made of only some of a body's faces (their neighbours among them).
+fn sub_brep(b: &Brep, keep: &[usize]) -> Brep {
+    let mut at = vec![usize::MAX; b.faces.len()];
+    for (k, &i) in keep.iter().enumerate() {
+        at[i] = k;
+    }
+    let mut bbox = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    let faces: Vec<Face> = keep
+        .iter()
+        .map(|&i| {
+            let mut f = b.faces[i].clone();
+            f.neighbours = f.neighbours.iter().filter(|&&n| at[n] != usize::MAX).map(|&n| at[n]).collect();
+            for k in 0..3 {
+                bbox[k] = bbox[k].min(f.bbox[k]);
+                bbox[k + 3] = bbox[k + 3].max(f.bbox[k + 3]);
+            }
+            f
+        })
+        .collect();
+    Brep { faces, bbox, bodies: 1 }
+}
+
+/// A body made of pieces each rebuilt on its own and joined: a rod (round faces on one axis)
+/// through other parts, those parts the groups of faces left. A piece that is the mirror image
+/// of another across a plane square to a main direction is built as a Mirror of it.
+fn compound(b: &Brep, thread_specs: &[(f64, String)], breaks: f64) -> Option<Plan> {
+    if IN_COMPOUND.with(|c| c.get()) {
+        return None;
+    }
+    let dbg = std::env::var_os("F3DCONVERT_DEBUG").is_some();
+    let n = b.faces.len();
+    // the axes of round bars: outside cylinders all the way round
+    let mut lines: Vec<Line> = Vec::new();
+    for f in &b.faces {
+        if let Surf::Cyl { o, a, .. } = f.surf {
+            if !f.reversed && f.sweep > 2.0 * PI - 0.05 {
+                let l = Line::of(o, a);
+                if !lines.iter().any(|m| m.same(&l)) {
+                    lines.push(l);
+                }
+            }
+        }
+    }
+    for line in lines {
+        let rmax = b.faces.iter().filter_map(|f| match f.surf {
+            Surf::Cyl { o, a, r } if !f.reversed && Line::of(o, a).same(&line) => Some(r),
+            _ => None,
+        }).fold(0.0, f64::max);
+        let on = |i: usize| {
+            let f = &b.faces[i];
+            match f.surf {
+                Surf::Cyl { o, a, .. } | Surf::Cone { o, a, .. } => !f.reversed && Line::of(o, a).same(&line),
+                Surf::Torus { c, a, .. } => Line::of(c, a).same(&line),
+                Surf::Sphere { c, .. } => line.dist(c) < TOL,
+                Surf::Plane { n: pn, .. } => dot(pn, line.d).abs() > 1.0 - ANG && f.verts.iter().all(|p| line.dist(*p) < rmax + TOL),
+                _ => false,
+            }
+        };
+        let rod: Vec<usize> = (0..n).filter(|&i| on(i)).collect();
+        let rest: Vec<usize> = (0..n).filter(|&i| !on(i)).collect();
+        if rod.len() < 2 || rest.is_empty() {
+            continue;
+        }
+        // the rest's groups of faces joined to each other
+        let mut seen = vec![false; n];
+        let mut groups: Vec<Vec<usize>> = vec![rod.clone()];
+        for &s in &rest {
+            if seen[s] {
+                continue;
+            }
+            let mut g = vec![s];
+            seen[s] = true;
+            let mut k = 0;
+            while k < g.len() {
+                for &m in &b.faces[g[k]].neighbours {
+                    if !seen[m] && !on(m) {
+                        seen[m] = true;
+                        g.push(m);
+                    }
+                }
+                k += 1;
+            }
+            g.sort();
+            groups.push(g);
+        }
+        // mirror pairs: a group whose every face is another's mirrored across a plane square to x, y or z
+        let bb = |g: &[usize]| {
+            let mut r = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for &i in g {
+                for k in 0..3 {
+                    r[k] = r[k].min(b.faces[i].bbox[k]);
+                    r[k + 3] = r[k + 3].max(b.faces[i].bbox[k + 3]);
+                }
+            }
+            r
+        };
+        let mut mirror_of: Vec<Option<(usize, usize, f64, Vec<usize>)>> = vec![None; groups.len()];
+        for gi in 1..groups.len() {
+            for gj in gi + 1..groups.len() {
+                if mirror_of[gi].is_some() || mirror_of[gj].is_some() || groups[gi].len() != groups[gj].len() {
+                    continue;
+                }
+                let (bi, bj) = (bb(&groups[gi]), bb(&groups[gj]));
+                for k in 0..3 {
+                    let m = (bi[k] + bi[k + 3] + bj[k] + bj[k + 3]) / 4.0;
+                    let flip = |p: V3| {
+                        let mut q = p;
+                        q[k] = 2.0 * m - p[k];
+                        q
+                    };
+                    let boxes = (0..3).all(|x| if x == k { ((2.0 * m - bi[x + 3]) - bj[x]).abs() < 0.01 && ((2.0 * m - bi[x]) - bj[x + 3]).abs() < 0.01 } else { (bi[x] - bj[x]).abs() < 0.01 && (bi[x + 3] - bj[x + 3]).abs() < 0.01 });
+                    if !boxes || (bi[k] + bi[k + 3]) / 2.0 - m < 0.5 && m - (bi[k] + bi[k + 3]) / 2.0 < 0.5 {
+                        continue;
+                    }
+                    // each face's match among the other's: the same kind, its middle mirrored
+                    let mut matched = Vec::new();
+                    for &fi in &groups[gi] {
+                        let c = flip(b.faces[fi].centre());
+                        let hit = groups[gj].iter().copied().find(|&fj| b.faces[fj].kind() == b.faces[fi].kind() && dist(b.faces[fj].centre(), c) < 0.05 && (b.faces[fj].area - b.faces[fi].area).abs() < 0.01 * b.faces[fi].area.max(1.0));
+                        match hit {
+                            Some(h) => matched.push(h),
+                            None => break,
+                        }
+                    }
+                    if matched.len() == groups[gi].len() {
+                        mirror_of[gj] = Some((gi, k, m, matched));
+                        break;
+                    }
+                }
+            }
+        }
+        // plan each piece (not the mirror copies)
+        IN_COMPOUND.with(|c| c.set(true));
+        let mut pieces: Vec<Piece> = Vec::new();
+        let mut ok = true;
+        let (mut thread_faces, mut ignored, mut thread_radii) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut thread_volume, mut break_volume, mut break_size) = (0.0, 0.0, 0.0f64);
+        for (gi, g) in groups.iter().enumerate() {
+            if mirror_of[gi].is_some() {
+                continue;
+            }
+            let sb = sub_brep(b, g);
+            match plan(&sb, sb.bbox, thread_specs, breaks) {
+                Ok(p) => {
+                    let copies: Vec<(usize, usize, f64, Vec<usize>)> = mirror_of.iter().flatten().filter(|m| m.0 == gi).cloned().collect();
+                    let times = 1.0 + copies.len() as f64;
+                    thread_volume += p.thread_volume * times;
+                    break_volume += (p.break_volume + g2_volume(&sb, &p)) * times;
+                    break_size = break_size.max(p.break_size);
+                    for &fi in p.thread_faces.iter() {
+                        thread_faces.push(g[fi]);
+                        for cp in &copies {
+                            thread_faces.push(cp.3[fi]);
+                        }
+                    }
+                    for &fi in p.ignored_faces.iter() {
+                        ignored.push(g[fi]);
+                        for cp in &copies {
+                            ignored.push(cp.3[fi]);
+                        }
+                    }
+                    for (d, f, r) in &p.thread_radii {
+                        thread_radii.push((*d, *f, *r));
+                        for cp in &copies {
+                            let (mut d2, mut f2) = (*d, *f);
+                            d2[cp.1] = -d2[cp.1];
+                            f2[cp.1] = 2.0 * cp.2 - f2[cp.1];
+                            thread_radii.push((d2, f2, *r));
+                        }
+                    }
+                    let mirror = copies.first().map(|cp| {
+                        let mut nn = [0.0; 3];
+                        nn[cp.1] = 1.0;
+                        (mul(nn, cp.2), nn)
+                    });
+                    pieces.push(Piece { plan: p, mirror });
+                }
+                Err(e) => {
+                    if dbg {
+                        eprintln!("compound on {:?}: piece {} of {} faces: {e}", line.d, gi + 1, g.len());
+                    }
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        IN_COMPOUND.with(|c| c.set(false));
+        if !ok {
+            continue;
+        }
+        if dbg {
+            eprintln!("compound on {:?}: {} pieces, {} mirrored", line.d, pieces.len(), mirror_of.iter().flatten().count());
+        }
+        return Some(Plan { stock: Stock::Compound { pieces }, pockets: Vec::new(), holes: Vec::new(), thread_volume, thread_faces, thread_radii, fillets: Vec::new(), chamfers: Vec::new(),
+            ignored_faces: ignored, break_volume, breaks: 0, break_size, bosses: Vec::new(), recut: Vec::new(), floors: Vec::new(), corner_cuts: Vec::new(), threads: Vec::new() });
+    }
+    None
+}
+
+/// The eigenvalues (ascending) and unit eigenvectors of a symmetric 6x6 matrix (Jacobi).
+fn eigen6(mut m: [[f64; 6]; 6]) -> Vec<(f64, [f64; 6])> {
+    let mut v = [[0.0; 6]; 6];
+    for (i, row) in v.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    for _ in 0..100 {
+        let off: f64 = (0..6).flat_map(|i| (0..6).filter(move |&j| j != i).map(move |j| (i, j))).map(|(i, j)| m[i][j] * m[i][j]).sum();
+        if off < 1e-30 {
+            break;
+        }
+        for p in 0..6 {
+            for q in p + 1..6 {
+                if m[p][q].abs() < 1e-300 {
+                    continue;
+                }
+                let th = (m[q][q] - m[p][p]) / (2.0 * m[p][q]);
+                let t = if th == 0.0 { 1.0 } else { th.signum() / (th.abs() + (th * th + 1.0).sqrt()) };
+                let (cs, sn) = (1.0 / (t * t + 1.0).sqrt(), t / (t * t + 1.0).sqrt());
+                for row in m.iter_mut() {
+                    let (a, b) = (row[p], row[q]);
+                    row[p] = cs * a - sn * b;
+                    row[q] = sn * a + cs * b;
+                }
+                for k in 0..6 {
+                    let (a, b) = (m[p][k], m[q][k]);
+                    m[p][k] = cs * a - sn * b;
+                    m[q][k] = sn * a + cs * b;
+                }
+                for row in v.iter_mut() {
+                    let (a, b) = (row[p], row[q]);
+                    row[p] = cs * a - sn * b;
+                    row[q] = sn * a + cs * b;
+                }
+            }
+        }
+    }
+    let mut out: Vec<(f64, [f64; 6])> = (0..6).map(|k| (m[k][k], std::array::from_fn(|i| v[i][k]))).collect();
+    out.sort_by(|x, y| x.0.total_cmp(&y.0));
+    out
+}
+
+/// The screw motion that carries a free-form face onto itself: turning about an axis (foot,
+/// direction) while moving k along it per radian (k > 0: right-handed; the same whichever way
+/// the axis is taken). At every point the motion's velocity a x (p - o) + k a lies in the
+/// face, so a . (p x n) + n . (o x a + k a) = 0, linear in (a, o x a + k a). `fit`: how small
+/// the least eigenvalue must be against the next (an exact sweep fits to 1e-9, SolidCraft's
+/// NURBS copy of one to 1e-4, a face of any other shape nowhere near).
+fn screw(wall: &Face, fit: f64) -> Option<(V3, V3, f64)> {
+    let mut m = [[0.0; 6]; 6];
+    for (p, n) in &wall.mesh {
+        let n = unit(*n);
+        let pn = cross(*p, n);
+        let row = [pn[0], pn[1], pn[2], n[0], n[1], n[2]];
+        for i in 0..6 {
+            for j in 0..6 {
+                m[i][j] += row[i] * row[j];
+            }
+        }
+    }
+    let ev = eigen6(m);
+    let (l0, l1) = (ev[0].0, ev[1].0);
+    let x = ev[0].1;
+    let la = (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
+    if l1 <= 0.0 || l0 > fit * l1 || la < 1e-3 {
+        return None;
+    }
+    let a = [x[0] / la, x[1] / la, x[2] / la];
+    let cv = [x[3] / la, x[4] / la, x[5] / la];
+    let axis = Line::of(cross(a, cv), a);
+    Some((axis.f, axis.d, dot(a, cv)))
+}
+
+/// The radius of a round (a rolling ball's) between a rod (radius r round `axis`) and a flat
+/// face through po with outward normal n, from the round's mesh: each point's ball centre lies
+/// that radius off the face and the rod's radius plus it from the axis. None unless nearly every
+/// point agrees.
+fn foot_round(mesh: &[(V3, V3)], po: V3, n: V3, axis: &Line, r: f64) -> Option<f64> {
+    if mesh.len() < 12 {
+        return None;
+    }
+    let mut best: Option<(f64, f64)> = None;
+    for s in [1.0, -1.0] {
+        let mut rs: Vec<f64> = mesh
+            .iter()
+            .filter_map(|(p, m)| {
+                let m = unit(*m);
+                let den = 1.0 - s * dot(m, n);
+                (den.abs() > 0.05).then(|| dot(sub(*p, po), n) / den)
+            })
+            .filter(|x| *x > 0.0)
+            .collect();
+        if rs.len() < 6 {
+            continue;
+        }
+        rs.sort_by(|x, y| x.total_cmp(y));
+        let rf = rs[rs.len() / 2];
+        if !(rf > 0.01 && rf < r) {
+            continue;
+        }
+        let tol = 0.01 + 0.002 * rf;
+        let good = mesh
+            .iter()
+            .filter(|(p, m)| {
+                let c = add(*p, mul(unit(*m), s * rf));
+                (dot(sub(c, po), n) - rf).abs() < tol && (axis.dist(c) - r - rf).abs() < tol
+            })
+            .count() as f64
+            / mesh.len() as f64;
+        if good >= 0.9 && best.is_none_or(|b| good > b.1) {
+            best = Some(((rf * 1e4).round() / 1e4, good));
+        }
+    }
+    best.map(|b| b.0)
+}
+
+/// How many bosses there are when they are all alike (radius, length, distance out from and
+/// place along the axis through f along d) and spaced evenly round that axis, square to it:
+/// copies of the first, turned by 360/n degrees.
+fn circular_set(bosses: &[(V3, V3, f64, f64)], f: V3, d: V3) -> Option<usize> {
+    let n = bosses.len();
+    if n < 2 {
+        return None;
+    }
+    let ax = Line::of(f, d);
+    let (s0, d0, r0, l0) = bosses[0];
+    let x = unit(sub(d0, mul(ax.d, dot(d0, ax.d))));
+    let y = cross(ax.d, x);
+    let mut angles = Vec::new();
+    for &(s, dir, r, l) in bosses {
+        if (r - r0).abs() > TOL || (l - l0).abs() > TOL || dot(dir, ax.d).abs() > ANG {
+            return None;
+        }
+        if (ax.t(s) - ax.t(s0)).abs() > TOL || (ax.dist(s) - ax.dist(s0)).abs() > TOL {
+            return None;
+        }
+        // (its start lies on its own line out from the axis)
+        let out = sub(s, add(ax.f, mul(ax.d, ax.t(s))));
+        if norm(out) > TOL && norm(cross(unit(out), dir)) > 1e-4 {
+            return None;
+        }
+        angles.push(dot(dir, y).atan2(dot(dir, x)).rem_euclid(2.0 * PI));
+    }
+    angles.sort_by(|a, b| a.total_cmp(b));
+    let step = 2.0 * PI / n as f64;
+    if angles.iter().enumerate().all(|(k, a)| (a - k as f64 * step).abs() < 1e-4) { Some(n) } else { None }
+}
+
+/// A coil (Fusion's Coil feature): a free-form face swept round an axis while moving along
+/// it, closed by two round ends lying in planes through the axis. None: not a coil at all;
+/// an error: a coil that can't be rebuilt.
+fn coil(b: &Brep) -> Result<Option<Stock>, String> {
+    if b.faces.len() != 3 {
+        return Ok(None);
+    }
+    let caps: Vec<&Face> = b.faces.iter().filter(|f| matches!(f.surf, Surf::Plane { .. })).collect();
+    let Some(wall) = b.faces.iter().find(|f| matches!(f.surf, Surf::Other(_))) else { return Ok(None) };
+    if caps.len() != 2 || wall.mesh.len() < 20 {
+        return Ok(None);
+    }
+    let Some((o, a, k)) = screw(wall, 1e-6) else { return Ok(None) };
+    let axis = Line::of(o, a);
+    // each end: a round section of the wire in a plane through the axis
+    let mut ends = Vec::new();
+    for f in &caps {
+        let (_, n) = f.plane_normal().unwrap();
+        let c = f.centre();
+        if dot(n, a).abs() > 1e-3 || dot(n, sub(c, o)).abs() > 0.01 {
+            return Err("a coil whose ends aren't cut through its axis".into());
+        }
+        let r = (f.area / PI).sqrt();
+        let half = (0..3).map(|i| f.bbox[i + 3] - f.bbox[i]).fold(0.0, f64::max) / 2.0;
+        if (half - r).abs() > 0.01 {
+            return Err("a coil whose wire isn't round".into());
+        }
+        ends.push((axis.t(c), c, r, axis.dist(c)));
+    }
+    ends.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let ((h0, c0, r, rad), (h1, c1, r1, rad1)) = (ends[0], ends[1]);
+    if (r - r1).abs() > 0.01 || (rad - rad1).abs() > 0.01 || rad <= r {
+        return Err("a coil whose wire or diameter changes".into());
+    }
+    if k.abs() < 1e-6 * rad {
+        return Ok(None); // a ring, turned rather than coiled
+    }
+    let pitch = 2.0 * PI * k.abs();
+    let turns = (h1 - h0) / pitch;
+    if turns < 0.01 {
+        return Err("a coil of no length".into());
+    }
+    // (the far end lies where the start ends up after those turns)
+    let foot = add(o, mul(a, h0));
+    let u = unit(sub(c0, foot));
+    let ang = 2.0 * PI * turns * k.signum();
+    // (the fit is good to about 1e-6 mm: a size in 0.0001 mm steps comes back exactly)
+    let q4 = |v: f64| (v * 1e4).round() / 1e4;
+    let (pitch, turns) = (q4(pitch), q4(turns));
+    let w = cross(a, u);
+    let to = add(add(foot, mul(a, h1 - h0)), mul(add(mul(u, ang.cos()), mul(w, ang.sin())), rad));
+    if dist(to, c1) > 0.02 {
+        return Err("a coil whose ends don't match its turns".into());
+    }
+    Ok(Some(Stock::Coil { start: c0, u, o, a, r, turns, pitch, clockwise: k < 0.0 }))
+}
+
+/// A coil's axis line (foot, direction), pitch and hand (true: left-handed), to check that a
+/// rebuild winds the same way (a coil of whole turns wound the other way has the same faces,
+/// volume and box).
+pub fn coil_winding(b: &Brep) -> Option<(V3, V3, f64, bool)> {
+    // (a rebuild's coil comes back as a NURBS copy, which fits the screw less closely: a thin
+    // wire of 7 turns, sampled at 118 points, to 1.5e-3)
+    let free: Vec<&Face> = b.faces.iter().filter(|f| matches!(f.surf, Surf::Other(_))).collect();
+    if b.faces.len() != 3 || free.len() != 1 || free[0].mesh.len() < 20 {
+        return None;
+    }
+    let (o, a, k) = screw(free[0], 1e-2)?;
+    Some((o, a, 2.0 * PI * k.abs(), k < 0.0))
+}
+
 /// Where a line enters and leaves the stock, as parameters along it.
 fn stock_span(stock: &Stock, l: &Line) -> Option<(f64, f64)> {
     let (min, max, e) = match stock {
@@ -463,6 +1394,30 @@ fn stock_span(stock: &Stock, l: &Line) -> Option<(f64, f64)> {
                     Ent::Ellipse { c, u, rb } => c[1] + u[0].hypot(u[1]).max(*rb),
                 })
                 .fold(0.0, f64::max);
+            // (a hole square to the axis meets the outside where the profile is at its place
+            // along the axis: a hub's, not the rim's beside it)
+            let big = if dot(l.d, *d).abs() < ANG {
+                let ta = dot(sub(l.f, *f), *d);
+                let at = |p: [f64; 2], q: [f64; 2]| -> Option<f64> {
+                    let (lo, hi) = (p[0].min(q[0]), p[0].max(q[0]));
+                    if ta < lo - 1e-6 || ta > hi + 1e-6 || hi - lo < 1e-9 {
+                        return None;
+                    }
+                    Some(p[1] + (q[1] - p[1]) * (ta - p[0]) / (q[0] - p[0]))
+                };
+                let local = ents
+                    .iter()
+                    .filter_map(|e| match e {
+                        Ent::Line(a, b) => at(*a, *b),
+                        // (an arc: its chord's, or its middle's where that is higher)
+                        Ent::Arc { s, e, m } => at(*s, *e).map(|r| r.max(if (m[0] - ta).abs() < 1e-3 { m[1] } else { r })),
+                        _ => None,
+                    })
+                    .fold(0.0, f64::max);
+                if local > 0.0 { local } else { big }
+            } else {
+                big
+            };
             let perp = |v: V3| sub(v, mul(*d, dot(v, *d)));
             let (a, bv) = (perp(sub(l.f, *f)), perp(l.d));
             let (qa, qb, qc) = (dot(bv, bv), 2.0 * dot(a, bv), dot(a, a) - big * big);
@@ -486,6 +1441,7 @@ fn stock_span(stock: &Stock, l: &Line) -> Option<(f64, f64)> {
             let (a, b2) = ((lo - dot(l.f, *d)) / k, (hi - dot(l.f, *d)) / k);
             return Some((a.min(b2), a.max(b2)));
         }
+        Stock::Coil { .. } | Stock::Bent { .. } | Stock::TwoWay { .. } | Stock::CutExtrusion { .. } | Stock::Compound { .. } => return None,
     };
     let l = &Line { d: to_frame(&e, l.d), f: to_frame(&e, l.f) };
     let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
@@ -526,6 +1482,26 @@ pub fn thread_name(major_d: f64, specs: &[(f64, String)]) -> String {
     format!("thread {major_d:.3} mm")
 }
 
+/// `thread_name` for an outside thread: a modelled one's crest sits a little under the size's
+/// nominal diameter (12.598 mm for Fusion's 1/2-13 UNC, class 2A), so the nearest size whose
+/// nominal is up to 3% above the crest (never as far as the next size down) is taken when
+/// nothing matches exactly.
+pub fn outer_thread_name(major_d: f64, specs: &[(f64, String)]) -> String {
+    let exact = thread_name(major_d, specs);
+    if !exact.starts_with("thread ") {
+        return exact;
+    }
+    let fits = |d: f64| major_d <= d + 0.02 && major_d >= d * 0.97 - 0.02;
+    let nearest = |cands: Vec<(f64, String)>| cands.into_iter().filter(|(d, _)| fits(*d)).min_by(|a, b| (a.0 - major_d).abs().total_cmp(&(b.0 - major_d).abs())).map(|(_, n)| n);
+    // (Fusion's own thread sizes first, then the standard ones)
+    if let Some(n) = nearest(specs.to_vec()) {
+        return n;
+    }
+    let mut std: Vec<(f64, String)> = [0.060, 0.073, 0.086, 0.099, 0.112, 0.125, 0.138, 0.164, 0.190, 0.216, 0.25, 0.3125, 0.375, 0.5].iter().map(|d| (d * 25.4, thread_name(d * 25.4, &[]))).collect();
+    std.extend([1.6, 2.0, 2.5, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 16.0, 20.0].iter().map(|m| (*m, format!("M{m}"))));
+    nearest(std).unwrap_or(exact)
+}
+
 /// Small edge breaks (deburring chamfers and rounds) to leave off: the faces, their
 /// volume, and the hole-mouth chamfers as (axis line, from, to) along it.
 #[derive(Default)]
@@ -536,6 +1512,101 @@ struct Breaks {
     /// Corners where three chamfers meet, cut flat after them.
     made: Vec<usize>,
     size: f64,
+}
+
+/// A rod bent in one plane: round faces of one radius (straights) and rings of that section
+/// round a bend's centre (bends), joined end to end, square ends. The path through their
+/// middles, from one end to the other.
+fn bent_rod(b: &Brep) -> Option<Stock> {
+    let mut cyls: Vec<(usize, f64, V3, V3)> = Vec::new(); // face, r, end 0, end 1
+    let mut tori: Vec<(usize, V3, V3, f64, f64)> = Vec::new(); // face, centre, axis, major, minor
+    let mut caps: Vec<(usize, V3, V3)> = Vec::new(); // face, a point on it, its normal
+    for (i, f) in b.faces.iter().enumerate() {
+        match f.surf {
+            Surf::Cyl { o, a, r } if !f.reversed && f.ax.0.is_finite() && f.ax.1.is_finite() => cyls.push((i, r, add(o, mul(a, f.ax.0)), add(o, mul(a, f.ax.1)))),
+            Surf::Torus { c, a, major, minor } if !f.reversed && major > minor => tori.push((i, c, a, major, minor)),
+            Surf::Plane { o, n } => caps.push((i, o, n)),
+            _ => return None,
+        }
+    }
+    if cyls.is_empty() || tori.is_empty() || caps.len() != 2 {
+        return None;
+    }
+    let r = cyls[0].1;
+    if cyls.iter().any(|x| (x.1 - r).abs() > TOL) || tori.iter().any(|t| (t.4 - r).abs() > TOL) {
+        return None;
+    }
+    // one plane: every bend's axis the same, every straight square to it
+    let nrm = unit(tori[0].2);
+    if tori.iter().any(|t| dot(unit(t.2), nrm).abs() < 1.0 - ANG) || cyls.iter().any(|x| dot(unit(sub(x.3, x.2)), nrm).abs() > ANG) {
+        return None;
+    }
+    let base = cyls[0].2;
+    if cyls.iter().any(|x| dot(sub(x.2, base), nrm).abs() > TOL || dot(sub(x.3, base), nrm).abs() > TOL) || tori.iter().any(|t| dot(sub(t.1, base), nrm).abs() > TOL) {
+        return None;
+    }
+    let near = |a: V3, c: V3| norm(sub(a, c)) < 0.01;
+    // the start: a straight's end on a cap
+    let on_cap = |p: V3| caps.iter().any(|(i, o, n)| dot(sub(p, *o), *n).abs() < TOL && norm(sub(p, b.faces[*i].centre())) < TOL + 0.01);
+    let (k0, flip) = cyls.iter().enumerate().find_map(|(k, x)| if on_cap(x.2) { Some((k, false)) } else if on_cap(x.3) { Some((k, true)) } else { None })?;
+    let mut pts3: Vec<(V3, V3)> = Vec::new(); // the straights in order, start to end
+    let mut bends: Vec<(V3, V3, f64, usize)> = Vec::new(); // centre, axis, major, face: between straight k and k+1
+    let mut used_c = vec![false; cyls.len()];
+    let mut used_t = vec![false; tori.len()];
+    let (mut cur, mut fl) = (k0, flip);
+    loop {
+        used_c[cur] = true;
+        let (a, z) = if fl { (cyls[cur].3, cyls[cur].2) } else { (cyls[cur].2, cyls[cur].3) };
+        pts3.push((a, z));
+        // the bend at z: a ring whose centre circle passes through z
+        let Some(j) = (0..tori.len()).find(|&j| !used_t[j] && (norm(sub(z, tori[j].1)) - tori[j].3).abs() < 0.01) else { break };
+        used_t[j] = true;
+        // the next straight starting on that ring's centre circle
+        let Some((k, f2)) = cyls.iter().enumerate().find_map(|(k, x)| {
+            if used_c[k] {
+                None
+            } else if (norm(sub(x.2, tori[j].1)) - tori[j].3).abs() < 0.01 {
+                Some((k, false))
+            } else if (norm(sub(x.3, tori[j].1)) - tori[j].3).abs() < 0.01 {
+                Some((k, true))
+            } else {
+                None
+            }
+        }) else {
+            return None;
+        };
+        bends.push((tori[j].1, tori[j].2, tori[j].3, tori[j].0));
+        cur = k;
+        fl = f2;
+    }
+    if used_c.iter().any(|u| !u) || used_t.iter().any(|u| !u) || bends.len() + 1 != pts3.len() {
+        return None;
+    }
+    let end = pts3.last()?.1;
+    if !on_cap(end) {
+        return None;
+    }
+    let origin = pts3[0].0;
+    let x = unit(sub(pts3[0].1, pts3[0].0));
+    let y = cross(nrm, x);
+    let q = |p: V3| [r6(dot(sub(p, origin), x)), r6(dot(sub(p, origin), y))];
+    let mut path: Vec<Ent> = Vec::new();
+    for (k, (a, z)) in pts3.iter().enumerate() {
+        if near(*a, *z) {
+            return None;
+        }
+        path.push(Ent::Line(q(*a), q(*z)));
+        if let Some((c, _, major, fi)) = bends.get(k) {
+            let (s0, e0) = (*z, pts3[k + 1].0);
+            // the arc's middle: the way its face lies from the centre
+            let fc = b.faces[*fi].centre();
+            let v = sub(fc, *c);
+            let v = unit(sub(v, mul(nrm, dot(v, nrm))));
+            let m = add(*c, mul(v, *major));
+            path.push(Ent::Arc { s: q(s0), m: q(m), e: q(e0) });
+        }
+    }
+    Some(Stock::Bent { origin, x, y, path, r })
 }
 
 /// With `breaks` > 0: flat chamfers and rounds on outside edges, and chamfers round the
@@ -561,9 +1632,25 @@ pub fn plan(b: &Brep, bbox: [f64; 6], thread_specs: &[(f64, String)], breaks: f6
             }
         }
     }
+    if let Some(stock) = bent_rod(b) {
+        return Ok(Plan { stock, pockets: Vec::new(), holes: Vec::new(), thread_volume: 0.0, thread_faces: Vec::new(), thread_radii: Vec::new(), fillets: Vec::new(), chamfers: Vec::new(),
+            ignored_faces: Vec::new(), break_volume: 0.0, breaks: 0, break_size: 0.0, bosses: Vec::new(), recut: Vec::new(), floors: Vec::new(), corner_cuts: Vec::new(), threads: Vec::new() });
+    }
+    if let Some(stock) = coil(b)? {
+        return Ok(Plan { stock, pockets: Vec::new(), holes: Vec::new(), thread_volume: 0.0, thread_faces: Vec::new(), thread_radii: Vec::new(), fillets: Vec::new(), chamfers: Vec::new(),
+            ignored_faces: Vec::new(), break_volume: 0.0, breaks: 0, break_size: 0.0, bosses: Vec::new(), recut: Vec::new(), floors: Vec::new(), corner_cuts: Vec::new(), threads: Vec::new() });
+    }
     // A block first; a part that isn't one as a block (a square nut with chamfered corners)
     // may still be one turned, with flats.
     let mut fillets = edge_fillets(b);
+    // (a floor fillet's run between two corners it turns as spheres goes after the corners)
+    // (a free-form patch's side flag isn't to be trusted: a mirrored copy's are turned over)
+    let corners: Vec<usize> = fillet_corners(b, &fillets).into_iter().filter(|&i| b.faces[i].reversed || matches!(b.faces[i].surf, Surf::Other(_))).collect();
+    for fl in fillets.iter_mut() {
+        if fl.concave && b.faces[fl.face].neighbours.iter().filter(|n| corners.contains(n)).count() >= 2 {
+            fl.pass = 1;
+        }
+    }
     let mut chamfers = edge_chamfers(b);
     let mut brk = Breaks::default();
     let known: Vec<usize> = fillets.iter().map(|f| f.face).collect();
@@ -642,7 +1729,7 @@ pub fn plan(b: &Brep, bbox: [f64; 6], thread_specs: &[(f64, String)], breaks: f6
             }
         }
         if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
-            eprintln!("edge breaks left off: {} faces, {:.3} mm3", brk.faces.len(), brk.volume);
+            eprintln!("edge breaks left off: {} faces, {:.3} mm3: {:?}", brk.faces.len(), brk.volume, brk.faces.iter().map(|&i| &b.faces[i].id).collect::<Vec<_>>());
         }
     }
     // A 45-degree chamfer where a bore steps out to a wider one (an inside cone between the
@@ -689,12 +1776,18 @@ pub fn plan(b: &Brep, bbox: [f64; 6], thread_specs: &[(f64, String)], breaks: f6
             eprintln!("chamfer face {} ({}, {}) at {:?}", c.face, c.first, c.second, c.at);
         }
     }
-    let slack = fillets.iter().map(|f| f.r).chain(chamfers.iter().map(|c| c.first.max(c.second))).fold(0.0, f64::max);
+    // (and the edge breaks left off: a small round on a head's corners moves its end face in from the flats)
+    let slack = fillets.iter().map(|f| f.r).chain(chamfers.iter().map(|c| c.first.max(c.second))).fold(brk.size, f64::max);
     let mut first: Option<String> = None;
     if let Some(st) = find_box(b, bbox) {
         match plan_on(b, st, thread_specs, &fillets, &chamfers, brk, false) {
             Ok(p) => return Ok(p),
-            Err(e) => first = Some(e),
+            Err(e) => {
+                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                    eprintln!("block: {e}");
+                }
+                first = Some(e)
+            }
         }
         // Inside rounds that aren't a pocket's corners (along a pocket's floor): the pocket
         // is cut sharp, then those edges are filleted.
@@ -724,47 +1817,106 @@ pub fn plan(b: &Brep, bbox: [f64; 6], thread_specs: &[(f64, String)], breaks: f6
     }
     // each axis a turned part could have, the likeliest first, until one plans
     let mut tfirst: Option<String> = None;
-    for axis in turned_axes(b)? {
-        match turned_on(b, axis, slack).and_then(|st| plan_on(b, st, thread_specs, &fillets, &chamfers, brk, false)) {
-            Ok(p) => return Ok(p),
-            Err(e) => {
-                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
-                    eprintln!("axis {:?} {:?}: {e}", axis.d, axis.f);
+    let try_turned = |tfirst: &mut Option<String>| -> Option<Plan> {
+        // (no round face at all: no axis, on to the plate)
+        for axis in turned_axes(b).unwrap_or_default() {
+            let (tb, recut, blends) = turned_bosses(b, &axis);
+            let apart: Vec<usize> = tb.iter().flat_map(|x| x.4.iter().copied()).collect();
+            match turned_on(b, axis, slack, &apart).and_then(|st| plan_on(b, st, thread_specs, &fillets, &chamfers, brk, false)) {
+                Ok(mut p) => {
+                    p.bosses = tb.iter().map(|x| (x.0, x.1, x.2, x.3)).collect();
+                    p.recut = recut;
+                    p.fillets.extend(blends);
+                    return Some(p);
                 }
-                if tfirst.is_none() {
-                    tfirst = Some(e);
+                Err(e) => {
+                    if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                        eprintln!("axis {:?} {:?}: {e}", axis.d, axis.f);
+                    }
+                    if tfirst.is_none() {
+                        *tfirst = Some(e);
+                    }
                 }
             }
         }
-    }
+        None
+    };
     // a plate, lever or link: flat sections stacked along one direction
     let mut pfirst: Option<String> = None;
     let skip: Vec<usize> = fillets.iter().map(|f| f.face).chain(fillet_corners(b, &fillets)).chain(chamfers.iter().map(|c| c.face)).chain(brk.faces.iter().copied()).collect();
-    for d in plate_dirs(b) {
-        let bosses = cross_bosses(b, d);
-        let apart: Vec<usize> = bosses.iter().flat_map(|x| x.4.iter().copied()).collect();
-        match plate_on(b, d, &skip, &apart).and_then(|st| plan_on(b, st, thread_specs, &fillets, &chamfers, brk, false)) {
-            Ok(mut p) => {
-                p.bosses = bosses.iter().map(|x| (x.0, x.1, x.2, x.3)).collect();
-                return Ok(p);
-            }
-            Err(e) => {
-                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
-                    eprintln!("plate along {:?}: {e}", d);
+    let try_plate = |pfirst: &mut Option<String>| -> Option<Plan> {
+        for d in plate_dirs(b) {
+            let (bosses, blends) = cross_bosses(b, d);
+            let apart: Vec<usize> = bosses.iter().flat_map(|x| x.4.iter().copied()).collect();
+            // (and again with inside rounds as fillets: a pad's rounded base on a plate's face)
+            let attempt = plate_on(b, d, &skip, &apart)
+                .and_then(|st| plan_on(b, st, thread_specs, &fillets, &chamfers, brk, false))
+                .or_else(|e| {
+                    plate_on(b, d, &skip, &apart).and_then(|st| plan_on(b, st, thread_specs, &fillets, &chamfers, brk, true)).map_err(|e2| {
+                        if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                            eprintln!("plate along {d:?} with inside rounds: {e2}");
+                        }
+                        e
+                    })
+                });
+            match attempt {
+                Ok(mut p) => {
+                    p.bosses = bosses.iter().map(|x| (x.0, x.1, x.2, x.3)).collect();
+                    p.fillets.extend(blends);
+                    return Some(p);
                 }
-                if pfirst.is_none() {
-                    pfirst = Some(e);
+                Err(e) => {
+                    if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                        eprintln!("plate along {:?}: {e}", d);
+                    }
+                    if pfirst.is_none() {
+                        *pfirst = Some(e);
+                    }
                 }
             }
+        }
+        None
+    };
+    // (Fusion's timeline as a guide: a part Fusion extruded is tried as a plate first, and
+    // the plate's reason is the one given when nothing fits)
+    let extruded = FUSION_FIRST.with(|g| g.borrow().as_str() == "extrude");
+    if extruded {
+        if let Some(p) = try_plate(&mut pfirst) {
+            return Ok(p);
+        }
+        if let Some(p) = try_turned(&mut tfirst) {
+            return Ok(p);
+        }
+    } else {
+        if let Some(p) = try_turned(&mut tfirst) {
+            return Ok(p);
+        }
+        if let Some(p) = try_plate(&mut pfirst) {
+            return Ok(p);
         }
     }
     // (when no axis looked turned, flat faces along it at the wrong places, the plate's
     // reason says more)
     let not_turned = |e: &String| e.starts_with("flats at two depths") || e.starts_with("a flat-sided recess round the axis");
     let tfirst = match (tfirst, pfirst) {
+        (Some(_), Some(p)) if extruded => Some(p),
         (Some(t), Some(p)) if not_turned(&t) => Some(p),
         (t, p) => t.or(p),
     };
+    // two extrusions crossing (a bracket bent in one view and trimmed in another)
+    if let Some(stock) = two_way(b) {
+        return Ok(Plan { stock, pockets: Vec::new(), holes: Vec::new(), thread_volume: 0.0, thread_faces: Vec::new(), thread_radii: Vec::new(), fillets: Vec::new(), chamfers: Vec::new(),
+            ignored_faces: Vec::new(), break_volume: 0.0, breaks: 0, break_size: 0.0, bosses: Vec::new(), recut: Vec::new(), floors: Vec::new(), corner_cuts: Vec::new(), threads: Vec::new() });
+    }
+    // one extrusion with slanted cuts and cross holes
+    if let Some((stock, holes)) = cut_extrusion(b) {
+        return Ok(Plan { stock, pockets: Vec::new(), holes, thread_volume: 0.0, thread_faces: Vec::new(), thread_radii: Vec::new(), fillets: Vec::new(), chamfers: Vec::new(),
+            ignored_faces: Vec::new(), break_volume: 0.0, breaks: 0, break_size: 0.0, bosses: Vec::new(), recut: Vec::new(), floors: Vec::new(), corner_cuts: Vec::new(), threads: Vec::new() });
+    }
+    // pieces joined: a rod through parts, some the mirror of others
+    if let Some(p) = compound(b, thread_specs, breaks) {
+        return Ok(p);
+    }
     Err(first.or(tfirst).unwrap_or_else(|| "not machined from a block or turned on a lathe (no stock found)".into()))
 }
 
@@ -782,12 +1934,20 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
     }
     // (inside corners of a block's pockets are the pockets' own)
     let turned_stock = matches!(stock, Stock::Turned { .. });
+    let all_fillets = fillets;
     let fillets: Vec<Fillet> = fillets.iter().filter(|f| !used[f.face] && (turned_stock || inside_rounds || !f.concave)).cloned().collect();
     for f in &fillets {
         used[f.face] = true;
     }
-    for i in fillet_corners(b, &fillets) {
+    // (a corner patch counts the rounds the stock's outline already has: a plate's rounded corners)
+    let corner_of: Vec<Fillet> = all_fillets.iter().filter(|f| fillets.iter().any(|g| g.face == f.face) || used[f.face]).cloned().collect();
+    // (a free-form corner patch the fillets make is the kernel's own blend: not compared)
+    let mut patches: Vec<usize> = Vec::new();
+    for i in fillet_corners(b, &corner_of) {
         used[i] = true;
+        if matches!(b.faces[i].surf, Surf::Other(_)) {
+            patches.push(i);
+        }
     }
     let chamfers: Vec<Chamfer> = chamfers.iter().filter(|c| !used[c.face]).cloned().collect();
     for c in &chamfers {
@@ -797,9 +1957,23 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
     // Inside cylinders, grouped by axis line and radius.
     // (Two holes on one line, such as blind holes from opposite faces, stay apart: faces
     // join a group only where their lengths meet.)
+    // (a pad's or shallow recess's curved walls on a turned part are the pockets', not holes)
+    let pads: Vec<usize> = match &stock {
+        Stock::Turned { f, d, .. } => pad_faces(b, Line::of(*f, *d)),
+        _ => Vec::new(),
+    };
+    // (a curved floor is its hole's: cut deeper, then joined back)
+    let curved: Vec<(usize, usize, f64)> = match &stock {
+        Stock::Turned { f, d, .. } => curved_floors(b, Line::of(*f, *d)),
+        _ => Vec::new(),
+    };
+    for c in &curved {
+        used[c.0] = true;
+    }
+    let mut floors: Vec<(V3, V3, f64, f64)> = Vec::new();
     let mut pieces: Vec<Group> = Vec::new();
     for (i, f) in b.faces.iter().enumerate() {
-        if used[i] {
+        if used[i] || pads.contains(&i) {
             continue;
         }
         if let Surf::Cyl { o, a, r } = f.surf {
@@ -825,6 +1999,24 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
             }
             None => groups.push(p),
         }
+    }
+    // (a narrow strip of an inside cylinder isn't a drilled hole: the clipped edge of a passage
+    // cut from a sketch, such as a drilled hole trimmed by an arc round the part's axis. It, and
+    // the part-round holes it meets, are the pockets')
+    // (only round a turned part's own axis: elsewhere a narrow strip may be a hole's sliver
+    // between edge breaks, which the holes take)
+    let stock_axis = match &stock {
+        Stock::Turned { f, d, .. } => Some(Line::of(*f, *d)),
+        _ => None,
+    };
+    let is_strip = |g: &Group| g.sweep > 0.0 && g.sweep < 0.5 && stock_axis.is_some_and(|ax| g.line.same(&ax));
+    let strips: Vec<usize> = groups.iter().filter(|g| is_strip(g)).flat_map(|g| g.faces.iter().copied()).collect();
+    if !strips.is_empty() {
+        groups.retain(|g| {
+            let strip = is_strip(g);
+            let clipped = g.sweep < 2.0 * PI - 0.05 && g.faces.iter().any(|&i| b.faces[i].neighbours.iter().any(|n| strips.contains(n)));
+            !(strip || clipped)
+        });
     }
 
     // A hole whose mouth chamfer is left off runs on to where the chamfer met the face.
@@ -862,6 +2054,36 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
         }
     }
 
+    // Drill points: an inside cone on a hole's axis, as wide as the hole where it meets the
+    // hole's end, narrowing away from it. (tip length past the start end, past the far end)
+    let mut tips: Vec<(f64, f64)> = vec![(0.0, 0.0); groups.len()];
+    for (i, f) in b.faces.iter().enumerate() {
+        let Surf::Cone { o, a, r, half } = f.surf else { continue };
+        if used[i] || !f.reversed || half.tan().abs() < 1e-6 {
+            continue;
+        }
+        let line = Line::of(o, a);
+        let tan = half.tan();
+        for (k, g) in groups.iter().enumerate() {
+            if !g.line.same(&line) {
+                continue;
+            }
+            let (tw, ta) = (g.line.t(add(o, mul(a, (g.r - r) / tan))), g.line.t(add(o, mul(a, -r / tan))));
+            if (tw - g.t1).abs() < 0.01 && ta > tw + TOL && tips[k].1 == 0.0 {
+                tips[k].1 = ta - tw;
+            } else if (tw - g.t0).abs() < 0.01 && ta < tw - TOL && tips[k].0 == 0.0 {
+                tips[k].0 = tw - ta;
+            } else {
+                continue;
+            }
+            used[i] = true;
+            if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                eprintln!("drill point face {i} on hole r {:.4}: {:?}", g.r, tips[k]);
+            }
+            break;
+        }
+    }
+
     // Modelled threads: free-form faces round a hole's axis.
     let mut thread_faces = Vec::new();
     let mut thread_axes: Vec<Line> = Vec::new();
@@ -895,7 +2117,14 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
     let mut thread_of: Vec<Option<String>> = vec![None; groups.len()];
     let mut thread_volume = 0.0;
     let mut thread_radii = Vec::new();
-    if let Stock::Turned { outer_thread: Some((tf, v, radii)), f, d, .. } = &stock {
+    let mut threads: Vec<(CosThread, String)> = Vec::new();
+    if let Stock::Turned { outer_thread: Some((tf, v, radii, cos)), f, d, .. } = &stock {
+        for ct in cos {
+            let name = if ct.internal { thread_name(ct.major, thread_specs) } else { outer_thread_name(ct.major, thread_specs) };
+            if let Some(n) = sc_designation(&name, ct.on, ct.internal) {
+                threads.push((ct.clone(), n));
+            }
+        }
         thread_faces.extend(tf.iter().copied());
         thread_volume += v;
         for r in radii {
@@ -956,7 +2185,7 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
                 let r = norm(sub(v, mul(*d, t)));
                 !inside(ents, [t, r]) && !near_outline(ents, [t, r])
             }
-            Stock::Plate { d, u, slabs } => {
+            Stock::Plate { d, u, slabs, .. } => {
                 let t = dot(p, *d);
                 let w = cross(*d, *u);
                 let q = [dot(p, *u), dot(p, w)];
@@ -965,8 +2194,20 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
                     None => true,
                 }
             }
+            Stock::Coil { .. } | Stock::Bent { .. } | Stock::TwoWay { .. } | Stock::CutExtrusion { .. } | Stock::Compound { .. } => false,
         };
-        outside
+        // (inside a round boss joined on after the stock, a plate's shank, is material)
+        let in_boss = matches!(stock, Stock::Plate { .. })
+            && b.faces.iter().any(|f| match f.surf {
+                Surf::Cyl { o, a, r } if !f.reversed && f.ax.0.is_finite() && f.ax.1.is_finite() => {
+                    let l = Line::of(o, a);
+                    let (t0, t1) = (l.t(add(o, mul(a, f.ax.0))), l.t(add(o, mul(a, f.ax.1))));
+                    let t = l.t(p);
+                    l.dist(p) < r - 1e-4 && t > t0.min(t1) + 1e-4 && t < t0.max(t1) - 1e-4
+                }
+                _ => false,
+            });
+        (outside && !in_boss)
             || groups.iter().enumerate().any(|(m, g)| {
                 m != me && !skip[m] && !corner[m] && {
                     let t = g.line.t(p);
@@ -989,9 +2230,13 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
             used[fi] = true;
         }
         let (mut t0, mut t1) = (g.t0, g.t1);
+        let (tip0, tip1) = tips[k];
         // An end that opens onto the outside of the stock runs on past it, so the cut has
         // no face lying on the stock's; an end on a pocket floor runs on a little.
-        let span = stock_span(&stock, &g.line);
+        let span = if tip0 > 0.0 && tip1 > 0.0 { None } else { stock_span(&stock, &g.line) };
+        if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+            eprintln!("hole r {:.4} t {:.4}..{:.4} tips {tip0:.4} {tip1:.4} stock span {span:?}", g.r, g.t0, g.t1);
+        }
         let opens = |t: f64, outward: f64| -> bool {
             g.faces.iter().any(|&fi| {
                 b.faces[fi].neighbours.iter().any(|&nb| match b.faces[nb].plane_normal() {
@@ -1066,7 +2311,37 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
         if (t1 - g.t1).abs() < 1e-9 || thread_of[k].is_some() && t1 > g.t1 {
             t1 += reach(t1, 1.0);
         }
-        holes.push(Hole { start: add(g.line.f, mul(g.line.d, t0)), dir: g.line.d, r: g.r, len: t1 - t0, thread: thread_of[k].clone() });
+        // (a drill point's end stays where the point starts)
+        if tip0 > 0.0 {
+            t0 = g.t0;
+        }
+        if tip1 > 0.0 {
+            t1 = g.t1;
+        }
+        // (an end on a curved floor goes on in below the floor's lowest point; the floor's
+        // cylinder is joined back after)
+        if let (Some(c), Stock::Turned { f, d, .. }) = (curved.iter().find(|c| g.faces.contains(&c.1)), &stock) {
+            let main = Line::of(*f, *d);
+            let tm = g.line.t(add(main.f, mul(main.d, main.t(g.line.f))));
+            let low = (c.2 * c.2 - g.r * g.r).max(0.0).sqrt();
+            let deep = (low - 0.25f64.min(0.5 * low)).max(0.0);
+            if (t1 - tm).abs() < (t0 - tm).abs() {
+                t1 = if t1 > tm { tm + deep } else { tm - deep };
+            } else {
+                t0 = if t0 > tm { tm + deep } else { tm - deep };
+            }
+            let (lo, hi) = (t0.min(t1), t0.max(t1));
+            t0 = lo;
+            t1 = hi;
+            let tc = main.t(g.line.f);
+            floors.push((add(main.f, mul(main.d, tc - g.r - 0.5)), main.d, c.2, 2.0 * g.r + 1.0));
+        }
+        if tip0 > 0.0 && tip1 == 0.0 {
+            // drilled from the other end: the hole runs back towards its point
+            holes.push(Hole { start: add(g.line.f, mul(g.line.d, t1)), dir: mul(g.line.d, -1.0), r: g.r, len: t1 - t0, thread: thread_of[k].clone(), tip: tip0 });
+        } else {
+            holes.push(Hole { start: add(g.line.f, mul(g.line.d, t0)), dir: g.line.d, r: g.r, len: t1 - t0, thread: thread_of[k].clone(), tip: tip1 });
+        }
     }
 
     // Flat faces across a hole's axis and inside its widest radius: its floor, a
@@ -1120,7 +2395,24 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
             }
             k += 1;
         }
-        let pk = pocket(b, &stock, &comp);
+        // (walls that run on up into a chamfer or round along the top: their foot alone)
+        let pk = pocket(b, &stock, &comp, false, false).or_else(|e| if e.ends_with("whose outline doesn't close") { pocket(b, &stock, &comp, true, false).map_err(|_| e) } else { Err(e) });
+        // (floors at several depths: a pocket for each, from the walls that end on it)
+        if let Err(e) = &pk {
+            if e.ends_with("with floors at two depths") {
+                match stepped(b, &stock, &comp) {
+                    Ok(ps) => {
+                        pockets.extend(ps);
+                        continue;
+                    }
+                    Err(e2) => {
+                        if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                            eprintln!("  stepped recess: {e2}");
+                        }
+                    }
+                }
+            }
+        }
         if pk.is_err() && std::env::var_os("F3DCONVERT_DEBUG").is_some() {
             for &i in &comp {
                 let f = &b.faces[i];
@@ -1130,7 +2422,7 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
         pockets.push(pk?);
     }
 
-    Ok(Plan { stock, pockets, holes, thread_volume, thread_faces, thread_radii, fillets, chamfers, ignored_faces: brk.faces.clone(), break_volume: brk.volume, breaks: brk.faces.len(), break_size: brk.size, bosses: Vec::new(),
+    Ok(Plan { stock, pockets, holes, thread_volume, thread_faces, thread_radii, fillets, chamfers, threads, ignored_faces: brk.faces.iter().copied().chain(patches).collect(), break_volume: brk.volume, breaks: brk.faces.len(), break_size: brk.size, bosses: Vec::new(), recut: Vec::new(), floors,
         corner_cuts: made.iter().filter_map(|&i| {
             let f = &b.faces[i];
             let (o, n) = f.plane_normal()?;
@@ -1143,11 +2435,81 @@ fn plan_on(b: &Brep, st: (Stock, Vec<usize>), thread_specs: &[(f64, String)], fi
         }).collect() })
 }
 
+/// A recess with floors at several depths (a slot 2 deep into a passage 17.5 deep): a pocket
+/// for each floor, its outline from the walls that end on that floor (faces of one surface
+/// are one wall), left open where it meets the deeper pocket or a bore and closed across.
+fn stepped(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Vec<Pocket>, String> {
+    let what = || format!("a stepped recess of {} faces", comp.len());
+    // the floors, by height along their normal (all one way: towards the opening)
+    let floors: Vec<(usize, V3, f64)> = comp.iter().filter_map(|&i| b.faces[i].plane_normal().map(|(o, n)| (i, n, dot(o, n)))).collect();
+    let n0 = floors.iter().map(|x| x.1).find(|n| {
+        // (a floor is a plane every wall runs along)
+        comp.iter().all(|&i| match b.faces[i].surf {
+            Surf::Plane { n: m, .. } => dot(m, *n).abs() < ANG || dot(m, *n).abs() > 1.0 - ANG,
+            Surf::Cyl { a, .. } => dot(a, *n).abs() > 1.0 - ANG,
+            _ => false,
+        })
+    }).ok_or_else(|| format!("{} that isn't straight-walled", what()))?;
+    let floors: Vec<(usize, f64)> = floors.iter().filter(|x| dot(x.1, n0) > 1.0 - ANG).map(|x| (x.0, x.2)).collect();
+    if comp.iter().any(|&i| matches!(b.faces[i].plane_normal(), Some((_, n)) if dot(n, n0) < -1.0 + ANG)) {
+        return Err(format!("{} with an overhang", what()));
+    }
+    let mut levels: Vec<f64> = Vec::new();
+    for &(_, h) in &floors {
+        if !levels.iter().any(|l| (l - h).abs() < TOL) {
+            levels.push(h);
+        }
+    }
+    if levels.len() < 2 {
+        return Err(format!("{} with one floor", what()));
+    }
+    // the walls, one per surface, and the depth each comes down to
+    let mut walls: Vec<(Vec<usize>, f64)> = Vec::new();
+    let same_surf = |i: usize, j: usize| match (b.faces[i].surf.clone(), b.faces[j].surf.clone()) {
+        (Surf::Plane { n: a, o: oa }, Surf::Plane { n: c, .. }) => dot(a, c) > 1.0 - ANG && b.faces[j].verts.first().is_some_and(|p| dot(sub(*p, oa), a).abs() < TOL),
+        (Surf::Cyl { o: oa, a, r }, Surf::Cyl { o: oc, a: c, r: rc }) => (r - rc).abs() < TOL && Line::of(oa, a).same(&Line::of(oc, c)),
+        _ => false,
+    };
+    for &i in comp {
+        if floors.iter().any(|x| x.0 == i) {
+            continue;
+        }
+        let low = b.faces[i].verts.iter().map(|p| dot(*p, n0)).fold(f64::INFINITY, f64::min);
+        match walls.iter_mut().find(|w| same_surf(w.0[0], i)) {
+            Some(w) => {
+                w.0.push(i);
+                w.1 = w.1.min(low);
+            }
+            None => walls.push((vec![i], low)),
+        }
+    }
+    let mut out = Vec::new();
+    for &lv in &levels {
+        let mut sub_comp: Vec<usize> = floors.iter().filter(|x| (x.1 - lv).abs() < TOL).map(|x| x.0).collect();
+        for w in &walls {
+            if (w.1 - lv).abs() < TOL {
+                sub_comp.extend(w.0.iter().copied());
+            }
+        }
+        if sub_comp.len() == floors.iter().filter(|x| (x.1 - lv).abs() < TOL).count() {
+            return Err(format!("{}: no walls end on the floor at {lv:.3}", what()));
+        }
+        out.push(pocket(b, stock, &sub_comp, false, true)?);
+    }
+    // (every wall ends on some floor)
+    if walls.iter().any(|w| !levels.iter().any(|l| (l - w.1).abs() < TOL)) {
+        return Err(format!("{} with a wall that ends on no floor", what()));
+    }
+    Ok(out)
+}
+
 fn angle(c: [f64; 2], p: [f64; 2]) -> f64 {
     (p[1] - c[1]).atan2(p[0] - c[0])
 }
 
-fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
+/// `chords`: an outline left open (where the recess opens into a bore, or into a deeper
+/// pocket of a stepped recess) is closed with straight lines between its free ends.
+fn pocket(b: &Brep, stock: &Stock, comp: &[usize], foot: bool, chords: bool) -> Result<Pocket, String> {
     let what = || format!("a recess of {} faces", comp.len());
     // The direction the walls run in: one every face is square to or along.
     let mut cands: Vec<V3> = Vec::new();
@@ -1193,8 +2555,42 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
             let k = (0..3).find(|&k| dot(d, e[k]).abs() > 1.0 - ANG).ok_or_else(|| format!("{} at an angle to the stock", what()))?;
             (min[k], max[k], e[k])
         }
-        Stock::Turned { .. } => return Err(format!("{} in a turned part", what())),
+        // milled into a turned part's side: square to its axis, from its largest diameter
+        // cut along a turned part's axis, into an end face: between its ends
+        Stock::Turned { d: ta, .. } if dot(d, *ta).abs() > 1.0 - ANG => {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for f in &b.faces {
+                for p in &f.verts {
+                    lo = lo.min(dot(*p, d));
+                    hi = hi.max(dot(*p, d));
+                }
+            }
+            (lo, hi, d)
+        }
+        Stock::Turned { f: tf, d: ta, ents: tents, .. } => {
+            if dot(d, *ta).abs() > ANG {
+                return Err(format!("{} in a turned part", what()));
+            }
+            let big = tents
+                .iter()
+                .map(|e| match e {
+                    Ent::Line(a, b) => a[1].max(b[1]),
+                    Ent::Arc { s, e, m } => s[1].max(e[1]).max(m[1]),
+                    Ent::Circle { c, r } => c[1] + r,
+                    Ent::Ellipse { c, u, rb } => c[1] + u[0].hypot(u[1]).max(*rb),
+                })
+                .fold(0.0, f64::max);
+            let c = dot(*tf, d);
+            (c - big, c + big, d)
+        }
         Stock::Plate { .. } => return Err(format!("{} in a plate", what())),
+        Stock::Coil { .. } | Stock::Bent { .. } => return Err(format!("{} in a coil or bent rod", what())),
+        Stock::TwoWay { .. } | Stock::CutExtrusion { .. } | Stock::Compound { .. } => return Err(format!("{} in a two-way part", what())),
+    };
+    // (one cut along the axis opens at an end face, as into a block's)
+    let turned_axis = match stock {
+        Stock::Turned { f: tf, d: ta, .. } if dot(d, *ta).abs() <= 1.0 - ANG => Some(Line::of(*tf, *ta)),
+        _ => None,
     };
 
     // Height range of the walls, to find the open side.
@@ -1209,10 +2605,46 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
             }
         }
     }
-    let up = if (h1 - s1).abs() < TOL {
+    // (in a turned part: the side its corners on the outside diameter lie on)
+    let side = turned_axis.map(|axis| {
+        let on_out = |p: V3| b.faces.iter().any(|g| matches!(g.surf, Surf::Cyl { o, a, r } if !g.reversed && Line::of(o, a).same(&axis) && (axis.dist(p) - r).abs() < TOL));
+        let s: Vec<f64> = comp.iter().flat_map(|&i| b.faces[i].verts.iter()).filter(|p| on_out(**p)).map(|p| dot(sub(*p, axis.f), d)).collect();
+        if !s.is_empty() && s.iter().all(|x| *x > TOL) {
+            1.0
+        } else if !s.is_empty() && s.iter().all(|x| *x < -TOL) {
+            -1.0
+        } else {
+            0.0
+        }
+    });
+    // (a pad standing on a face across a turned part's axis, opening onto neither end: its top
+    // the one flat, its walls running down to the face it stands on. Joined, not cut)
+    let pad: Option<(f64, f64)> = match stock {
+        Stock::Turned { .. } if turned_axis.is_none() && (h1 - s1).abs() >= TOL && (h0 - s0).abs() >= TOL => {
+            let tops: Vec<(V3, V3)> = comp.iter().filter_map(|&i| b.faces[i].plane_normal()).filter(|(_, nn)| dot(*nn, d).abs() > 1.0 - ANG).collect();
+            match tops.as_slice() {
+                [(o, nn)] => {
+                    let tp = dot(*o, d);
+                    let tq = if (tp - h0).abs() < TOL { h1 } else if (tp - h1).abs() < TOL { h0 } else { f64::NAN };
+                    let up = dot(*nn, d).signum();
+                    (tq.is_finite() && up * (tp - tq) > TOL).then_some((up, tq))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let up = if let Some(sd) = side {
+        if sd == 0.0 {
+            return Err(format!("{} that doesn't open onto the outside", what()));
+        }
+        sd
+    } else if (h1 - s1).abs() < TOL {
         1.0
     } else if (h0 - s0).abs() < TOL {
         -1.0
+    } else if let Some((u, _)) = pad {
+        u
     } else {
         return Err(format!("{} that doesn't open onto the outside", what()));
     };
@@ -1236,7 +2668,8 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
             }
         }
     }
-    let floor_h = floor.unwrap_or(bottom - 1.0);
+    // (none: through; in a turned part only on to where its walls end, as through one wall of a tube)
+    let floor_h = floor.unwrap_or(if turned_axis.is_some() { (if up > 0.0 { h0 } else { -h1 }) - 0.2 } else { bottom - 1.0 });
 
     // A 2D frame on the opening, normal nrm: x, y = nrm x x.
     let helper = if nrm[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
@@ -1253,7 +2686,9 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
                 let (_, nn) = f.plane_normal().unwrap();
                 let t = cross(nrm, nn);
                 let t2 = p2(add(t, [0.0; 3]));
-                let pts: Vec<[f64; 2]> = f.verts.iter().map(|p| p2(*p)).collect();
+                // (foot: only its corners deepest in the recess)
+                let deep = f.verts.iter().map(|p| dot(*p, nrm)).fold(f64::INFINITY, f64::min);
+                let pts: Vec<[f64; 2]> = f.verts.iter().filter(|p| !foot || dot(**p, nrm) < deep + TOL).map(|p| p2(*p)).collect();
                 if pts.is_empty() {
                     return Err(format!("{}: a wall without corners", what()));
                 }
@@ -1284,12 +2719,31 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
                 }
                 angs.sort_by(|a, b| a.total_cmp(b));
                 angs.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
-                // the arc covers every corner: it leaves out the widest gap between them
-                let mut gap = (angs[0] + 2.0 * PI - angs[angs.len() - 1], angs.len() - 1);
-                for w in 0..angs.len() - 1 {
-                    let g = angs[w + 1] - angs[w];
-                    if g > gap.0 {
-                        gap = (g, w);
+                // the arc covers every corner: it leaves out the widest gap between them, or
+                // the one as wide as the face's measured sweep leaves (a hole met by slots
+                // has wide gaps between its corners on the face's own side too)
+                let gaps: Vec<(f64, usize)> = std::iter::once((angs[0] + 2.0 * PI - angs[angs.len() - 1], angs.len() - 1)).chain((0..angs.len() - 1).map(|w| (angs[w + 1] - angs[w], w))).collect();
+                let mut gap = gaps.iter().copied().fold((f64::NEG_INFINITY, 0), |m, g| if g.0 > m.0 { g } else { m });
+                if f.sweep > 0.0 && f.sweep < 2.0 * PI - 0.05 {
+                    let want = 2.0 * PI - f.sweep;
+                    let fits: Vec<(f64, usize)> = gaps.iter().copied().filter(|g| (g.0 - want).abs() < 0.05).collect();
+                    if fits.len() == 1 {
+                        gap = fits[0];
+                    } else if f.sweep > PI + 0.1 {
+                        // (several gaps that wide: the arc's middle lies the way its face's
+                        // centre is from the axis)
+                        let fc = p2(f.centre());
+                        let (vx, vy) = (fc[0] - c[0], fc[1] - c[1]);
+                        let mid_of = |g: &(f64, usize)| {
+                            let st = angs[(g.1 + 1) % angs.len()];
+                            st + (2.0 * PI - g.0) / 2.0
+                        };
+                        if let Some(g) = gaps.iter().filter(|g| g.0 >= want - 0.05).max_by(|x, y| {
+                            let (mx, my) = (mid_of(x), mid_of(y));
+                            (mx.cos() * vx + mx.sin() * vy).total_cmp(&(my.cos() * vx + my.sin() * vy))
+                        }) {
+                            gap = *g;
+                        }
                     }
                 }
                 let start = angs[(gap.1 + 1) % angs.len()];
@@ -1315,6 +2769,42 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
             }
             _ => {}
         }
+    }
+
+    // (pieces of one cylinder wall, split where a hole crosses it: an arc lying within
+    // another on the same circle is left out)
+    {
+        let on_arc = |c: [f64; 2], st: f64, span: f64, p: [f64; 2]| ((p[1] - c[1]).atan2(p[0] - c[0]) - st).rem_euclid(2.0 * PI) <= span + 1e-4;
+        let arc_of = |e: &Ent| -> Option<([f64; 2], f64, f64, f64)> {
+            let Ent::Arc { s, e, m } = e else { return None };
+            let (c, r) = circle3(*s, *m, *e)?;
+            let a0 = angle(c, *s);
+            let (am, a1) = (angle(c, *m), angle(c, *e));
+            // counterclockwise from s to e through m, or the other way
+            let ccw = (am - a0).rem_euclid(2.0 * PI) < (a1 - a0).rem_euclid(2.0 * PI);
+            Some(if ccw { (c, r, a0, (a1 - a0).rem_euclid(2.0 * PI)) } else { (c, r, a1, (a0 - a1).rem_euclid(2.0 * PI)) })
+        };
+        let arcs: Vec<Option<([f64; 2], f64, f64, f64)>> = ents.iter().map(arc_of).collect();
+        let mut drop = vec![false; ents.len()];
+        for i in 0..ents.len() {
+            let Some((ci, ri, si, spi)) = arcs[i] else { continue };
+            for j in 0..ents.len() {
+                let Some((cj, rj, sj, spj)) = arcs[j] else { continue };
+                if i == j || drop[j] || (ci[0] - cj[0]).hypot(ci[1] - cj[1]) > TOL || (ri - rj).abs() > TOL || spj < spi {
+                    continue;
+                }
+                let ends = [[ci[0] + ri * si.cos(), ci[1] + ri * si.sin()], [ci[0] + ri * (si + spi).cos(), ci[1] + ri * (si + spi).sin()]];
+                if spj > spi + 1e-6 && ends.iter().all(|p| on_arc(cj, sj, spj, *p)) {
+                    drop[i] = true;
+                    break;
+                }
+            }
+        }
+        let mut k = 0;
+        ents.retain(|_| {
+            k += 1;
+            !drop[k - 1]
+        });
     }
 
     // A recess open at the side (a rebate or step along an edge): its walls end on the
@@ -1393,6 +2883,44 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
         }
     }
 
+    // (an outline left open where it meets a bore or a deeper pocket: each free end joined
+    // to the nearest free end of another wall)
+    if chords {
+        let mut free: Vec<([f64; 2], usize)> = Vec::new();
+        for (k, e) in ents.iter().enumerate() {
+            if let Some((a, z)) = ends_of(e) {
+                for p in [a, z] {
+                    let met = ents.iter().enumerate().any(|(j, f)| j != k && ends_of(f).is_some_and(|(c, d)| [c, d].iter().any(|q| (p[0] - q[0]).hypot(p[1] - q[1]) < 0.002)));
+                    if !met {
+                        free.push((p, k));
+                    }
+                }
+            }
+        }
+        let mut joined = vec![false; free.len()];
+        for i in 0..free.len() {
+            if joined[i] {
+                continue;
+            }
+            let near = (0..free.len())
+                .filter(|&j| j != i && !joined[j] && free[j].1 != free[i].1)
+                .min_by(|&a, &c| {
+                    let da = (free[a].0[0] - free[i].0[0]).hypot(free[a].0[1] - free[i].0[1]);
+                    let dc = (free[c].0[0] - free[i].0[0]).hypot(free[c].0[1] - free[i].0[1]);
+                    da.total_cmp(&dc)
+                });
+            if let Some(j) = near {
+                joined[i] = true;
+                joined[j] = true;
+                ents.push(Ent::Line(free[i].0, free[j].0));
+            }
+        }
+    }
+    // (walls stopping short of each other where a round is left off to fillet afterwards, a
+    // pocket's corners: carried on to the corner they meet at)
+    if let Ok(c) = close(ents.clone(), "a recess") {
+        ents = c;
+    }
     // Close the outline: snap ends that meet, and every end must meet exactly one other.
     let mut ends: Vec<[f64; 2]> = Vec::new();
     for e in &ents {
@@ -1412,6 +2940,9 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
     for i in 0..ends.len() {
         let near: Vec<usize> = (0..ends.len()).filter(|&j| j != i && (ends[i][0] - ends[j][0]).hypot(ends[i][1] - ends[j][1]) < 0.002).collect();
         if near.len() != 1 {
+            if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                eprintln!("  open outline at {:?}: {:?}", ends[i], ents);
+            }
             return Err(format!("{} whose outline doesn't close", what()));
         }
         let j = near[0];
@@ -1453,6 +2984,12 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
         }
         p
     };
+    if let Some((_, tq)) = pad {
+        // the sketch on the pad's top, run down past the face it stands on into the part
+        let height = floor_h - dot(mul(d, tq), nrm);
+        let into = (0.5 * height).min(0.5);
+        return Ok(Pocket { origin: mul(nrm, floor_h), x, y, ents, depth: height + into, boss: false, raise: true });
+    }
     let boss = match wall_normals.first() {
         Some((p, nv)) if poly.len() >= 3 => !inside(&ents, [p[0] + nv[0] * 0.01, p[1] + nv[1] * 0.01]),
         Some(_) => !matches!(ents.first(), Some(Ent::Circle { .. })) || comp.iter().any(|&i| !b.faces[i].reversed && matches!(b.faces[i].surf, Surf::Cyl { .. })),
@@ -1485,7 +3022,7 @@ fn pocket(b: &Brep, stock: &Stock, comp: &[usize]) -> Result<Pocket, String> {
 
     // The sketch lies 1 mm outside the stock; the cut runs down to the floor.
     let origin = mul(nrm, top + 1.0);
-    Ok(Pocket { origin, x, y, ents, depth: top + 1.0 - floor_h, boss })
+    Ok(Pocket { origin, x, y, ents, depth: top + 1.0 - floor_h, boss, raise: false })
 }
 
 /// Is a point inside the closed outline (lines and arcs)? Even-odd on a polygon that
@@ -1806,10 +3343,269 @@ fn plate_columns(slabs: &[(f64, f64, Vec<Ent>, Vec<f64>)]) -> (Vec<(f64, f64, Ve
 /// minutes): a sketch bigger than this is left unconstrained.
 const CONSTRAIN_MAX: usize = 250;
 
+/// The constraints a drawing would give a sketch before it is dimensioned, so Auto Constrain
+/// only dimensions what is left: lines of one length made equal, circles of one radius
+/// equal, a circle placed like the first of its size (mirrored about an axis or the
+/// origin, or level or plumb with it), and points that lie on the sketch's axes held there (no
+/// 0 mm dimension). One size is then one dimension: a turned part's two ends alike, a row of
+/// holes, change together. None when the sketch holds something these ids can't be counted
+/// for (SolidCraft names curves l1, a1, c1, e1... in the order they are drawn).
+fn intent_constraints(cmds: &[Value]) -> Option<Vec<Value>> {
+    let (mut nl, mut na, mut nc) = (0usize, 0usize, 0usize);
+    let mut lines: Vec<(String, [f64; 2], [f64; 2])> = Vec::new();
+    let mut arcs: Vec<(String, f64)> = Vec::new();
+    let mut circles: Vec<(String, [f64; 2], f64)> = Vec::new();
+    let pt = |v: &Value| -> Option<[f64; 2]> { Some([v[0].as_f64()?, v[1].as_f64()?]) };
+    for v in cmds {
+        let p = &v["params"];
+        match v["command"].as_str()? {
+            "sketch.line" => {
+                let ps: Vec<[f64; 2]> = p["points"].as_array()?.iter().map(pt).collect::<Option<_>>()?;
+                let mut segs: Vec<([f64; 2], [f64; 2])> = ps.windows(2).map(|w| (w[0], w[1])).collect();
+                if p["closed"].as_bool().unwrap_or(false) && ps.len() > 2 {
+                    segs.push((ps[ps.len() - 1], ps[0]));
+                }
+                for (a, b) in segs {
+                    nl += 1;
+                    lines.push((format!("l{nl}"), a, b));
+                }
+            }
+            "sketch.arc.three_point" => {
+                na += 1;
+                let (_, r) = circle3(pt(&p["start"])?, pt(&p["through"])?, pt(&p["end"])?)?;
+                arcs.push((format!("a{na}"), r));
+            }
+            "sketch.arc.center_point" => {
+                na += 1;
+                let (cc, s) = (pt(&p["center"])?, pt(&p["start"])?);
+                arcs.push((format!("a{na}"), (s[0] - cc[0]).hypot(s[1] - cc[1])));
+            }
+            "sketch.circle.center" => {
+                nc += 1;
+                circles.push((format!("c{nc}"), pt(&p["center"])?, p["radius"].as_f64()?));
+            }
+            // (an ellipse drawn with its axes adds them as two lines)
+            "sketch.ellipse" => {
+                if p["axes"].as_bool().unwrap_or(false) {
+                    nl += 2;
+                }
+            }
+            "sketch.draw.dimensioned" => match p["command"].as_str()? {
+                "sketch.circle.center" => {
+                    nc += 1;
+                    circles.push((format!("c{nc}"), pt(&p["params"]["center"])?, p["params"]["radius"].as_f64()?));
+                }
+                "sketch.rectangle.two_point" => nl += 4,
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    let same = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let mut out = Vec::new();
+    // equal lengths and radii, each group to its first
+    let groups = |vals: &[f64]| -> Vec<Vec<usize>> {
+        let mut done = vec![false; vals.len()];
+        let mut gs = Vec::new();
+        for i in 0..vals.len() {
+            if done[i] {
+                continue;
+            }
+            let g: Vec<usize> = (i..vals.len()).filter(|&k| !done[k] && same(vals[k], vals[i])).collect();
+            for &k in &g {
+                done[k] = true;
+            }
+            if g.len() > 1 && vals[i] > 1e-6 {
+                gs.push(g);
+            }
+        }
+        gs
+    };
+    let lens: Vec<f64> = lines.iter().map(|(_, a, b)| (b[0] - a[0]).hypot(b[1] - a[1])).collect();
+    for g in groups(&lens) {
+        out.push(json!({"command": "sketch.constraint.equal", "params": {"curves": g.iter().map(|&k| lines[k].0.clone()).collect::<Vec<_>>()}}));
+    }
+    // (arcs are left alone: mostly rounds given by three points, whose radii agree only to the
+    // rounding of those points, so tying them moves the outline enough to spoil a later join)
+    let _ = &arcs;
+    let radii: Vec<f64> = circles.iter().map(|c| c.2).collect();
+    for g in groups(&radii) {
+        out.push(json!({"command": "sketch.constraint.equal", "params": {"curves": g.iter().map(|&k| circles[k].0.clone()).collect::<Vec<_>>()}}));
+        // each placed from the first of its size
+        let c0 = circles[g[0]].1;
+        let a = format!("{}.center", circles[g[0]].0);
+        let off = |v: f64| v.abs() > 1e-6;
+        for &k in &g[1..] {
+            let ck = circles[k].1;
+            let b = format!("{}.center", circles[k].0);
+            out.push(if same(ck[0], -c0[0]) && same(ck[1], c0[1]) && off(c0[0]) {
+                json!({"command": "sketch.constraint.symmetry", "params": {"a": a, "b": b, "line": "y"}})
+            } else if same(ck[1], -c0[1]) && same(ck[0], c0[0]) && off(c0[1]) {
+                json!({"command": "sketch.constraint.symmetry", "params": {"a": a, "b": b, "line": "x"}})
+            } else if same(ck[0], -c0[0]) && same(ck[1], -c0[1]) && (off(c0[0]) || off(c0[1])) {
+                json!({"command": "sketch.constraint.symmetry", "params": {"a": a, "b": b, "point": "origin"}})
+            } else if same(ck[1], c0[1]) {
+                json!({"command": "sketch.constraint.horizontal", "params": {"points": [a, b]}})
+            } else if same(ck[0], c0[0]) {
+                json!({"command": "sketch.constraint.vertical", "params": {"points": [a, b]}})
+            } else {
+                continue;
+            });
+        }
+    }
+    // line ends on the sketch's axes (each point once: later lines' ends there are merged into it)
+    let mut seen: Vec<[f64; 2]> = Vec::new();
+    for (id, a, b) in &lines {
+        for (end, p) in [("start", a), ("end", b)] {
+            if seen.iter().any(|q| same(q[0], p[0]) && same(q[1], p[1])) {
+                continue;
+            }
+            seen.push(*p);
+            let axis = match (p[0].abs() < 1e-9, p[1].abs() < 1e-9) {
+                (true, false) => "y",
+                (false, true) => "x",
+                _ => continue,
+            };
+            out.push(json!({"command": "sketch.constraint.coincident", "params": {"a": format!("{id}.{end}"), "b": axis}}));
+        }
+    }
+    Some(out)
+}
+
+/// A turned profile of straight lines (shoulders, faces, chamfers) dimensioned as a lathe
+/// drawing is: every position along the axis from the sketch's origin (the part's end face)
+/// and every radius from the axis, each once. A surface at a radius already given is held
+/// level with it, a face at a position already given plumb with it. Unlike a chain of lengths
+/// (which closes on itself round the profile, so no one size can change alone), each size
+/// here changes alone: a bore deeper, a shoulder longer, the part longer. None when the
+/// profile holds anything but lines.
+fn baseline_dims(cmds: &[Value]) -> Option<Vec<Value>> {
+    let pt = |v: &Value| -> Option<[f64; 2]> { Some([v[0].as_f64()?, v[1].as_f64()?]) };
+    let mut nl = 0usize;
+    let mut lines: Vec<([f64; 2], [f64; 2])> = Vec::new();
+    let mut refs: Vec<([f64; 2], String)> = Vec::new();
+    let same = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let find = |refs: &Vec<([f64; 2], String)>, p: [f64; 2]| refs.iter().position(|(q, _)| same(q[0], p[0]) && same(q[1], p[1]));
+    for v in cmds {
+        if v["command"] != "sketch.line" {
+            return None;
+        }
+        let p = &v["params"];
+        let ps: Vec<[f64; 2]> = p["points"].as_array()?.iter().map(pt).collect::<Option<_>>()?;
+        let mut segs: Vec<([f64; 2], [f64; 2])> = ps.windows(2).map(|w| (w[0], w[1])).collect();
+        if p["closed"].as_bool().unwrap_or(false) && ps.len() > 2 {
+            segs.push((ps[ps.len() - 1], ps[0]));
+        }
+        for (a, b) in segs {
+            nl += 1;
+            for (end, q) in [("start", a), ("end", b)] {
+                if find(&refs, q).is_none() {
+                    refs.push((q, format!("l{nl}.{end}")));
+                }
+            }
+            lines.push((a, b));
+        }
+    }
+    if lines.is_empty() {
+        return None;
+    }
+    // points joined by a vertical line share their position, by a horizontal one their radius
+    let n = refs.len();
+    let mut gx: Vec<usize> = (0..n).collect();
+    let mut gy: Vec<usize> = (0..n).collect();
+    fn root(g: &mut Vec<usize>, i: usize) -> usize {
+        let mut i = i;
+        while g[i] != i {
+            g[i] = g[g[i]];
+            i = g[i];
+        }
+        i
+    }
+    // (level or plumb as Auto Constrain will make it: within its 0.01 degrees)
+    let tilt = |d: f64, along: f64| d.abs() <= 1e-6f64.max(along.abs() * 1.75e-4);
+    for (a, b) in &lines {
+        let (i, j) = (find(&refs, *a)?, find(&refs, *b)?);
+        if tilt(a[0] - b[0], a[1] - b[1]) {
+            let (ri, rj) = (root(&mut gx, i), root(&mut gx, j));
+            gx[ri] = rj;
+        }
+        if tilt(a[1] - b[1], a[0] - b[0]) {
+            let (ri, rj) = (root(&mut gy, i), root(&mut gy, j));
+            gy[ri] = rj;
+        }
+    }
+    let mut out = vec![json!({"command": "sketch.auto_constrain", "params": {"tolerance": 0.0001, "angle_tolerance": 0.01, "dimensions": false}})];
+    for (axis, g, k, dim, level) in [("y", &mut gx, 0usize, "distance_x", "vertical"), ("x", &mut gy, 1usize, "distance_y", "horizontal")] {
+        // each group once, in order along the axis (or out from it)
+        let mut groups: Vec<usize> = Vec::new();
+        for i in 0..n {
+            let r = root(g, i);
+            if !groups.contains(&r) {
+                groups.push(r);
+            }
+        }
+        let rep = |g: &mut Vec<usize>, r: usize| (0..n).find(|&i| root(g, i) == r).unwrap();
+        let mut reps: Vec<usize> = groups.iter().map(|&r| rep(g, r)).collect();
+        reps.sort_by(|&a, &b| refs[a].0[k].partial_cmp(&refs[b].0[k]).unwrap());
+        let mut given: Vec<usize> = Vec::new();
+        let size = |g: &mut Vec<usize>, i: usize| {
+            let r = root(g, i);
+            (0..n).filter(|&j| root(g, j) == r).count()
+        };
+        // the far end face: the last position along the axis held by a face (a vertical line)
+        let far = if k == 0 { reps.iter().rev().find(|&&i| size(g, i) > 1).copied() } else { None };
+        for i in reps {
+            let at = refs[i].0[k];
+            // a chamfer's end, alone at its position: its size from the face or surface at its
+            // other end, so it stays a chamfer when the part changes
+            if size(g, i) == 1 {
+                let other = lines.iter().find_map(|(a, b)| {
+                    let diag = !tilt(a[0] - b[0], a[1] - b[1]) && !tilt(a[1] - b[1], a[0] - b[0]);
+                    let p = refs[i].0;
+                    let q = if same(a[0], p[0]) && same(a[1], p[1]) { *b } else if same(b[0], p[0]) && same(b[1], p[1]) { *a } else { return None };
+                    let j = find(&refs, q)?;
+                    (diag && (size(g, j) > 1 || q[k].abs() < 1e-9)).then_some(j)
+                });
+                if let Some(j) = other {
+                    out.push(json!({"command": "sketch.dimension", "params": {"entities": [refs[j].1, refs[i].1], "type": dim}}));
+                    continue;
+                }
+            }
+            if at.abs() < 1e-9 {
+                // on the other axis: held there (the origin itself is already)
+                if refs[i].0[1 - k].abs() > 1e-9 {
+                    out.push(json!({"command": "sketch.constraint.coincident", "params": {"a": refs[i].1, "b": axis}}));
+                }
+                continue;
+            }
+            match given.iter().find(|&&j| same(refs[j].0[k], at)) {
+                Some(&j) => out.push(json!({"command": format!("sketch.constraint.{level}"), "params": {"points": [refs[j].1, refs[i].1]}})),
+                None => {
+                    // along the axis, what lies in the far half from the far end face (a hole
+                    // drilled from that end keeps its depth when the part gets longer)
+                    let from = match far {
+                        Some(f) if k == 0 && f != i && at > refs[f].0[0] / 2.0 => json!(refs[f].1),
+                        _ => json!("origin"),
+                    };
+                    out.push(json!({"command": "sketch.dimension", "params": {"entities": [from, refs[i].1], "type": dim}}));
+                    given.push(i);
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
 fn finish_sketch(c: &mut Vec<Value>, constrained: bool) {
     let start = c.iter().rposition(|v| v["command"] == "sketch.create").map_or(0, |i| i + 1);
     let size = c[start..].iter().filter(|v| v["command"].as_str().is_some_and(|s| s.starts_with("sketch."))).count();
     if constrained && size <= CONSTRAIN_MAX {
+        let drawing = DRAWING_DIMS.with(|d| d.get());
+        let turned = start > 0 && c[start - 1]["params"]["name"].as_str().is_some_and(|s| s.starts_with("Turned"));
+        let extra = if turned { baseline_dims(&c[start..]) } else { None };
+        if let Some(extra) = extra.or_else(|| intent_constraints(&c[start..])).filter(|_| drawing) {
+            c.extend(extra);
+        }
         // (only what holds exactly: SolidCraft's default 0.01 mm and 1 degree would pull a round
         // that nearly meets a line onto it, and the part off the original)
         c.push(json!({"command": "sketch.auto_constrain", "params": {"tolerance": 0.0001, "angle_tolerance": 0.01}}));
@@ -1825,6 +3621,14 @@ pub(crate) fn push_ents(c: &mut Vec<Value>, ents: &[Ent]) {
                 // An arc that hardly bows (a sliver of a round wall) loses its curve to the
                 // rounding of three points: given by its centre, worked out here, instead.
                 let chord = (e[0] - s[0]).hypot(e[1] - s[1]);
+                // An arc ending on the sketch's x axis, its centre on it too (a ball or dome turned
+                // about that axis): given by its centre, put exactly on the axis, as three points
+                // can leave the end a hair below it and the revolve refuses the profile.
+                let on_axis = circle3(*s, *m, *e).filter(|(cc, _)| cc[1].abs() < 1e-5 && (s[1].abs() < 1e-9 || e[1].abs() < 1e-9));
+                if let Some((cc, _)) = on_axis {
+                    let turn = (m[0] - s[0]) * (e[1] - m[1]) - (m[1] - s[1]) * (e[0] - m[0]);
+                    json!({"command": "sketch.arc.center_point", "params": {"center": [cc[0], 0.0], "start": p2j(*s), "end": p2j(*e), "clockwise": turn < 0.0}})
+                } else {
                 match circle3(*s, *m, *e) {
                     // (a gear's tooth tip, 0.9 mm of a 21 mm radius, bows 0.005 mm: its points'
                     // rounding puts its radius 0.002 mm out)
@@ -1833,6 +3637,7 @@ pub(crate) fn push_ents(c: &mut Vec<Value>, ents: &[Ent]) {
                         json!({"command": "sketch.arc.center_point", "params": {"center": [cc[0], cc[1]], "start": p2j(*s), "end": p2j(*e), "clockwise": turn < 0.0}})
                     }
                     _ => json!({"command": "sketch.arc.three_point", "params": {"start": p2j(*s), "end": p2j(*e), "through": p2j(*m)}}),
+                }
                 }
             }
             Ent::Circle { c, r } => json!({"command": "sketch.circle.center", "params": {"center": p2j(*c), "radius": r6(*r)}}),
@@ -1852,6 +3657,37 @@ pub fn script(plan: &Plan, body: &str) -> Value {
 /// script SolidCraft's kernel can't build.
 pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
     let mut c: Vec<Value> = Vec::new();
+    if let Stock::Compound { pieces } = &plan.stock {
+        // each piece a body of its own (the first the part's), its features named for it;
+        // its mirror image joined to it; then all joined
+        let mut others: Vec<String> = Vec::new();
+        for (k, p) in pieces.iter().enumerate() {
+            let name = if k == 0 { body.to_string() } else { format!("{body} piece {}", k + 1) };
+            let s = script_with(&p.plan, &name, constrained);
+            for mut cmd in s["commands"].as_array().cloned().unwrap_or_default() {
+                if let Some(nm) = cmd["params"]["name"].as_str().map(|x| x.to_string()) {
+                    cmd["params"]["name"] = json!(format!("Piece {} {}", k + 1, nm));
+                }
+                c.push(cmd);
+            }
+            if let Some((o, nn)) = p.mirror {
+                // (a body of its own, joined with the rest: a copy that doesn't touch its
+                // original would stay apart from it)
+                let copy = format!("{body} piece {} mirrored", k + 1);
+                c.push(json!({"command": "solid.mirror", "params": {"bodies": [name.clone()], "plane": {"origin": p3(o), "normal": p3(nn)}, "body_name": copy.clone(), "name": format!("Piece {} mirrored", k + 1)}}));
+                others.push(copy);
+            }
+            if k > 0 {
+                others.push(name);
+            }
+        }
+        if !others.is_empty() {
+            c.push(json!({"command": "solid.combine", "params": {"target": body, "tools": others, "operation": "join", "name": "Pieces joined"}}));
+        }
+        return json!({ "commands": c });
+    }
+    // (a turned profile of separate pieces joined by spokes: the rest, revolved after them)
+    let mut late_turned: Option<(V3, V3, V3, Vec<Ent>)> = None;
     match &plan.stock {
         Stock::Box { min, max, e } if !constrained => {
             c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(from_frame(e, *min)), "x_dir": p3(e[0]), "y_dir": p3(e[1])}, "name": "Stock outline"}}));
@@ -1869,8 +3705,21 @@ pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
             c.push(json!({"command": "solid.extrude", "params": {"distance": r6(max[2]-min[2]), "operation": "new", "name": "Stock", "body_name": body}}));
         }
         Stock::Turned { f, d, u, ents, prisms, .. } => {
+            // A profile of separate pieces (a hub and a rim) that spokes join: the piece
+            // nearest the axis first, with its flats; the others once the spokes reach them,
+            // so every step joins one body.
+            let loops = loops_of(ents);
+            let first: Vec<Ent> = if !plan.bosses.is_empty() && loops.len() > 1 {
+                let low = |l: &Vec<usize>| l.iter().filter_map(|&i| ends_of(&ents[i])).map(|(a, b)| a[1].min(b[1])).fold(f64::INFINITY, f64::min);
+                let k0 = (0..loops.len()).min_by(|&x, &y| low(&loops[x].0).total_cmp(&low(&loops[y].0))).unwrap();
+                let rest: Vec<Ent> = loops.iter().enumerate().filter(|(k, _)| *k != k0).flat_map(|(_, l)| l.0.iter().map(|&i| ents[i].clone())).collect();
+                late_turned = Some((*f, *d, *u, rest));
+                loops[k0].0.iter().map(|&i| ents[i].clone()).collect()
+            } else {
+                ents.clone()
+            };
             c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(*f), "x_dir": p3(*d), "y_dir": p3(*u)}, "name": "Turned profile"}}));
-            push_ents(&mut c, ents);
+            push_ents(&mut c, &first);
             finish_sketch(&mut c, constrained);
             c.push(json!({"command": "solid.revolve", "params": {"axis": {"origin": p3(*f), "dir": p3(*d)}, "operation": "new",
                 "name": "Turned stock", "body_name": body}}));
@@ -1886,7 +3735,82 @@ pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
                 c.push(json!({"command": "solid.extrude", "params": {"distance": r6(p.t1 - p.t0), "operation": "cut", "targets": [body], "name": p.name}}));
             }
         }
-        Stock::Plate { .. } => {} // below
+        Stock::Plate { .. } | Stock::Compound { .. } => {} // below (a compound: above)
+        Stock::CutExtrusion { d, u, w, p, s, cuts, mid, size } => {
+            c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(mul(*d, s.0)), "x_dir": p3(*u), "y_dir": p3(*w)}, "name": "Outline"}}));
+            push_ents(&mut c, p);
+            finish_sketch(&mut c, constrained);
+            c.push(json!({"command": "solid.extrude", "params": {"distance": r6(s.1 - s.0), "operation": "new", "name": "Extrusion", "body_name": body}}));
+            let m = 2.0 * size;
+            for (k, cut) in cuts.iter().enumerate() {
+                // a block over the part, trimmed back to the cut's faces, taken from the part
+                let tool = format!("Cut {} tool", k + 1);
+                c.push(json!({"command": "solid.box", "params": {"length": r6(2.0 * m), "width": r6(2.0 * m), "height": r6(2.0 * m), "center": p3(*mid), "operation": "new", "name": format!("Cut {} block", k + 1), "body_name": tool}}));
+                for (j, (o, nn)) in cut.iter().enumerate() {
+                    // a slab on the part's side of the face, cut from the block
+                    let inward = mul(*nn, -1.0);
+                    let (x, y) = frame_of(inward);
+                    let at = sub(*mid, mul(*nn, dot(sub(*mid, *o), *nn)));
+                    c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(at), "x_dir": p3(x), "y_dir": p3(y)}, "name": format!("Cut {} face {} outline", k + 1, j + 1)}}));
+                    c.push(json!({"command": "sketch.rectangle.two_point", "params": {"p0": [r6(-2.0 * m), r6(-2.0 * m)], "p1": [r6(2.0 * m), r6(2.0 * m)]}}));
+                    finish_sketch(&mut c, constrained);
+                    c.push(json!({"command": "solid.extrude", "params": {"distance": r6(3.0 * m), "operation": "cut", "targets": [tool], "name": format!("Cut {} face {}", k + 1, j + 1)}}));
+                }
+                c.push(json!({"command": "solid.combine", "params": {"target": body, "tools": [tool], "operation": "cut", "name": format!("Cut {}", k + 1)}}));
+            }
+        }
+        Stock::TwoWay { d1, u1, w1, p1, s1, d2, u2, w2, p2, s2 } => {
+            c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(mul(*d1, s1.0)), "x_dir": p3(*u1), "y_dir": p3(*w1)}, "name": "First outline"}}));
+            push_ents(&mut c, p1);
+            finish_sketch(&mut c, constrained);
+            c.push(json!({"command": "solid.extrude", "params": {"distance": r6(s1.1 - s1.0), "operation": "new", "name": "First extrusion", "body_name": body}}));
+            c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(mul(*d2, s2.0)), "x_dir": p3(*u2), "y_dir": p3(*w2)}, "name": "Second outline"}}));
+            push_ents(&mut c, p2);
+            finish_sketch(&mut c, constrained);
+            c.push(json!({"command": "solid.extrude", "params": {"distance": r6(s2.1 - s2.0), "operation": "intersect", "targets": [body], "name": "Second extrusion"}}));
+        }
+        Stock::Bent { origin, x, y, path, r } => {
+            // the path in its plane, from the rod's start; the section square to it there
+            c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(*origin), "x_dir": p3(*x), "y_dir": p3(*y)}, "name": "Rod path"}}));
+            let mut ids: Vec<String> = Vec::new();
+            let (mut nl, mut na) = (0, 0);
+            for e in path {
+                match e {
+                    Ent::Line(a, b) => {
+                        nl += 1;
+                        ids.push(format!("l{nl}"));
+                        c.push(json!({"command": "sketch.line", "params": {"points": [[r6(a[0]), r6(a[1])], [r6(b[0]), r6(b[1])]]}}));
+                    }
+                    Ent::Arc { s: a, e: b, m } => {
+                        na += 1;
+                        ids.push(format!("a{na}"));
+                        c.push(json!({"command": "sketch.arc.three_point", "params": {"start": [r6(a[0]), r6(a[1])], "through": [r6(m[0]), r6(m[1])], "end": [r6(b[0]), r6(b[1])]}}));
+                    }
+                    _ => {}
+                }
+            }
+            c.push(json!({"command": "sketch.finish", "params": {}}));
+            // (the section's plane: square to the path's first piece, x across the path's plane)
+            let t0 = match path.first() {
+                Some(Ent::Line(a, b)) => unit(add(mul(*x, b[0] - a[0]), mul(*y, b[1] - a[1]))),
+                _ => *x,
+            };
+            let nrm = cross(*x, *y);
+            c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(*origin), "x_dir": p3(nrm), "y_dir": p3(cross(t0, nrm))}, "name": "Rod section"}}));
+            push_ents(&mut c, &[Ent::Circle { c: [0.0, 0.0], r: *r }]);
+            finish_sketch(&mut c, constrained);
+            c.push(json!({"command": "solid.sweep", "params": {"sketch": "Rod section", "path_sketch": "Rod path", "path": ids, "operation": "new", "name": "Rod", "body_name": body}}));
+        }
+        Stock::Coil { start, u, o, a, r, turns, pitch, clockwise } => {
+            // the wire's section drawn where the coil starts, in its plane through the axis,
+            // and swept: the sketch's place sets the coil's diameter and where it starts round
+            c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(*start), "x_dir": p3(*a), "y_dir": p3(*u)}, "name": "Coil section"}}));
+            push_ents(&mut c, &[Ent::Circle { c: [0.0, 0.0], r: *r }]);
+            finish_sketch(&mut c, constrained);
+            let base = add(*o, mul(*a, dot(sub(*start, *o), *a))).map(|v| (v * 1e4).round() / 1e4);
+            c.push(json!({"command": "solid.coil", "params": {"sketch": "Coil section", "axis": p3(*a), "base": p3(base), "revolutions": r6(*turns), "pitch": r6(*pitch),
+                "clockwise": clockwise, "operation": "new", "name": "Coil", "body_name": body}}));
+        }
     }
     let bosses_first = matches!(&plan.stock, Stock::Plate { slabs, .. } if !plan.bosses.is_empty() && slabs.iter().filter(|s| !s.2.is_empty()).all(|s| pieces(&s.2) != 1));
     // Round bosses across a plate. (They come first, the first making the body, when no
@@ -1920,7 +3844,7 @@ pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
         }
         out
     };
-    if let Stock::Plate { d, u, slabs: plate_slabs } = &plan.stock {
+    if let Stock::Plate { d, u, slabs: plate_slabs, .. } = &plan.stock {
         if bosses_first {
             for (k, (start, dir, r, len)) in plan.bosses.iter().enumerate() {
                 c.extend(boss_cmds(k, start, dir, r, len, k == 0));
@@ -2017,17 +3941,50 @@ pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
             c.push(json!({"command": "solid.extrude", "params": p}));
         }
     }
-    if !bosses_first {
-        for (k, (start, dir, r, len)) in plan.bosses.iter().enumerate() {
-            c.extend(boss_cmds(k, start, dir, r, len, false));
+    if let Stock::Plate { cuts, .. } = &plan.stock {
+        for (k, sc) in cuts.iter().enumerate() {
+            let name = format!("Side cut {}", k + 1);
+            c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(sc.o), "x_dir": p3(sc.x), "y_dir": p3(sc.y)}, "name": format!("{name} outline")}}));
+            push_ents(&mut c, &sc.ents);
+            finish_sketch(&mut c, constrained);
+            c.push(json!({"command": "solid.extrude", "params": {"distance": r6(sc.len), "operation": "cut", "targets": [body], "name": name}}));
         }
     }
+    if !bosses_first {
+        // (spokes alike and evenly round a turned part's axis: one, and a circular pattern of it)
+        let ring = match &plan.stock {
+            Stock::Turned { f, d, .. } => circular_set(&plan.bosses, *f, *d).map(|n| (*f, *d, n)),
+            _ => None,
+        };
+        if let Some((f, d, n)) = ring {
+            let (start, dir, r, len) = &plan.bosses[0];
+            c.extend(boss_cmds(0, start, dir, r, len, false));
+            let name = format!("Boss 1 \u{2300}{:.3}", 2.0 * r);
+            c.push(json!({"command": "solid.pattern.circular", "params": {"features": [name.clone()], "axis": {"origin": p3(f), "dir": p3(d)}, "count": n,
+                "name": format!("{name} pattern")}}));
+        } else {
+            for (k, (start, dir, r, len)) in plan.bosses.iter().enumerate() {
+                c.extend(boss_cmds(k, start, dir, r, len, false));
+            }
+        }
+    }
+    if let Some((f, d, u, rest)) = &late_turned {
+        c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(*f), "x_dir": p3(*d), "y_dir": p3(*u)}, "name": "Turned rim profile"}}));
+        push_ents(&mut c, rest);
+        finish_sketch(&mut c, constrained);
+        c.push(json!({"command": "solid.revolve", "params": {"axis": {"origin": p3(*f), "dir": p3(*d)}, "operation": "join", "targets": [body], "name": "Turned rim"}}));
+    }
+    // the bores the bosses filled across, cut again
+    for (k, (start, dir, r, len)) in plan.recut.iter().enumerate() {
+        c.push(json!({"command": "solid.cylinder", "params": {"radius": r6(*r), "height": r6(*len), "base": p3(*start), "axis": p3(*dir),
+            "operation": "cut", "targets": [body], "name": format!("Bore {} \u{2300}{:.3}", k + 1, 2.0 * r)}}));
+    }
     for (k, p) in plan.pockets.iter().enumerate() {
-        let name = format!("{} {}", if p.boss { "Boss cut" } else { "Pocket" }, k + 1);
+        let name = format!("{} {}", if p.raise { "Pad" } else if p.boss { "Boss cut" } else { "Pocket" }, k + 1);
         c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(p.origin), "x_dir": p3(p.x), "y_dir": p3(p.y)}, "name": name}}));
         push_ents(&mut c, &p.ents);
         finish_sketch(&mut c, constrained);
-        c.push(json!({"command": "solid.extrude", "params": {"distance": r6(p.depth), "direction": "negative", "operation": "cut",
+        c.push(json!({"command": "solid.extrude", "params": {"distance": r6(p.depth), "direction": "negative", "operation": if p.raise { "join" } else { "cut" },
             "targets": [body], "name": name}}));
     }
     // Holes alike (size, thread, direction, the plane they start on, depth) are drawn as circles
@@ -2037,7 +3994,7 @@ pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
         let alike = |g: &Vec<usize>| {
             let o = &plan.holes[g[0]];
             (o.r - h.r).abs() < 1e-6 && o.thread == h.thread && norm(sub(o.dir, h.dir)) < 1e-9
-                && (dot(o.start, o.dir) - dot(h.start, h.dir)).abs() < 1e-6 && (o.len - h.len).abs() < 1e-6
+                && (dot(o.start, o.dir) - dot(h.start, h.dir)).abs() < 1e-6 && (o.len - h.len).abs() < 1e-6 && (o.tip - h.tip).abs() < 1e-6
         };
         match groups.iter_mut().find(|g| alike(g)) {
             Some(g) => g.push(k),
@@ -2047,6 +4004,28 @@ pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
     if !constrained {
         groups = (0..plan.holes.len()).map(|k| vec![k]).collect();
     }
+    // A drill point: a cone turned about the hole's axis from its end (starting a little way
+    // back inside the hole, so no face lies on the hole's end), cut after the hole.
+    let tip_cmds = |h: &Hole, name: &str, constrained: bool| -> Vec<Value> {
+        let mut v = Vec::new();
+        if h.tip <= 0.0 {
+            return v;
+        }
+        let end = add(h.start, mul(h.dir, h.len));
+        let hh = if h.dir[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let y = unit(sub(hh, mul(h.dir, dot(hh, h.dir))));
+        let back = (0.1f64).min(h.len * 0.5);
+        v.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(end), "x_dir": p3(h.dir), "y_dir": p3(y)}, "name": format!("{name} point sketch")}}));
+        push_ents(&mut v, &[
+            Ent::Line([-back, 0.0], [-back, h.r]),
+            Ent::Line([-back, h.r], [0.0, h.r]),
+            Ent::Line([0.0, h.r], [h.tip, 0.0]),
+            Ent::Line([h.tip, 0.0], [-back, 0.0]),
+        ]);
+        finish_sketch(&mut v, constrained);
+        v.push(json!({"command": "solid.revolve", "params": {"axis": {"origin": p3(end), "dir": p3(h.dir)}, "operation": "cut", "targets": [body], "name": format!("{name} point")}}));
+        v
+    };
     let mut n = 0;
     for g in &groups {
         if !constrained {
@@ -2058,6 +4037,7 @@ pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
             n += 1;
             c.push(json!({"command": "solid.cylinder", "params": {"radius": r6(h.r), "height": r6(h.len), "base": p3(h.start), "axis": p3(h.dir),
                 "operation": "cut", "targets": [body], "name": name}}));
+            c.extend(tip_cmds(h, &name, false));
             continue;
         }
         let h = &plan.holes[g[0]];
@@ -2074,24 +4054,49 @@ pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
         let y = cross(d, x);
         let o = mul(d, dot(h.start, d));
         c.push(json!({"command": "sketch.create", "params": {"plane": {"origin": p3(o), "x_dir": p3(x), "y_dir": p3(y)}, "name": format!("{name} sketch")}}));
-        for &k in g {
+        // (the first dimensioned and placed; the others equal to it and placed from it, then
+        // Auto Constrain gives the spacing still free)
+        for (j, &k) in g.iter().enumerate() {
             let q = sub(plan.holes[k].start, o);
-            c.push(json!({"command": "sketch.draw.dimensioned", "params": {"command": "sketch.circle.center",
-                "params": {"center": [r4(dot(q, x)), r4(dot(q, y))], "radius": r4(h.r)}, "as_drawn": true, "locate": true}}));
+            let circle = json!({"center": [r4(dot(q, x)), r4(dot(q, y))], "radius": r4(h.r)});
+            if j == 0 || !DRAWING_DIMS.with(|d| d.get()) {
+                c.push(json!({"command": "sketch.draw.dimensioned", "params": {"command": "sketch.circle.center", "params": circle, "as_drawn": true, "locate": true}}));
+            } else {
+                c.push(json!({"command": "sketch.circle.center", "params": circle}));
+            }
         }
-        c.push(json!({"command": "sketch.finish", "params": {}}));
+        if g.len() > 1 && DRAWING_DIMS.with(|d| d.get()) {
+            finish_sketch(&mut c, true);
+        } else {
+            c.push(json!({"command": "sketch.finish", "params": {}}));
+        }
         c.push(json!({"command": "solid.extrude", "params": {"distance": r6(h.len), "operation": "cut", "targets": [body], "name": name}}));
-    }
-    let mut radii: Vec<f64> = Vec::new();
-    for f in &plan.fillets {
-        if !radii.iter().any(|r| (r - f.r).abs() < 1e-6) {
-            radii.push(f.r);
+        for (j, &k) in g.iter().enumerate() {
+            let nm = if g.len() == 1 { name.clone() } else { format!("Hole {} \u{2300}{:.3}", n - g.len() + j + 1, 2.0 * h.r) };
+            c.extend(tip_cmds(&plan.holes[k], &nm, true));
         }
     }
-    for (k, r) in radii.iter().enumerate() {
-        let edges: Vec<Value> = plan.fillets.iter().filter(|f| (f.r - r).abs() < 1e-6).map(|f| p3(f.at)).collect();
-        c.push(json!({"command": "solid.fillet", "params": {"edges": edges, "radius": r6(*r), "tangent_chain": false, "body": body,
-            "name": format!("Fillet {} r{:.3}", k + 1, r)}}));
+    // curved hole floors, joined back
+    for (k, (start, dir, r, len)) in plan.floors.iter().enumerate() {
+        c.push(json!({"command": "solid.cylinder", "params": {"radius": r6(*r), "height": r6(*len), "base": p3(*start), "axis": p3(*dir),
+            "operation": "join", "targets": [body], "name": format!("Hole floor {} \u{2300}{:.3}", k + 1, 2.0 * r)}}));
+    }
+    // (each radius and kind together: constant rounds, curvature-continuous ones; pass by pass)
+    let mut radii: Vec<(f64, bool, u8)> = Vec::new();
+    for f in &plan.fillets {
+        if !radii.iter().any(|(r, g, ps)| (r - f.r).abs() < 1e-6 && *g == f.g2 && *ps == f.pass) {
+            radii.push((f.r, f.g2, f.pass));
+        }
+    }
+    radii.sort_by_key(|x| x.2);
+    for (k, (r, g2, pass)) in radii.iter().enumerate() {
+        let edges: Vec<Value> = plan.fillets.iter().filter(|f| (f.r - r).abs() < 1e-6 && f.g2 == *g2 && f.pass == *pass).map(|f| p3(f.at)).collect();
+        let mut p = json!({"edges": edges, "radius": r6(*r), "tangent_chain": *pass > 0, "body": body, "name": format!("Fillet {} r{:.3}", k + 1, r)});
+        // (a curvature-continuous round is made circular: SolidCraft's curvature fillet takes off
+        // what a circular one of its radius does and doesn't build round a corner, so the check
+        // allows for what Fusion's took off beyond that; see `g2_volume`)
+        let _ = g2;
+        c.push(json!({"command": "solid.fillet", "params": p}));
     }
     let mut sizes: Vec<(f64, f64)> = Vec::new();
     for ch in &plan.chamfers {
@@ -2129,6 +4134,21 @@ pub fn script_with(plan: &Plan, body: &str, constrained: bool) -> Value {
         c.push(json!({"command": "sketch.rectangle.two_point", "params": {"p0": [r6(-m), r6(-m)], "p1": [r6(m), r6(m)]}}));
         finish_sketch(&mut c, constrained);
         c.push(json!({"command": "solid.extrude", "params": {"distance": r6(m), "operation": "cut", "targets": [body], "name": format!("Corner {}", k + 1)}}));
+    }
+    for (ct, n) in &plan.threads {
+        let mut p = json!({"face": p3(ct.face), "from": p3(ct.from), "designation": n, "modeled": false, "length": r6(ct.length), "name": format!("Thread {n}")});
+        if ct.offset > 1e-6 {
+            p["offset"] = json!(r6(ct.offset));
+        }
+        c.push(json!({"command": "solid.thread", "params": p}));
+    }
+    // tapped holes: the thread over the whole drilled face
+    for h in &plan.holes {
+        let Some(t) = &h.thread else { continue };
+        let Some(n) = sc_designation(t, 2.0 * h.r, true) else { continue };
+        let (pu, _) = frame_of(h.dir);
+        let face = add(add(h.start, mul(h.dir, h.len / 2.0)), mul(pu, h.r));
+        c.push(json!({"command": "solid.thread", "params": {"face": p3(face), "designation": n, "modeled": false, "name": format!("Thread {n}")}}));
     }
     json!({ "commands": c })
 }
@@ -2172,6 +4192,60 @@ fn circle3(s: [f64; 2], m: [f64; 2], e: [f64; 2]) -> Option<([f64; 2], f64)> {
 }
 
 /// Snap ends that meet (within 0.002 mm); every end must meet exactly one other.
+/// Where two outline pieces, carried on past their ends (a line along itself, an arc round
+/// its circle), cross: the crossing nearest `near`.
+fn meet(a: &Ent, b: &Ent, near: [f64; 2]) -> Option<[f64; 2]> {
+    enum G {
+        L([f64; 2], [f64; 2]),
+        C([f64; 2], f64),
+    }
+    let g = |e: &Ent| match e {
+        Ent::Line(p, q) => {
+            let l = (q[0] - p[0]).hypot(q[1] - p[1]);
+            (l > 1e-12).then(|| G::L(*p, [(q[0] - p[0]) / l, (q[1] - p[1]) / l]))
+        }
+        Ent::Arc { s, e, m } => circle3(*s, *m, *e).map(|(c, r)| G::C(c, r)),
+        _ => None,
+    };
+    let line_circle = |p: [f64; 2], d: [f64; 2], c: [f64; 2], r: f64| -> Vec<[f64; 2]> {
+        let f = [p[0] - c[0], p[1] - c[1]];
+        let bq = f[0] * d[0] + f[1] * d[1];
+        let disc = bq * bq - (f[0] * f[0] + f[1] * f[1] - r * r);
+        if disc < 0.0 {
+            return Vec::new();
+        }
+        let sq = disc.sqrt();
+        [-bq - sq, -bq + sq].iter().map(|t| [p[0] + d[0] * t, p[1] + d[1] * t]).collect()
+    };
+    let pts: Vec<[f64; 2]> = match (g(a)?, g(b)?) {
+        (G::L(p, d), G::L(q, e)) => {
+            let den = d[0] * e[1] - d[1] * e[0];
+            if den.abs() < 1e-9 {
+                return None;
+            }
+            let t = ((q[0] - p[0]) * e[1] - (q[1] - p[1]) * e[0]) / den;
+            vec![[p[0] + d[0] * t, p[1] + d[1] * t]]
+        }
+        (G::L(p, d), G::C(c, r)) | (G::C(c, r), G::L(p, d)) => line_circle(p, d, c, r),
+        (G::C(c1, r1), G::C(c2, r2)) => {
+            let dx = [c2[0] - c1[0], c2[1] - c1[1]];
+            let dl = dx[0].hypot(dx[1]);
+            if dl < 1e-12 {
+                return None;
+            }
+            let x = (dl * dl + r1 * r1 - r2 * r2) / (2.0 * dl);
+            let h2 = r1 * r1 - x * x;
+            if h2 < 0.0 {
+                return None;
+            }
+            let (ux, h) = ([dx[0] / dl, dx[1] / dl], h2.sqrt());
+            let base = [c1[0] + ux[0] * x, c1[1] + ux[1] * x];
+            vec![[base[0] - ux[1] * h, base[1] + ux[0] * h], [base[0] + ux[1] * h, base[1] - ux[0] * h]]
+        }
+    };
+    pts.into_iter().min_by(|p, q| (p[0] - near[0]).hypot(p[1] - near[1]).total_cmp(&(q[0] - near[0]).hypot(q[1] - near[1])))
+}
+
 fn close(mut ents: Vec<Ent>, what: &str) -> Result<Vec<Ent>, String> {
     let mut ends: Vec<[f64; 2]> = Vec::new();
     for e in &ents {
@@ -2184,13 +4258,26 @@ fn close(mut ents: Vec<Ent>, what: &str) -> Result<Vec<Ent>, String> {
     // each end meets its nearest other end (not its own entity's), and that one it
     let dd = |i: usize, j: usize| (ends[i][0] - ends[j][0]).hypot(ends[i][1] - ends[j][1]);
     let nearest = |i: usize| (0..ends.len()).filter(|&j| j != i && j != (i ^ 1)).min_by(|&a, &b| dd(i, a).total_cmp(&dd(i, b)));
+    // (the pieces with ends, in order: ends 2k and 2k+1 are piece k's)
+    let open: Vec<&Ent> = ents.iter().filter(|e| matches!(e, Ent::Line(..) | Ent::Arc { .. })).collect();
     let mut snapped = ends.clone();
     for i in 0..ends.len() {
         let Some(j) = nearest(i) else { return Err(format!("{what} whose outline doesn't close")) };
-        if dd(i, j) >= 0.002 || nearest(j) != Some(i) {
+        if nearest(j) != Some(i) {
             return Err(format!("{what} whose outline doesn't close"));
         }
-        snapped[i] = [(ends[i][0] + ends[j][0]) / 2.0, (ends[i][1] + ends[j][1]) / 2.0];
+        if dd(i, j) < 0.002 {
+            snapped[i] = [(ends[i][0] + ends[j][0]) / 2.0, (ends[i][1] + ends[j][1]) / 2.0];
+            continue;
+        }
+        // A gap where a small round was left off (an edge break made sharp): the two pieces
+        // carried on, each its own way, to the corner where they meet.
+        let mid = [(ends[i][0] + ends[j][0]) / 2.0, (ends[i][1] + ends[j][1]) / 2.0];
+        // (a round of up to a few mm left off: a pocket's corner rounds filleted afterwards)
+        match (dd(i, j) < 5.0).then(|| meet(open[i / 2], open[j / 2], mid)).flatten() {
+            Some(p) if (p[0] - mid[0]).hypot(p[1] - mid[1]) < dd(i, j).max(1.0) => snapped[i] = p,
+            _ => return Err(format!("{what} whose outline doesn't close")),
+        }
     }
     let mut k = 0;
     for e in ents.iter_mut() {
@@ -2264,6 +4351,40 @@ fn turned_axes(b: &Brep) -> Result<Vec<Line>, String> {
             None => axes.push((l, 1, outside_r)),
         }
     }
+    // (a domed end, a sphere centred on an axis, is that axis's too: an acorn nut's dome and
+    // its bore)
+    for f in &b.faces {
+        if let Surf::Sphere { c, r } = f.surf {
+            for x in axes.iter_mut() {
+                if x.0.dist(c) < TOL {
+                    x.1 += 1;
+                    if !f.reversed {
+                        x.2 = x.2.max(r);
+                    }
+                }
+            }
+        }
+    }
+    // A modelled thread: a helical face, whose screw motion's axis is the thread's (a pin with
+    // no round face but its thread, whose end face's corners all lie on one side)
+    for f in &b.faces {
+        if !matches!(f.surf, Surf::Other(_)) || f.mesh.len() < 20 {
+            continue;
+        }
+        if let Some((o, a, k)) = screw(f, 1e-3) {
+            let l = Line::of(o, a);
+            if k.abs() > 1e-4 {
+                // (tried first: a thread's own axis is exact)
+                match axes.iter_mut().find(|x| x.0.same(&l)) {
+                    Some(x) => x.2 = f64::MAX,
+                    None => axes.push((l, 2, f64::MAX)),
+                }
+                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                    eprintln!("thread axis {:?} {:?} (pitch {:.4})", l.f, l.d, 2.0 * PI * k.abs());
+                }
+            }
+        }
+    }
     // A threaded rod or a bolt with no round face: the axis through the middle of its end
     // faces (a disc's or a hexagon's box is centred on it).
     if b.faces.iter().any(|f| matches!(f.surf, Surf::Other(_))) {
@@ -2302,7 +4423,122 @@ struct Flat {
     faces: Vec<usize>,
 }
 
-fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), String> {
+/// A shallow pad or recess on a face across the axis (a raised mark on a flywheel's web): a
+/// flat across the axis, clear of it, whose walls all run from it to one other face across
+/// the axis and no further. Not the turned shape's: its faces stay out of the flats and the
+/// profile, and the pockets (a boss when it stands up) take them.
+fn pad_faces(b: &Brep, main: Line) -> Vec<usize> {
+    let (d, f) = (main.d, main.f);
+    let (mut tlo, mut thi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for fc in &b.faces {
+        for p in &fc.verts {
+            tlo = tlo.min(main.t(*p));
+            thi = thi.max(main.t(*p));
+        }
+    }
+    let mut pad_faces: Vec<usize> = Vec::new();
+    for (pi, pf) in b.faces.iter().enumerate() {
+        let Surf::Plane { n, o } = pf.surf else { continue };
+        let tp = main.t(o);
+        if dot(n, d).abs() < 1.0 - ANG || tp < tlo + TOL || tp > thi - TOL || pf.verts.is_empty() || !pf.bbox.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        let p0 = add(f, mul(d, tp));
+        if !(0..3).filter(|&k| d[k].abs() < 0.5).any(|k| p0[k] < pf.bbox[k] - TOL || p0[k] > pf.bbox[k + 3] + TOL) {
+            continue;
+        }
+        let walls: Vec<usize> = pf.neighbours.clone();
+        let wall_ok = |j: usize| -> bool {
+            let g = &b.faces[j];
+            match g.surf {
+                Surf::Plane { n: nj, .. } => dot(nj, d).abs() < ANG,
+                Surf::Cyl { a, .. } => dot(a, d).abs() > 1.0 - ANG && g.sweep < PI,
+                _ => false,
+            }
+        };
+        if walls.len() < 3 || !walls.iter().all(|&j| wall_ok(j)) {
+            continue;
+        }
+        // the walls' far end: one t, short of the part's ends on the pad's side
+        let ts: Vec<f64> = walls.iter().flat_map(|&j| b.faces[j].verts.iter().map(|p| main.t(*p))).collect();
+        let (w0, w1) = (ts.iter().copied().fold(f64::INFINITY, f64::min), ts.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+        let tq = if (w0 - tp).abs() < TOL { w1 } else if (w1 - tp).abs() < TOL { w0 } else { continue };
+        if (tq - tp).abs() < TOL || (tq - tp).abs() > 0.25 * (thi - tlo) {
+            continue;
+        }
+        // (each wall meets a face across the axis at that far end: the face the pad stands on)
+        let base = |j: usize| {
+            b.faces[j].neighbours.iter().any(|&k| k != pi && matches!(b.faces[k].surf, Surf::Plane { n: nk, o: ok } if dot(nk, d).abs() > 1.0 - ANG && (main.t(ok) - tq).abs() < TOL))
+        };
+        if !walls.iter().all(|&j| base(j)) {
+            continue;
+        }
+        if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+            eprintln!("  pad or recess on face {pi} at t {tp:.4} (walls {walls:?} to t {tq:.4}): left to the pockets");
+        }
+        pad_faces.push(pi);
+        pad_faces.extend(walls);
+    }
+    pad_faces
+}
+
+/// A blind hole drilled in across a turned part's axis whose floor is a strip of a cylinder
+/// round that axis (it stops on a turned diameter, as a setscrew hole drilled to a hub's
+/// former size). (floor face, hole face, the floor's radius) for each. The hole is cut
+/// deeper and the floor's cylinder joined back over the hole's width; see `Plan::floors`.
+fn curved_floors(b: &Brep, main: Line) -> Vec<(usize, usize, f64)> {
+    let mut out = Vec::new();
+    for (i, fc) in b.faces.iter().enumerate() {
+        let Surf::Cyl { o, a, r: rf } = fc.surf else { continue };
+        if fc.reversed || !Line::of(o, a).same(&main) || fc.sweep > 0.5 * PI || fc.neighbours.is_empty() {
+            continue;
+        }
+        // (one wall round it: an inside cylinder across the axis, aimed at it, narrower than the floor)
+        let hole = fc.neighbours.iter().copied().find(|&j| {
+            matches!(b.faces[j].surf, Surf::Cyl { o: oh, a: ah, r: rh } if b.faces[j].reversed && dot(ah, main.d).abs() < ANG
+                && line_gap(Line::of(oh, ah), main) < 0.25 * rh && rh < rf)
+        });
+        let Some(j) = hole else { continue };
+        if fc.neighbours.iter().any(|&k| k != j) {
+            continue;
+        }
+        let Surf::Cyl { o: oh, a: ah, r: rh } = b.faces[j].surf else { continue };
+        let hl = Line::of(oh, ah);
+        // (all the floor inside the hole's circle)
+        if !fc.verts.iter().all(|p| hl.dist(*p) < rh + 0.01) {
+            continue;
+        }
+        // (the floor's cylinder, a little wider than the hole, lies in material: no other face reaches into it)
+        let tc = main.t(oh);
+        let (s0, s1) = (tc - rh - 0.5, tc + rh + 0.5);
+        let clear = b.faces.iter().enumerate().all(|(k, g)| {
+            k == i || k == j || g.verts.iter().chain(std::iter::once(&g.centre())).all(|p| {
+                let t = main.t(*p);
+                t < s0 - TOL || t > s1 + TOL || main.dist(*p) > rf + TOL
+            })
+        });
+        if !clear {
+            continue;
+        }
+        if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+            eprintln!("  curved floor: face {i} (r {rf:.4}) ends hole face {j} (r {rh:.4})");
+        }
+        out.push((i, j, rf));
+    }
+    out
+}
+
+/// The shortest distance between two lines (parallel ones: between them).
+fn line_gap(l: Line, m: Line) -> f64 {
+    let c = cross(l.d, m.d);
+    let n = norm(c);
+    if n < 1e-9 {
+        return m.dist(l.f);
+    }
+    dot(sub(m.f, l.f), mul(c, 1.0 / n)).abs()
+}
+
+fn turned_on(b: &Brep, main: Line, slack: f64, apart: &[usize]) -> Result<(Stock, Vec<usize>), String> {
     let none = || "not machined from a block or turned on a lathe (no stock found)".to_string();
     let (d, f) = (main.d, main.f);
     let h = if d[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
@@ -2329,7 +4565,8 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
     // across it. Each is sketched on its floor and cut outward; each end runs off the
     // part, stops square, or is rounded (an end mill's).
     let mut keyways: Vec<Prism> = Vec::new();
-    let mut keyway_faces: Vec<usize> = Vec::new();
+    // (a branch's faces are the bosses': left out, as a keyway's are)
+    let mut keyway_faces: Vec<usize> = apart.to_vec();
     let rmax_kw = b.faces.iter().flat_map(|fc| fc.verts.iter()).map(|p| main.dist(*p)).fold(0.0, f64::max) + 1.0;
     for (fi, fc) in b.faces.iter().enumerate() {
         let Some((o, n3)) = fc.plane_normal() else { continue };
@@ -2428,6 +4665,7 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
         keyways.push(Prism { t0: 0.0, t1: rmax_kw - hf, ents: e, name: format!("Keyway {}", keyways.len() + 1), plane: Some((origin, d, y3)) });
         keyway_faces.extend(faces);
     }
+    let pad_faces: Vec<usize> = pad_faces(b, main).into_iter().chain(curved_floors(b, main).into_iter().map(|c| c.0)).collect();
     // Flat faces along the axis: the sides of a prism, or flats. Flats facing one way at
     // different depths are steps (a flat milled deeper along part of its length): their
     // stretches along the axis must not overlap.
@@ -2437,8 +4675,15 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
     };
     let mut flats: Vec<Flat> = Vec::new();
     let mut inward: Vec<Flat> = Vec::new(); // a slot's walls, facing the axis
+    // (the flat floor of a hole drilled in from the side, all inside the hole's circle, is
+    // the hole's)
+    let hole_floor = |fc: &Face, n: V3| -> bool {
+        !fc.verts.is_empty()
+            && b.faces.iter().any(|h| matches!(h.surf, Surf::Cyl { o, a, r } if h.reversed && dot(a, n).abs() > 1.0 - ANG
+                && !Line::of(o, a).same(&main) && fc.verts.iter().all(|p| Line::of(o, a).dist(*p) < r + 0.01)))
+    };
     for (i, fc) in b.faces.iter().enumerate() {
-        if keyway_faces.contains(&i) {
+        if keyway_faces.contains(&i) || pad_faces.contains(&i) || fc.plane_normal().is_some_and(|(_, n)| dot(n, d).abs() < ANG && hole_floor(fc, n)) {
             continue;
         }
         if let Some((o, n)) = fc.plane_normal() {
@@ -2507,7 +4752,11 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
                 }
             }
             // (t0, t1 of the cut, the floor's t, the walls' normal, the slot from h_a to h_b along it)
-            if (thi - w1).abs() <= (w0 - tlo).abs() {
+            if (thi - w1).abs() > TOL + slack && (w0 - tlo).abs() > TOL + slack {
+                None // open at neither end: a slot milled into the side, the pockets' (below)
+            } else if (thi - w1).abs() <= TOL + slack && (w0 - tlo).abs() <= TOL + slack {
+                None // walls at both ends: slots milled into each end face in line, the pockets'
+            } else if (thi - w1).abs() <= (w0 - tlo).abs() {
                 Some((w0, thi + 1.0, w0, inward[0].n2, inward[0].h, -inward[1].h))
             } else {
                 Some((tlo - 1.0, w1, w1, inward[0].n2, inward[0].h, -inward[1].h))
@@ -2518,6 +4767,10 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
     // A socket (hex, square): walls facing the axis all the way round it, open at one end
     // of the part. (t of its inner end, t of the open end, the walls sorted by angle)
     let mut socket: Option<(f64, f64, Vec<usize>)> = None;
+    // (a pair of walls facing each other that opens at neither end: left to the pockets)
+    if slot.is_none() && inward.len() == 2 && inward[0].n2[0] * inward[1].n2[0] + inward[0].n2[1] * inward[1].n2[1] < -1.0 + ANG * 10.0 {
+        inward.clear();
+    }
     if slot.is_none() && !inward.is_empty() {
         let mut ord: Vec<usize> = (0..inward.len()).collect();
         ord.sort_by(|&a, &c| inward[a].n2[1].atan2(inward[a].n2[0]).total_cmp(&inward[c].n2[1].atan2(inward[c].n2[0])));
@@ -2651,10 +4904,15 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
         let q = q2(p);
         flats.iter().any(|s| (s.n2[0] * q[0] + s.n2[1] * q[1] - s.h).abs() < TOL)
     };
+    // (where the flats run along the axis: a diameter elsewhere, as wide as the corners, doesn't meet them)
+    let (flo, fhi) = {
+        let ts: Vec<f64> = flats.iter().flat_map(|s| s.faces.iter()).flat_map(|&j| b.faces[j].verts.iter().map(|p| main.t(*p))).collect();
+        (ts.iter().copied().fold(f64::INFINITY, f64::min), ts.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+    };
     let envelope = closed
-        && !b.faces.iter().any(|fc| matches!(fc.surf, Surf::Cyl { o, a, .. } if !fc.reversed && Line::of(o, a).same(&main)) && fc.verts.iter().any(|p| on_flats_exact(*p)));
+        && !b.faces.iter().any(|fc| matches!(fc.surf, Surf::Cyl { o, a, .. } if !fc.reversed && Line::of(o, a).same(&main)) && fc.verts.iter().any(|p| on_flats_exact(*p) && main.t(*p) > flo - TOL && main.t(*p) < fhi + TOL));
     for (i, fc) in b.faces.iter().enumerate() {
-        if keyway_faces.contains(&i) {
+        if keyway_faces.contains(&i) || pad_faces.contains(&i) {
             continue;
         }
         let pts: Vec<[f64; 2]> = fc.verts.iter().map(|p| tr(*p)).collect();
@@ -2671,10 +4929,46 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
                 used.push(i); // the socket's floor
                 sock_floor = Some(main.t(o));
             }
+            // (a floor off to one side of the axis, its box clear of the axis, inside the part: a
+            // blind hole's bottom or the floor of a slot milled into an end face, not a shoulder.
+            // The holes and pockets take it)
+            Surf::Plane { n, o }
+                if dot(n, d).abs() > 1.0 - ANG
+                    && main.t(o) > tlo + TOL
+                    && main.t(o) < thi - TOL
+                    && fc.bbox.iter().all(|v| v.is_finite())
+                    && {
+                        let p0 = add(f, mul(d, main.t(o)));
+                        let m = TOL + slack;
+                        (0..3).any(|k| p0[k] < fc.bbox[k] - m || p0[k] > fc.bbox[k + 3] + m)
+                    }
+                    // (and touching nothing on the part's outside: a shoulder split into pieces by
+                    // a hex's corners meets the flats and the diameter beside it)
+                    && !fc.neighbours.iter().any(|&j| {
+                        let g = &b.faces[j];
+                        flats.iter().any(|s| s.faces.contains(&j))
+                            || !g.reversed
+                                && match g.surf {
+                                    Surf::Cyl { o, a, .. } | Surf::Cone { o, a, .. } => Line::of(o, a).same(&main),
+                                    Surf::Torus { c, a, .. } => Line::of(c, a).same(&main),
+                                    Surf::Sphere { c, .. } => main.dist(c) < TOL,
+                                    _ => false,
+                                }
+                    })
+                    // (nor the floor of a bore on the axis, split in two by a cross hole)
+                    // (its other half at the same depth on that bore too: one face alone is off to one side)
+                    && !fc.neighbours.iter().any(|&j| {
+                        b.faces[j].reversed
+                            && matches!(b.faces[j].surf, Surf::Cyl { o, a, .. } if Line::of(o, a).same(&main))
+                            && b.faces[j].neighbours.iter().any(|&k| k != i && matches!(b.faces[k].surf, Surf::Plane { n: n2, o: o2 } if dot(n2, d).abs() > 1.0 - ANG && (main.t(o2) - main.t(o)).abs() < TOL))
+                    }) => {}
             Surf::Plane { n, o } if dot(n, d).abs() > 1.0 - ANG => {
                 let mut rmax = pts.iter().map(|p| p[1]).fold(0.0, f64::max);
                 if rmax > TOL {
-                    if envelope && far_on_flats() {
+                    // (or one whose inner edge is the prism's corners: a square smaller than the
+                    // diameter it steps down from, the ring between them)
+                    let corners_on = fc.verts.iter().any(|p| on_flats_exact(*p) && main.dist(*p) > flat_in + TOL);
+                    if envelope && (far_on_flats() || corners_on) {
                         rmax = big;
                         env.push(main.t(o));
                     }
@@ -2683,6 +4977,23 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
                     used.push(i);
                 }
             }
+            // (a narrow strip of a bore-like wall round the axis, clear of it: the outer wall of a
+            // passage drilled along the part beside the bore, not a diameter. The pockets take it)
+            Surf::Cyl { o, a, .. }
+                if Line::of(o, a).same(&main)
+                    && fc.reversed
+                    && fc.sweep > 0.0
+                    && fc.sweep < 0.5
+                    && fc.bbox.iter().all(|v| v.is_finite())
+                    && fc.verts.iter().all(|p| main.t(*p) > tlo - TOL && main.t(*p) < thi + TOL)
+                    && {
+                        let tm = fc.verts.iter().map(|p| main.t(*p)).sum::<f64>() / fc.verts.len().max(1) as f64;
+                        let p0 = add(f, mul(d, tm));
+                        let m = TOL + slack;
+                        // (the axis's own coordinate along it is always inside the box: only the
+                        // two across it tell)
+                        (0..3).filter(|&k| d[k].abs() < 0.5).any(|k| p0[k] < fc.bbox[k] - m || p0[k] > fc.bbox[k + 3] + m)
+                    } => {}
             Surf::Cyl { o, a, r } if Line::of(o, a).same(&main) => {
                 let (t0, t1) = if fc.ax.0.is_finite() && fc.ax.1.is_finite() {
                     (main.t(add(o, mul(a, fc.ax.0))), main.t(add(o, mul(a, fc.ax.1))))
@@ -2734,8 +5045,114 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
                 used.push(i);
             }
             Surf::Torus { c, a, major, minor } if on_axis(c) && dot(a, d).abs() > 1.0 - ANG => {
-                let pc = [main.t(c), major];
+                // (a spindle torus, its tube wider than its ring: a dome is the lemon inside it,
+                // turned by the circle across the axis, not the apple outside)
+                // (a dome whose edges are whole circles, no corners: where it reaches the axis,
+                // and where it meets a round beside it, the two circles' crossing)
                 let mut pts = pts.clone();
+                pts.dedup_by(|p, q| (p[0] - q[0]).hypot(p[1] - q[1]) < 1e-6);
+                let found = pts.len() < 2 && fc.bbox.iter().all(|v| v.is_finite());
+                if found {
+                    let tc = main.t(c);
+                    let in_box = |g: &Face, p: V3| (0..3).all(|k| p[k] > g.bbox[k] - 0.01 && p[k] < g.bbox[k + 3] + 0.01);
+                    let t_span = |g: &Face| {
+                        let ts: Vec<f64> = (0..8).map(|m| main.t([g.bbox[if m & 1 == 0 { 0 } else { 3 }], g.bbox[if m & 2 == 0 { 1 } else { 4 }], g.bbox[if m & 4 == 0 { 2 } else { 5 }]])).collect();
+                        (ts.iter().copied().fold(f64::INFINITY, f64::min) - 0.01, ts.iter().copied().fold(f64::NEG_INFINITY, f64::max) + 0.01)
+                    };
+                    if minor > major.abs() {
+                        let h = (minor * minor - major * major).sqrt();
+                        for t in [tc - h, tc + h] {
+                            if in_box(fc, add(main.f, mul(main.d, t))) && !pts.iter().any(|p| (p[0] - t).abs() < 1e-6 && p[1].abs() < 1e-6) {
+                                pts.push([t, 0.0]);
+                            }
+                        }
+                    }
+                    let (s0, s1) = t_span(fc);
+                    for &j in &fc.neighbours {
+                        let g = &b.faces[j];
+                        let Surf::Torus { c: c2, a: a2, major: m2, minor: n2 } = g.surf else { continue };
+                        if !on_axis(c2) || dot(a2, d).abs() < 1.0 - ANG || !g.bbox.iter().all(|v| v.is_finite()) {
+                            continue;
+                        }
+                        let (g0, g1) = t_span(g);
+                        let t2 = main.t(c2);
+                        for m1 in [major, -major] {
+                            for mm in [m2, -m2] {
+                                for q in circle_cross([tc, m1], minor, [t2, mm], n2) {
+                                    if q[1] > 1e-6 && q[0] > s0.max(g0) && q[0] < s1.min(g1) && !pts.iter().any(|p| (p[0] - q[0]).hypot(p[1] - q[1]) < 1e-4) {
+                                        pts.push(q);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                // (a refitted spline may give the ring across the axis already: major below 0)
+                let lemon = major > 0.0 && minor > major && !pts.is_empty() && {
+                    let off = |m: f64| pts.iter().map(|p| ((p[0] - main.t(c)).hypot(p[1] - m) - minor).abs()).fold(0.0, f64::max);
+                    off(-major) < 0.01 && off(major) > 0.01
+                };
+                let major = if lemon { -major } else { major };
+                let pc = [main.t(c), major];
+                // (only the crossings on this face's own circle)
+                if found {
+                    pts.retain(|p| ((p[0] - pc[0]).hypot(p[1] - pc[1]) - minor).abs() < 0.01);
+                    // (both poles on the axis may seem to be the face's, its box loose: the one
+                    // whose arc from the rim, turned, gives the face's area)
+                    let poles: Vec<[f64; 2]> = pts.iter().copied().filter(|p| p[1].abs() < 1e-9).collect();
+                    let rims: Vec<[f64; 2]> = pts.iter().copied().filter(|p| p[1].abs() >= 1e-9).collect();
+                    if poles.len() == 2 && rims.len() == 1 && fc.area > 0.0 {
+                        let area = |q: [f64; 2]| -> f64 {
+                            let (a0, a1) = (angle(pc, rims[0]), angle(pc, q));
+                            // (the way round that stays off the axis's far side)
+                            let mut best = f64::INFINITY;
+                            for da in [a1 - a0, a1 - a0 + 2.0 * PI, a1 - a0 - 2.0 * PI] {
+                                let n = 400;
+                                let (mut ar, mut ok) = (0.0, true);
+                                for k in 0..n {
+                                    let a = a0 + da * (k as f64 + 0.5) / n as f64;
+                                    let r = pc[1] + minor * a.sin();
+                                    if r < -1e-6 {
+                                        ok = false;
+                                        break;
+                                    }
+                                    ar += 2.0 * PI * r * minor * da.abs() / n as f64;
+                                }
+                                if ok && da.abs() <= 2.0 * PI {
+                                    best = best.min((ar - fc.area).abs());
+                                }
+                            }
+                            best
+                        };
+                        let keep = if area(poles[0]) <= area(poles[1]) { poles[0] } else { poles[1] };
+                        pts = vec![rims[0], keep];
+                    }
+                }
+                // (a round whose edges are whole circles has no corners: its ends are where it
+                // touches the faces beside it, the feet of its centre on their profile lines)
+                if pts.len() < 2 {
+                    let foot = |p0: [f64; 2], p1: [f64; 2]| -> [f64; 2] {
+                        let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
+                        let l2 = (dx * dx + dy * dy).max(1e-18);
+                        let k = ((pc[0] - p0[0]) * dx + (pc[1] - p0[1]) * dy) / l2;
+                        [p0[0] + k * dx, p0[1] + k * dy]
+                    };
+                    for &j in &fc.neighbours {
+                        let g = &b.faces[j];
+                        let line = match g.surf {
+                            Surf::Cyl { o, a, r } if Line::of(o, a).same(&main) => Some(([main.t(o), r], [main.t(o) + 1.0, r])),
+                            Surf::Cone { o, a, r, half } if Line::of(o, a).same(&main) => Some(([main.t(o), r], [main.t(add(o, a)), r + half.tan()])),
+                            Surf::Plane { o, n } if dot(n, d).abs() > 1.0 - ANG => Some(([main.t(o), 0.0], [main.t(o), 1.0])),
+                            _ => None,
+                        };
+                        if let Some((p0, p1)) = line {
+                            let q = foot(p0, p1);
+                            if ((q[0] - pc[0]).hypot(q[1] - pc[1]) - minor).abs() < 0.01 {
+                                pts.push(q);
+                            }
+                        }
+                    }
+                }
                 if envelope && far_on_flats() {
                     let far = pts.iter().copied().max_by(|p, q| p[1].total_cmp(&q[1])).unwrap();
                     let dr = big - major;
@@ -2750,6 +5167,9 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
                     pts.push([t, big]);
                     env.push(t);
                 }
+                if std::env::var_os("F3DCONVERT_DEBUG").is_some() && covering_arc(pc, minor, &pts).is_none() {
+                    eprintln!("  face {i}: torus round {pc:?} r {minor}, ends {pts:?}");
+                }
                 ents.push(covering_arc(pc, minor, &pts).ok_or_else(|| "a rounded edge whose ends can't be found".to_string())?);
                 used.push(i);
             }
@@ -2761,11 +5181,15 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
                 angs.dedup_by(|x, y| (*x - *y).abs() < 1e-6);
                 if angs.len() < 2 {
                     // a cap with one edge runs to the pole at its end of the part
+                    // (the pole the face reaches: its box's end there; a ball, more than half a
+                    // sphere, reaches the pole at the far end from its edge)
                     let bb = fc.bbox;
-                    let tmax = (0..8)
+                    let ts: Vec<f64> = (0..8)
                         .map(|k| main.t([bb[if k & 1 == 0 { 0 } else { 3 }], bb[if k & 2 == 0 { 1 } else { 4 }], bb[if k & 4 == 0 { 2 } else { 5 }]]))
-                        .fold(f64::NEG_INFINITY, f64::max);
-                    q.push(if (tmax - (pc[0] + r)).abs() < (tmax - pc[0]).abs() { [pc[0] + r, 0.0] } else { [pc[0] - r, 0.0] });
+                        .collect();
+                    let tmax = ts.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let tmin = ts.iter().copied().fold(f64::INFINITY, f64::min);
+                    q.push(if (tmax - (pc[0] + r)).abs() <= (tmin - (pc[0] - r)).abs() { [pc[0] + r, 0.0] } else { [pc[0] - r, 0.0] });
                 }
                 if envelope && far_on_flats() {
                     // a domed head over a hex: the dome runs on out past its corners
@@ -2787,7 +5211,7 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
     // A modelled external thread: free-form faces round the axis, outside it. The shank is
     // made at the thread's major diameter (the diameter the chamfer or shoulder next to it
     // meets, else the crests), from end to end of the thread.
-    let mut outer_thread: Option<(Vec<usize>, f64, Vec<f64>)> = None;
+    let mut outer_thread: Option<(Vec<usize>, f64, Vec<f64>, Vec<CosThread>)> = None;
     // (a face's corners, or its box's when it has none, as a closed thread face may not)
     let pts_of = |i: usize| -> Vec<V3> {
         let fc = &b.faces[i];
@@ -2800,7 +5224,7 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
     let tf_all: Vec<usize> = (0..b.faces.len())
         .filter(|&i| {
             let fc = &b.faces[i];
-            matches!(fc.surf, Surf::Other(_)) && {
+            matches!(fc.surf, Surf::Other(_)) && !keyway_faces.contains(&i) && {
                 let rmax = pts_of(i).iter().map(|p| main.dist(*p)).fold(0.0, f64::max);
                 main.dist(fc.centre()) < 0.95 * rmax
             }
@@ -2844,7 +5268,22 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
             // a tapped bore (the part's own diameter outside it along the thread) is cut at
             // its roots, the tap drill; a thread on the outside is made at its crests
             let mid = (tlo + thi) / 2.0;
-            let tapped = ents.iter().any(|e| matches!(e, Ent::Line(a, b2) if (a[1] - b2[1]).abs() < 1e-6 && a[1] > rmax + TOL && a[0].min(b2[0]) < mid && a[0].max(b2[0]) > mid));
+            // (or the thread's flanks facing the axis: a nut's bore, its outside flats not in the
+            // profile)
+            let facing_in = {
+                let (mut k, mut n) = (0.0, 0usize);
+                for &i in &tf {
+                    for (p, nr) in &b.faces[i].mesh {
+                        let v = sub(*p, add(main.f, mul(main.d, main.t(*p))));
+                        if norm(v) > 1e-9 {
+                            k += dot(unit(v), unit(*nr));
+                            n += 1;
+                        }
+                    }
+                }
+                n > 0 && k < -0.2 * n as f64
+            };
+            let tapped = facing_in || ents.iter().any(|e| matches!(e, Ent::Line(a, b2) if (a[1] - b2[1]).abs() < 1e-6 && a[1] > rmax + TOL && a[0].min(b2[0]) < mid && a[0].max(b2[0]) > mid));
             let want = if tapped { rmin } else { rmax };
             let r = ends.iter().map(|p| p[1]).filter(|r| (r - want).abs() < 0.12 * want).min_by(|a, b2| (a - want).abs().total_cmp(&(b2 - want).abs())).unwrap_or(want);
             let snap = |t: f64| -> f64 {
@@ -2872,51 +5311,143 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
             if t1 - t0 > TOL {
                 // round strips of the thread's crests and roots (a thread modelled with plain
                 // cylinders between its free-form flanks) are the thread's, not the profile's
+                // (over the run as its faces reach, or as snapped to the ends it meets, whichever is
+                // longer: SolidCraft 0.55 writes a strip as a plain cylinder the whole run long)
+                let (a0, a1) = (t0.min(tlo), t1.max(thi));
                 if !tapped {
                     for (j, fc) in b.faces.iter().enumerate() {
                         if let Surf::Cyl { o, a, r: rc } = fc.surf {
                             if !fc.reversed && Line::of(o, a).same(&main) && rc > rmin - TOL && rc < rmax + TOL && !tf.contains(&j) {
                                 let (lo, hi) = span(j);
-                                if lo > t0 - TOL && hi < t1 + TOL {
+                                if lo > a0 - TOL && hi < a1 + TOL {
                                     tf.push(j);
                                 }
                             }
                         }
                     }
-                    ents.retain(|e| !matches!(e, Ent::Line(p, q) if (p[1] - q[1]).abs() < 1e-6 && p[1] > rmin - TOL && p[1] < rmax + TOL && p[0].min(q[0]) > t0 - TOL && p[0].max(q[0]) < t1 + TOL));
+                    ents.retain(|e| !matches!(e, Ent::Line(p, q) if (p[1] - q[1]).abs() < 1e-6 && p[1] > rmin - TOL && p[1] < rmax + TOL && p[0].min(q[0]) > a0 - TOL && p[0].max(q[0]) < a1 + TOL));
+                } else {
+                    // (in a tapped bore: the strips at the thread's roots, out past the tap drill, and
+                    // its crests, the tap drill's own strips between the flanks,
+                    // are the thread's too)
+                    for (j, fc) in b.faces.iter().enumerate() {
+                        if let Surf::Cyl { o, a, r: rc } = fc.surf {
+                            if fc.reversed && Line::of(o, a).same(&main) && rc > r - TOL && rc < rmax + TOL && !tf.contains(&j) {
+                                let (lo, hi) = span(j);
+                                if lo > a0 - TOL && hi < a1 + TOL {
+                                    tf.push(j);
+                                }
+                            }
+                        }
+                    }
+                    ents.retain(|e| !matches!(e, Ent::Line(p, q) if (p[1] - q[1]).abs() < 1e-6 && p[1] > r - TOL && p[1] < rmax + TOL && p[0].min(q[0]) > a0 - TOL && p[0].max(q[0]) < a1 + TOL));
+                    // (a relief groove cut out to the thread's roots past its end: its line stops
+                    // where the thread ends)
+                    for e in ents.iter_mut() {
+                        if let Ent::Line(p, q) = e {
+                            if (p[1] - q[1]).abs() < 1e-6 && p[1] > r + TOL && p[1] < rmax + TOL {
+                                let (lo, hi) = (p[0].min(q[0]), p[0].max(q[0]));
+                                let (nlo, nhi) = if lo < t0 - TOL && hi > t0 + TOL && hi < a1 + TOL {
+                                    (lo, t0)
+                                } else if hi > t1 + TOL && lo < t1 - TOL && lo > a0 - TOL {
+                                    (t1, hi)
+                                } else {
+                                    continue;
+                                };
+                                *p = [nlo, p[1]];
+                                *q = [nhi, q[1]];
+                            }
+                        }
+                    }
                 }
                 // a flat ring across the axis inside the thread (where its groove ends) is the thread's
+                // (the part's own ends along the axis: a flat there closes the part, a screw whose
+                // thread runs out to a point at its tip, and stays in the profile)
+                let (plo, phi) = b.faces.iter().flat_map(|f| f.verts.iter()).fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(main.t(*p)), hi.max(main.t(*p))));
                 let mut k = 0;
                 while k < planes.len() {
-                    if planes[k].0 > t0 + TOL && planes[k].0 < t1 - TOL && planes[k].1 < r + TOL {
+                    // (or at its ends, bordering the thread's faces: where a thread cut into a rod
+                    // starts and stops, its edge the groove's helix)
+                    // (a small face, not the rod's end, a whole disc the thread runs out on)
+                    let pf = &b.faces[plane_faces[k]];
+                    // (or one that doesn't go round the axis: a coarse thread's groove ends in a
+                    // big part-ring, its centre off the axis; a shoulder's ring is centred on it)
+                    let off_axis = main.dist(pf.centre()) > 0.1 * r;
+                    let borders = pf.neighbours.iter().any(|n| tf.contains(n)) && (pf.area < 0.5 * PI * rmax * rmax || off_axis);
+                    let within = planes[k].0 > t0 + TOL && planes[k].0 < t1 - TOL;
+                    let inside_part = planes[k].0 > plo + TOL && planes[k].0 < phi - TOL;
+                    let at_end = borders && inside_part && planes[k].0 > t0 - TOL && planes[k].0 < t1 + TOL;
+                    if (within || at_end) && planes[k].1 < r + TOL {
                         planes.remove(k);
                         tf.push(plane_faces.remove(k));
                     } else {
                         k += 1;
                     }
                 }
-                if tapped {
-                    // the bore's floor reaches the tap drill, not the thread's crests
+                if !tapped && rmax > r + TOL {
+                    // (an end face the crests run out on, a hair past the thread's line: it stops
+                    // at the line)
                     for pl in planes.iter_mut() {
-                        if ((pl.0 - t0).abs() < TOL || (pl.0 - t1).abs() < TOL) && pl.1 < rmax + TOL {
+                        if ((pl.0 - t0).abs() < TOL || (pl.0 - t1).abs() < TOL) && pl.1 > r + TOL && pl.1 < rmax + TOL {
                             pl.1 = r;
                         }
                     }
                 }
-                ents.push(Ent::Line([t0, r], [t1, r]));
+                if tapped {
+                    // the bore's floor reaches the tap drill, not the thread's crests
+                    // (not a ring whose inner edge is the tap drill: where the thread ends on a
+                    // relief groove cut wider below it, the ring steps out to the groove)
+                    // (a ring has no area inside the tap drill; a floor's disc has, its corners all
+                    // on its rim)
+                    for (k, pl) in planes.iter_mut().enumerate() {
+                        let disc = plane_faces.get(k).map(|&i| b.faces[i].area > 0.5 * PI * r * r).unwrap_or(true);
+                        if ((pl.0 - t0).abs() < TOL || (pl.0 - t1).abs() < TOL) && pl.1 < rmax + TOL && disc {
+                            pl.1 = r;
+                        }
+                    }
+                }
+                // (a thread cut into a rod whose own surface runs over it: that surface is its crests)
+                let covered = ents.iter().any(|e| matches!(e, Ent::Line(a, c) if (a[1] - r).abs() < TOL && (c[1] - r).abs() < TOL && a[0].min(c[0]) < t0 + TOL && a[0].max(c[0]) > t1 - TOL));
+                if !covered {
+                    ents.push(Ent::Line([t0, r], [t1, r]));
+                }
                 let v = if tapped {
                     PI * (rmax * rmax - r * r) * (t1 - t0) * 0.5
                 } else {
-                    let rmin = rmin.max(0.75 * r).min(r);
+                    // (the roots as measured, a deep modelled thread's too: at least 0.4 of the
+                    // crests, so a stray reading can't widen the check without end)
+                    let rmin = rmin.max(0.4 * r).min(r);
                     PI * (r * r - rmin * rmin) * (t1 - t0) * 0.5
                 };
+                // the cosmetic thread: on the profile's line at r over the run, from the end of
+                // that line the run reaches (a free end or a shoulder), else the nearer one
+                let (lo, hi) = ents
+                    .iter()
+                    .find_map(|e| match e {
+                        Ent::Line(a, c) if (a[1] - r).abs() < TOL && (c[1] - r).abs() < TOL && a[0].min(c[0]) < t0 + TOL && a[0].max(c[0]) > t1 - TOL => Some((a[0].min(c[0]), a[0].max(c[0]))),
+                        _ => None,
+                    })
+                    .unwrap_or((t0, t1));
+                let (start, offset) = if (hi - t1).abs() < TOL {
+                    (hi, 0.0)
+                } else if (lo - t0).abs() < TOL {
+                    (lo, 0.0)
+                } else if hi - t1 < t0 - lo {
+                    (hi, hi - t1)
+                } else {
+                    (lo, t0 - lo)
+                };
+                let (pu, _) = frame_of(main.d);
+                let at = |t: f64| add(add(main.f, mul(main.d, t)), mul(pu, r));
+                let ct = CosThread { face: at((t0 + t1) / 2.0), from: at(start), offset, length: t1 - t0, major: 2.0 * rmax, on: 2.0 * r, internal: tapped };
                 outer_thread = Some(match outer_thread.take() {
-                    Some((mut f0, v0, mut r0)) => {
+                    Some((mut f0, v0, mut r0, mut c0)) => {
                         f0.extend(tf.iter().copied());
                         r0.push(r);
-                        (f0, v0 + v, r0)
+                        c0.push(ct);
+                        (f0, v0 + v, r0, c0)
                     }
-                    None => (tf.clone(), v, vec![r]),
+                    None => (tf.clone(), v, vec![r], vec![ct]),
                 });
                 used.extend(tf.iter().copied());
             }
@@ -2945,19 +5476,49 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
         ents.push(Ent::Line([pair[0], big], [pair[1], big]));
     }
     // A flat face across the axis runs in to the next diameter that ends there, or to the axis.
+    // (not past the face's own inner edge, where it has corners there: a ring whose outer
+    // edge a thread's crest line ends just inside runs on in to the bore, split where the
+    // profile's other lines end on it)
     let mut across = Vec::new();
-    for (t, rmax) in &planes {
+    for (k, (t, rmax)) in planes.iter().enumerate() {
+        let own_in = plane_faces.get(k).map(|&i| b.faces[i].verts.iter().map(|p| main.dist(*p)).fold(f64::INFINITY, f64::min)).filter(|r| r.is_finite()).unwrap_or(*rmax);
         let mut rin: f64 = 0.0;
+        let mut on: Vec<f64> = Vec::new();
+        let mut inside = false;
         for e in &ents {
             if let Some((a, b)) = ends_of(e) {
                 for p in [a, b] {
                     if (p[0] - t).abs() < 0.002 && p[1] < rmax - TOL {
-                        rin = rin.max(p[1]);
+                        if p[1] <= own_in + TOL {
+                            rin = rin.max(p[1]);
+                            inside = true;
+                        } else {
+                            on.push(p[1]);
+                        }
                     }
                 }
             }
         }
-        across.push(Ent::Line([*t, rin], [*t, *rmax]));
+        // (nothing ends at or inside the face's own inner edge, a square's corners say: it
+        // runs in to the nearest diameter that ends there, as before)
+        if !inside && !on.is_empty() {
+            rin = on.iter().copied().fold(0.0, f64::max);
+            on.clear();
+        }
+        let mut stops: Vec<f64> = vec![rin];
+        on.sort_by(|a, c| a.total_cmp(c));
+        for r in on {
+            if r > stops[stops.len() - 1] + TOL {
+                stops.push(r);
+            }
+        }
+        stops.push(*rmax);
+        if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+            eprintln!("  across at t {t:.4}: face {:?} own in {own_in:.4}, stops {:?}", plane_faces.get(k).map(|&i| &b.faces[i].id), stops);
+        }
+        for w in stops.windows(2) {
+            across.push(Ent::Line([*t, w[0]], [*t, w[1]]));
+        }
     }
     ents.extend(across);
     // ...closed along the axis.
@@ -2997,7 +5558,22 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
             uniq.push(e);
         }
     }
-    let mut ents = uniq;
+    // (and a piece of a line that another line along it already covers: a face split by a
+    // thread's flanks)
+    let within = |x: &Ent, y: &Ent| match (x, y) {
+        (Ent::Line(a, b), Ent::Line(c, e)) => {
+            let (dx, dy) = (e[0] - c[0], e[1] - c[1]);
+            let l2 = dx * dx + dy * dy;
+            l2 > 1e-12 && [a, b].iter().all(|p| {
+                let s = ((p[0] - c[0]) * dx + (p[1] - c[1]) * dy) / l2;
+                let off = ((p[0] - c[0]) * dy - (p[1] - c[1]) * dx).abs() / l2.sqrt();
+                off < 1e-4 && s > -1e-6 && s < 1.0 + 1e-6
+            }) && (a[0] - b[0]).hypot(a[1] - b[1]) < l2.sqrt() - 1e-6
+        }
+        _ => false,
+    };
+    let ents: Vec<Ent> = uniq.iter().filter(|x| !uniq.iter().any(|y| within(x, y))).cloned().collect();
+    let mut ents = ents;
     let mut on: Vec<f64> = Vec::new();
     for e in &ents {
         if let Some((a, b)) = ends_of(e) {
@@ -3021,6 +5597,31 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
     if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
         eprintln!("profile on {:?}: env {:?} big {big:.4}: {:?}", d, env, ents);
     }
+    // (a rod taken out of a compound body has gaps where the parts it runs through were:
+    // lines at one radius, end to end across a gap, joined)
+    let ents = if IN_COMPOUND.with(|c| c.get()) {
+        let mut ents = ents;
+        loop {
+            let flat: Vec<(usize, f64, f64, f64)> = ents.iter().enumerate().filter_map(|(k, e)| match e {
+                Ent::Line(a, c) if (a[1] - c[1]).abs() < 1e-6 && a[1] > TOL => Some((k, a[0].min(c[0]), a[0].max(c[0]), a[1])),
+                _ => None,
+            }).collect();
+            let pair = flat.iter().find_map(|x| {
+                flat.iter().filter(|y| y.0 != x.0 && (y.3 - x.3).abs() < 1e-4 && y.1 > x.2 + 1e-6 && y.1 - x.2 < 50.0)
+                    .min_by(|p, q| p.1.total_cmp(&q.1))
+                    .filter(|y| !ents.iter().enumerate().any(|(k, e)| k != x.0 && k != y.0 && ends_of(e).is_some_and(|(a, c)| [a, c].iter().any(|p| p[0] > x.2 + 1e-6 && p[0] < y.1 - 1e-6))))
+                    .map(|y| (x.0, y.0, x.1, y.2, x.3))
+            });
+            let Some((i, j, lo, hi, r)) = pair else { break };
+            let (i, j) = (i.max(j), i.min(j));
+            ents.remove(i);
+            ents.remove(j);
+            ents.push(Ent::Line([lo, r], [hi, r]));
+        }
+        ents
+    } else {
+        ents
+    };
     let ents = close(ents, "a turned profile").map_err(|_| none())?;
     if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
         eprintln!("turned on {:?} {:?}: {} flats (closed {closed}, envelope {envelope}, r {big:.4}), profile {:?}", d, f, k, ents);
@@ -3105,8 +5706,16 @@ fn turned_on(b: &Brep, main: Line, slack: f64) -> Result<(Stock, Vec<usize>), St
         };
         let before = if j0 > 0 { runs[j0].0 - runs[j0 - 1].1 } else { f64::INFINITY };
         let after = if j1 + 1 < runs.len() { runs[j1 + 1].0 - runs[j1].1 } else { f64::INFINITY };
-        let lo = runs[j0].0 - (before / 2.0).min(1.0);
-        let hi = runs[j1].1 + (after / 2.0).min(1.0);
+        // (a run that reaches on past the flats' own ends is a diameter the square or hex
+        // is milled out of, as one smaller than the shaft either side of it: the cut stops
+        // where the flats do)
+        // (only where the profile there is a plain diameter: a chamfer on a head's corners runs
+        // on past the flats' ends, and the cut over it)
+        let plain_at = |t: f64| {
+            ents.iter().any(|e| matches!(e, Ent::Line(a, c) if (a[1] - c[1]).abs() < 1e-6 && a[1] > rin + TOL && a[1] < big - TOL && a[0].min(c[0]) < t && a[0].max(c[0]) > t))
+        };
+        let lo = if runs[j0].0 < vlo - 2.0 * dt - TOL && plain_at(vlo - 0.05) { vlo } else { runs[j0].0 - (before / 2.0).min(1.0) };
+        let hi = if runs[j1].1 > vhi + 2.0 * dt + TOL && plain_at(vhi + 0.05) { vhi } else { runs[j1].1 + (after / 2.0).min(1.0) };
         let m = rmax_all;
         let mut e = vec![
             Ent::Line([-m, -m], [m, -m]),
@@ -3215,8 +5824,184 @@ fn plate_dirs(b: &Brep) -> Vec<V3> {
 /// it starts deeper, its whole circle inside), or a round boss it runs into (a rod between
 /// two eyes: it starts inside the eye's ring, clear of its bore). (start, axis, radius,
 /// length, its faces: cylinder and free ends)
-fn cross_bosses(b: &Brep, d: V3) -> Vec<(V3, V3, f64, f64, Vec<usize>)> {
+fn cross_bosses(b: &Brep, d: V3) -> (Vec<(V3, V3, f64, f64, Vec<usize>)>, Vec<Fillet>) {
+    cross_bosses_on(b, d)
+}
+
+/// Branches standing out of a turned part's side (a pipe tee): an outside cylinder all the
+/// way round, square to the axis and crossing it, ending in a flat face, its other end on
+/// the turned part's outside diameter. Each starts on the axis, so it fills across the
+/// bore: the bores on the axis are cut again after it (the second list: start, axis,
+/// radius, length). (start, axis, radius, length, its faces: cylinder and free end)
+type BossList = Vec<(V3, V3, f64, f64, Vec<usize>)>;
+fn turned_bosses(b: &Brep, main: &Line) -> (BossList, Vec<(V3, V3, f64, f64)>, Vec<Fillet>) {
+    let none = || (Vec::new(), Vec::new(), Vec::new());
+    let ts: Vec<f64> = b.faces.iter().flat_map(|f| f.verts.iter()).map(|p| main.t(*p)).collect();
+    let (tlo, thi) = (ts.iter().copied().fold(f64::INFINITY, f64::min), ts.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+    // the bores on the axis: (t0, t1, r)
+    let mut bores: Vec<(f64, f64, f64)> = Vec::new();
+    for f in &b.faces {
+        match f.surf {
+            Surf::Cyl { o, a, r } if f.reversed && Line::of(o, a).same(main) => {
+                let (t0, t1) = if f.ax.0.is_finite() && f.ax.1.is_finite() {
+                    (main.t(add(o, mul(a, f.ax.0))), main.t(add(o, mul(a, f.ax.1))))
+                } else {
+                    let v: Vec<f64> = f.verts.iter().map(|p| main.t(*p)).collect();
+                    (v.iter().copied().fold(f64::INFINITY, f64::min), v.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+                };
+                if !(t0.is_finite() && t1.is_finite()) {
+                    return none();
+                }
+                bores.push((t0.min(t1), t0.max(t1), r));
+            }
+            // (a tapered bore can't be cut again as a cylinder)
+            Surf::Cone { o, a, .. } if f.reversed && Line::of(o, a).same(main) => return none(),
+            _ => {}
+        }
+    }
     let mut out = Vec::new();
+    let mut blends: Vec<Fillet> = Vec::new();
+    let mut branches = 0;
+    // (the turned part's outside diameter, round a face)
+    let outer_r = |j: usize| -> Option<f64> {
+        match b.faces[j].surf {
+            Surf::Cyl { o, a, r } if !b.faces[j].reversed && Line::of(o, a).same(main) => Some(r),
+            _ => None,
+        }
+    };
+    for (i, f) in b.faces.iter().enumerate() {
+        let Surf::Cyl { o, a, r } = f.surf else { continue };
+        if f.reversed || f.sweep < 2.0 * PI - 0.05 || dot(a, main.d).abs() > ANG {
+            continue;
+        }
+        let l = Line::of(o, a);
+        let w = cross(l.d, main.d);
+        if norm(w) < 1e-9 || dot(sub(l.f, main.f), unit(w)).abs() > TOL {
+            continue; // its axis misses the turned axis
+        }
+        // where the axes cross, along the branch
+        let n2 = unit(cross(main.d, w));
+        let tc = dot(sub(main.f, l.f), n2) / dot(l.d, n2);
+        let mut free: Option<(usize, f64)> = None;
+        let mut on_body = false;
+        let mut blend: Option<(usize, f64)> = None; // a rounded joint: its face, the outside radius it meets
+        let mut rim: Option<f64> = None; // a spoke's far end: the bore of the rim it meets
+        let mut ok = true;
+        for &j in &f.neighbours {
+            let g = &b.faces[j];
+            if let (Surf::Other(_), None) = (&g.surf, blend) {
+                if let Some(rm) = g.neighbours.iter().find_map(|&k| outer_r(k)) {
+                    blend = Some((j, rm));
+                    on_body = true;
+                    continue;
+                }
+            }
+            match g.surf {
+                Surf::Plane { .. } => {
+                    let (po, n) = g.plane_normal().unwrap();
+                    if dot(n, l.d).abs() > 1.0 - ANG && free.is_none() {
+                        free = Some((j, l.t(po)));
+                    } else {
+                        ok = false;
+                    }
+                }
+                Surf::Cyl { o: o2, a: a2, r: r2 } if !g.reversed && Line::of(o2, a2).same(main) && r2 > r => on_body = true,
+                Surf::Cyl { o: o2, a: a2, r: r2 } if g.reversed && Line::of(o2, a2).same(main) && r2 > r && rim.is_none() => rim = Some(r2),
+                _ => ok = false,
+            }
+        }
+        // A spoke: from the hub (a flat or the hub's outside, where it starts) out to a rim's
+        // bore. Joined from just inside the hub to just inside the rim: it never reaches the
+        // axis, so no bore is cut again.
+        if let Some(rb) = rim {
+            if !ok {
+                continue;
+            }
+            let ds: Vec<f64> = if f.ax.0.is_finite() && f.ax.1.is_finite() {
+                [f.ax.0, f.ax.1].iter().map(|s| l.t(add(o, mul(a, *s))) - tc).collect()
+            } else {
+                f.verts.iter().map(|p| l.t(*p) - tc).collect()
+            };
+            let side = ds.iter().sum::<f64>().signum();
+            if ds.is_empty() || ds.iter().any(|d| d * side <= 0.0) {
+                continue;
+            }
+            let near = ds.iter().map(|d| d.abs()).fold(f64::INFINITY, f64::min);
+            // (the rim's outside)
+            let Some(ro) = b.faces.iter().filter_map(|g| match g.surf {
+                Surf::Cyl { o: o2, a: a2, r: r2 } if !g.reversed && r2 > rb && Line::of(o2, a2).same(main) => Some(r2),
+                _ => None,
+            }).reduce(f64::min) else { continue };
+            let s0 = near - (0.5f64).min(near / 2.0);
+            let s1 = rb + (0.5f64).min((ro - rb) / 2.0);
+            if (s1 * s1 + r * r).sqrt() >= ro - TOL {
+                continue;
+            }
+            let dir = mul(l.d, side);
+            out.push((add(add(l.f, mul(l.d, tc)), mul(dir, s0)), dir, r, s1 - s0, vec![i]));
+            continue;
+        }
+        let Some((fj, tf)) = free else { continue };
+        if !ok || !on_body {
+            continue;
+        }
+        let pc = add(l.f, mul(l.d, tc));
+        let tm = main.t(pc);
+        // (it starts on the axis: it must fit inside the bores it crosses)
+        if bores.iter().any(|&(t0, t1, rb)| t0 < tm + r && t1 > tm - r && rb <= r + TOL) {
+            continue;
+        }
+        let dir = if tf > tc { l.d } else { mul(l.d, -1.0) };
+        let mut faces = vec![i, fj];
+        if let Some((bj, rm)) = blend {
+            // The round's radius: where it leaves the branch nearest the axis (the crotch,
+            // square to the turned axis), a circle of radius rf touches both:
+            // x^2 = (rm + rf)^2 - (r + rf)^2.
+            if rm <= r + TOL {
+                continue;
+            }
+            // (its measured length along its axis: its corners may lie off the crotch)
+            let x = if f.ax.0.is_finite() && f.ax.1.is_finite() {
+                [f.ax.0, f.ax.1].iter().map(|s| (l.t(add(o, mul(a, *s))) - tc).abs()).fold(f64::INFINITY, f64::min)
+            } else {
+                f.verts.iter().map(|p| (l.t(*p) - tc).abs()).fold(f64::INFINITY, f64::min)
+            };
+            if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                eprintln!("branch face {i} r {r:.4} on r {rm:.4}: rounded joint from {x:.4}, radius {:.4}", (x * x - (rm * rm - r * r)) / (2.0 * (rm - r)));
+            }
+            let rf = (x * x - (rm * rm - r * r)) / (2.0 * (rm - r));
+            if !(rf > 0.01 && rf < r) {
+                continue;
+            }
+            faces.push(bj);
+            // (on the sharp edge the join leaves: beside the branch, on the outside diameter)
+            blends.push(Fillet { r: rf, at: add(add(pc, mul(main.d, r)), mul(dir, rm)), face: bj, concave: true, hole_end: None, g2: false, pass: 0 });
+        }
+        out.push((pc, dir, r, (tf - tc).abs(), faces));
+        branches += 1;
+    }
+    if out.is_empty() {
+        return none();
+    }
+    // (only a branch from the axis crosses the bores; spokes alone leave them be)
+    if branches == 0 {
+        return (out, Vec::new(), blends);
+    }
+    // (a bore open at an end of the part runs on past it)
+    let recut = bores
+        .iter()
+        .map(|&(t0, t1, r)| {
+            let t0 = if (t0 - tlo).abs() < TOL { t0 - 1.0 } else { t0 };
+            let t1 = if (t1 - thi).abs() < TOL { t1 + 1.0 } else { t1 };
+            (add(main.f, mul(main.d, t0)), main.d, r, t1 - t0)
+        })
+        .collect();
+    (out, recut, blends)
+}
+
+fn cross_bosses_on(b: &Brep, d: V3) -> (Vec<(V3, V3, f64, f64, Vec<usize>)>, Vec<Fillet>) {
+    let mut out = Vec::new();
+    let mut blends: Vec<Fillet> = Vec::new();
     for (i, f) in b.faces.iter().enumerate() {
         let Surf::Cyl { o, a, r } = f.surf else { continue };
         if f.reversed || dot(a, d).abs() > 1.0 - ANG || f.sweep < 2.0 * PI - 0.05 {
@@ -3227,9 +6012,29 @@ fn cross_bosses(b: &Brep, d: V3) -> Vec<(V3, V3, f64, f64, Vec<usize>)> {
         let mut ends: Vec<(f64, f64, Option<usize>)> = Vec::new();
         let mut square_base = false;
         let mut ok = true;
+        let mut feet: Vec<(usize, Fillet)> = Vec::new();
         for &j in &f.neighbours {
             let g = &b.faces[j];
             match g.surf {
+                // a rounded foot: a round about the rod's own axis, into a flat face square
+                // to it (the rod stands on that face; the round goes on after)
+                Surf::Torus { c: tc0, a: ta, major, minor } if dot(ta, a).abs() > 1.0 - ANG && line.dist(tc0) < TOL && (major - (r + minor)).abs() < TOL => {
+                    let foot = g.neighbours.iter().filter(|&&k| k != i).find_map(|&k| {
+                        let (po, n) = b.faces[k].plane_normal()?;
+                        (dot(n, a).abs() > 1.0 - ANG).then(|| dot(sub(po, line.f), n) / dot(line.d, n))
+                    });
+                    let Some(tf) = foot else {
+                        ok = false;
+                        break;
+                    };
+                    square_base = true;
+                    if !ends.iter().any(|e| e.1 == 0.0 && e.2.is_none() && (e.0 - tf).abs() < TOL) {
+                        ends.push((tf, 0.0, None));
+                    }
+                    let h = if a[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+                    let side = unit(sub(h, mul(a, dot(h, a))));
+                    feet.push((j, Fillet { r: minor, at: add(add(line.f, mul(line.d, tf)), mul(side, r)), face: j, concave: true, hole_end: None, g2: false, pass: 0 }));
+                }
                 Surf::Plane { .. } => {
                     let (po, n) = g.plane_normal().unwrap();
                     let c = dot(n, a).abs();
@@ -3289,6 +6094,83 @@ fn cross_bosses(b: &Brep, d: V3) -> Vec<(V3, V3, f64, f64, Vec<usize>)> {
                     }
                     ends.push((te, -(bore + s_max) / 2.0, None)); // (negative: an eye, this far from its axis)
                 }
+                // a rounded joint into an eye: a free-form round between the rod and an outside
+                // cylinder square to it, its axis crossing the rod's
+                Surf::Other(_) => {
+                    let eye = g.neighbours.iter().filter(|&&k| k != i).find_map(|&k| match b.faces[k].surf {
+                        Surf::Cyl { o: oe, a: ae, r: re } if !b.faces[k].reversed && dot(ae, a).abs() < ANG && re > r + TOL => Some((oe, ae, re)),
+                        _ => None,
+                    });
+                    let Some((oe, ae, re)) = eye else {
+                        // else a rounded foot on a flat face, square to the rod or sloped
+                        let flat = g.neighbours.iter().filter(|&&k| k != i).find_map(|&k| b.faces[k].plane_normal().filter(|(_, n)| dot(*n, a).abs() > ANG));
+                        let Some((po, n)) = flat else {
+                            ok = false;
+                            break;
+                        };
+                        let Some(rf) = foot_round(&g.mesh, po, n, &line, r) else {
+                            ok = false;
+                            break;
+                        };
+                        let c = dot(n, a).abs();
+                        let tc = dot(sub(po, line.f), n) / dot(line.d, n);
+                        if c > 1.0 - ANG {
+                            square_base = true;
+                            if !ends.iter().any(|e| e.1 == 0.0 && e.2.is_none() && (e.0 - tc).abs() < TOL) {
+                                ends.push((tc, 0.0, None));
+                            }
+                        } else {
+                            ends.push((tc, r * (1.0 - c * c).sqrt() / c, None));
+                        }
+                        // (on the sharp edge: the rod's side line that lies along the face)
+                        let side = unit(cross(a, n));
+                        feet.push((j, Fillet { r: rf, at: add(add(line.f, mul(line.d, tc)), mul(side, r)), face: j, concave: true, hole_end: None, g2: false, pass: 0 }));
+                        continue;
+                    };
+                    let le = Line::of(oe, ae);
+                    let w = cross(a, ae);
+                    if norm(w) < 1e-9 || dot(sub(oe, line.f), unit(w)).abs() > TOL {
+                        ok = false;
+                        break;
+                    }
+                    let n2 = unit(cross(ae, w));
+                    let te = dot(sub(oe, line.f), n2) / dot(a, n2);
+                    let bore = b
+                        .faces
+                        .iter()
+                        .filter_map(|h| match h.surf {
+                            Surf::Cyl { o: ob, a: ab, r: rb } if h.reversed && Line::of(ob, ab).same(&le) => Some(rb),
+                            _ => None,
+                        })
+                        .fold(0.0, f64::max);
+                    let s_max = (re * re - r * r).sqrt();
+                    if bore >= s_max - TOL {
+                        ok = false;
+                        break;
+                    }
+                    // the round's radius: where it leaves the rod, x from the eye's axis, a circle
+                    // of radius rf touches both: x^2 = (re + rf)^2 - (r + rf)^2
+                    let ts: Vec<f64> = if f.ax.0.is_finite() && f.ax.1.is_finite() {
+                        [f.ax.0, f.ax.1].iter().map(|s| line.t(add(o, mul(a, *s)))).collect()
+                    } else {
+                        f.verts.iter().map(|p| line.t(*p)).collect()
+                    };
+                    let Some(near) = ts.iter().copied().min_by(|x, y| (x - te).abs().total_cmp(&(y - te).abs())) else {
+                        ok = false;
+                        break;
+                    };
+                    let x = (near - te).abs();
+                    let rf = (x * x - (re * re - r * r)) / (2.0 * (re - r));
+                    if !(rf > 0.01 && rf < r) {
+                        ok = false;
+                        break;
+                    }
+                    ends.push((te, -(bore + s_max) / 2.0, None));
+                    let side = if near > te { 1.0 } else { -1.0 };
+                    // (on the sharp edge the join leaves: beside the rod, where it meets the eye)
+                    let at = add(add(line.f, mul(line.d, te + side * re)), mul(unit(ae), r));
+                    feet.push((j, Fillet { r: rf, at, face: j, concave: true, hole_end: None, g2: false, pass: 0 }));
+                }
                 _ => {
                     ok = false;
                     break;
@@ -3316,9 +6198,11 @@ fn cross_bosses(b: &Brep, d: V3) -> Vec<(V3, V3, f64, f64, Vec<usize>)> {
         }
         let mut faces = vec![i];
         faces.extend([f0, f1].into_iter().flatten());
+        faces.extend(feet.iter().map(|x| x.0));
+        blends.extend(feet.into_iter().map(|x| x.1));
         out.push((add(line.f, mul(line.d, lo)), line.d, r, hi - lo, faces));
     }
-    out
+    (out, blends)
 }
 
 fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, Vec<usize>), String> {
@@ -3330,6 +6214,7 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
     let mut levels: Vec<f64> = Vec::new();
     let mut walls: Vec<usize> = Vec::new();
     let mut used: Vec<usize> = apart.to_vec();
+    let mut tops: Vec<usize> = Vec::new();
     for (i, f) in b.faces.iter().enumerate() {
         if apart.contains(&i) {
             continue;
@@ -3377,12 +6262,63 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
             // a hole drilled across the plate (into its edge), with its drill point or
             // countersink: the holes take it, as on a block
             Surf::Cyl { .. } | Surf::Cone { .. } if f.reversed => {}
+            // a rounded top across d (a tab's end rounded seen from the side): cut after
+            Surf::Cyl { a, .. } if dot(a, d).abs() < ANG => {
+                tops.push(i);
+                used.push(i);
+            }
             _ => {
                 if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
                     eprintln!("  face {i} stops the plate along {d:?}: {}{} {:?} centre {:?} sweep {:.3} ax {:?} area {:.2} nb {:?}", if f.reversed { "inside " } else { "" }, f.kind(), f.surf, f.centre(), f.sweep, f.ax, f.area, f.neighbours);
                 }
                 return Err(format!("a {} face in a plate", f.kind()));
             }
+        }
+    }
+    // the rounded tops: the layer runs up to each one's top, and what lies over its arc (seen
+    // along its axis) is cut away from the side, through the whole part
+    let mut cuts: Vec<SideCut> = Vec::new();
+    if !tops.is_empty() {
+        let pts: Vec<V3> = b.faces.iter().flat_map(|f| f.verts.iter().copied().chain(f.mesh.iter().map(|(p, _)| *p))).collect();
+        for &i in &tops {
+            let f = &b.faces[i];
+            let Surf::Cyl { o, a, r } = f.surf else { continue };
+            let e = canon_dir(a);
+            let x = cross(d, e);
+            let y = d;
+            let Some(Ent::Arc { s: a0, e: a1, m }) = face_along(b, i, e, x, y) else { return Err("a rounded top that isn't an arc".into()) };
+            let q = |p: V3| [dot(p, x), dot(p, y)];
+            let mut top = f.verts.iter().chain(f.mesh.iter().map(|(p, _)| p)).map(|p| dot(*p, d)).fold(f64::NEG_INFINITY, f64::max);
+            // (and the arc's highest point, when the arc runs over it: a vertex is only at its ends)
+            {
+                let c2 = q(o);
+                let ang = |p: [f64; 2]| (p[1] - c2[1]).atan2(p[0] - c2[0]);
+                let (t0, tm, t1, up) = (ang(a0), ang(m), ang(a1), std::f64::consts::FRAC_PI_2);
+                let ccw = |from: f64, to: f64| (to - from).rem_euclid(2.0 * PI);
+                // going round from a0 the way that passes m before a1
+                let on = if ccw(t0, tm) < ccw(t0, t1) { ccw(t0, up) <= ccw(t0, t1) } else { ccw(t1, up) <= ccw(t1, t0) };
+                if on {
+                    top = top.max(c2[1] + r);
+                }
+            }
+            // (the arc bulges toward the top: its middle above its ends)
+            if !(m[1] > a0[1].max(a1[1]) + TOL) {
+                return Err("a rounded face across a plate that isn't its top".into());
+            }
+            let h = top + 1.0;
+            let ents = vec![Ent::Line(a0, [a0[0], h]), Ent::Line([a0[0], h], [a1[0], h]), Ent::Line([a1[0], h], a1), Ent::Arc { s: a1, e: a0, m }];
+            if pts.iter().any(|p| {
+                let v = q(*p);
+                inside(&ents, v) && !near_outline(&ents, v) && (v[1] - top - 1.0).abs() > 1e-3
+            }) {
+                return Err("a rounded top whose cut would take part of the part".into());
+            }
+            let es: Vec<f64> = pts.iter().map(|p| dot(*p, e)).collect();
+            let (e0, e1) = (es.iter().copied().fold(f64::INFINITY, f64::min) - 1.0, es.iter().copied().fold(f64::NEG_INFINITY, f64::max) + 1.0);
+            if !levels.iter().any(|l| (l - top).abs() < TOL) {
+                levels.push(top);
+            }
+            cuts.push(SideCut { o: mul(e, e0), x, y, len: e1 - e0, ents });
         }
     }
     // a sloped wall starts or ends a layer, flat face there or not (a wall straight up to a
@@ -3407,7 +6343,7 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
         return Err("not a plate".into());
     }
     levels.sort_by(|a, b| a.total_cmp(b));
-    let span = |i: usize| {
+    let span0 = |i: usize| {
         let f = &b.faces[i];
         // a round wall's own length along its axis (its corners may all be at one end)
         if let Surf::Cyl { o, a, .. } | Surf::Cone { o, a, .. } = f.surf {
@@ -3418,6 +6354,48 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
         }
         let ts: Vec<f64> = f.verts.iter().map(|p| dot(*p, d)).collect();
         (ts.iter().copied().fold(f64::INFINITY, f64::min), ts.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+    };
+    // (a round wall runs on across a ring round on its own axis left off for later, a boss's
+    // rounded top edge, to the flat face across d beyond it: where the sharp edge was)
+    let span = |i: usize| {
+        let (mut t0, mut t1) = span0(i);
+        // (and a flat wall runs on across a rounded edge left off for later, a round along
+        // the wall square to d: a flange whose top edges are rounded deeper than its middle)
+        let flat = matches!(b.faces[i].surf, Surf::Plane { n, .. } if dot(n, d).abs() < ANG);
+        let wl = match b.faces[i].surf {
+            Surf::Cyl { o: wo, a: wa, .. } => Some(Line::of(wo, wa)),
+            _ if flat => None,
+            _ => return (t0, t1),
+        };
+        for &j in &b.faces[i].neighbours {
+            if !skip.contains(&j) {
+                continue;
+            }
+            let rounds = match (&wl, &b.faces[j].surf) {
+                (Some(wl), Surf::Torus { c, a, .. }) => Line::of(*c, *a).same(wl),
+                (None, Surf::Cyl { a, .. }) => dot(*a, d).abs() < ANG,
+                _ => false,
+            };
+            if !rounds {
+                continue;
+            }
+            for &k in &b.faces[j].neighbours {
+                if k == i {
+                    continue;
+                }
+                let Some((po, n)) = b.faces[k].plane_normal() else { continue };
+                if dot(n, d).abs() < 1.0 - ANG {
+                    continue;
+                }
+                let lv = dot(po, d);
+                if lv > t1 && lv - t1 < 10.0 {
+                    t1 = lv;
+                } else if lv < t0 && t0 - lv < 10.0 {
+                    t0 = lv;
+                }
+            }
+        }
+        (t0, t1)
     };
     // A bore along d that ends inside another bore across it (between levels, its end in
     // that bore's space) is a hole drilled into it: the holes take it, run on into the space.
@@ -3503,9 +6481,19 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
                     if sv.len() < 2 {
                         sv = pts.iter().map(|p| p[0] * tt[0] + p[1] * tt[1]).collect();
                     }
-                    let (s0, s1) = (sv.iter().copied().fold(f64::INFINITY, f64::min), sv.iter().copied().fold(f64::NEG_INFINITY, f64::max));
                     let at = |s: f64| [n2[0] * hh + tt[0] * s, n2[1] * hh + tt[1] * s];
-                    ents.push(Ent::Line(at(s0), at(s1)));
+                    // (a wall that crosses the layer more than once, a U round a gap between two
+                    // blocks: its edges cross in pairs, the wall between each pair)
+                    sv.sort_by(|x, y| x.total_cmp(y));
+                    sv.dedup_by(|x, y| (*x - *y).abs() < 1e-6);
+                    if sv.len() >= 4 && sv.len() % 2 == 0 {
+                        for pr in sv.chunks(2) {
+                            ents.push(Ent::Line(at(pr[0]), at(pr[1])));
+                        }
+                    } else {
+                        let (s0, s1) = (sv.iter().copied().fold(f64::INFINITY, f64::min), sv.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+                        ents.push(Ent::Line(at(s0), at(s1)));
+                    }
                 }
                 Surf::Cyl { o, r, .. } => {
                     let c = q2(o);
@@ -3552,7 +6540,9 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
                                     true
                                 } else if clipped && span(other) > f.sweep + 0.05 {
                                     false
-                                } else if clipped && f.sweep < PI {
+                                } else if clipped && f.sweep < PI - 0.05 {
+                                    // (a half circle, give or take rounding, goes by the side the
+                                    // face lies on, below: both ways measure alike)
                                     span(other) < span(m)
                                 } else if (dm - dother).abs() > 0.05 {
                                     dother < dm
@@ -3615,9 +6605,31 @@ fn plate_on(b: &Brep, d: V3, skip: &[usize], apart: &[usize]) -> Result<(Stock, 
     if slabs.is_empty() {
         return Err("not a plate".into());
     }
-    used.extend(walls.iter().copied());
+    // (a bore in no layer, shorter than its layer's middle, a countersunk hole's short shank
+    // under its countersink: the holes take it)
+    let in_layer = |i: usize| {
+        let (t0, t1) = span(i);
+        levels.windows(2).any(|l| {
+            let mid = (l[0] + l[1]) / 2.0;
+            t0 < mid && t1 > mid
+        })
+    };
+    used.extend(walls.iter().copied().filter(|&i| !(b.faces[i].reversed && matches!(b.faces[i].surf, Surf::Cyl { .. }) && !in_layer(i))));
     if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
         eprintln!("plate along {:?}: {} layer(s) {:?}", d, slabs.len(), slabs.iter().map(|s| (s.0, s.1, s.2.len(), pieces(&s.2))).collect::<Vec<_>>());
     }
-    Ok((Stock::Plate { d, u, slabs }, used))
+    Ok((Stock::Plate { d, u, slabs, cuts }, used))
+}
+
+/// Where two circles in a plane cross (none, or two points; tangent circles give one twice).
+fn circle_cross(c1: [f64; 2], r1: f64, c2: [f64; 2], r2: f64) -> Vec<[f64; 2]> {
+    let (dx, dy) = (c2[0] - c1[0], c2[1] - c1[1]);
+    let d = dx.hypot(dy);
+    if d < 1e-12 || d > r1 + r2 + 1e-6 || d < (r1 - r2).abs() - 1e-6 {
+        return Vec::new();
+    }
+    let a = (r1 * r1 - r2 * r2 + d * d) / (2.0 * d);
+    let h = (r1 * r1 - a * a).max(0.0).sqrt();
+    let (mx, my) = (c1[0] + a * dx / d, c1[1] + a * dy / d);
+    vec![[mx - h * dy / d, my + h * dx / d], [mx + h * dy / d, my - h * dx / d]]
 }

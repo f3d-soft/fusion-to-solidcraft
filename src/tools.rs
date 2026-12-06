@@ -40,6 +40,12 @@ pub fn run(exe: &Path, args: &[&str], work: &Path, timeout: Duration) -> Out {
         match child.try_wait() {
             Ok(Some(s)) => break Some(s),
             Ok(None) if start.elapsed() > timeout => {
+                // (solidcraft-cli.exe only launches solidcraft.exe, which does the work: the
+                // whole tree is stopped, or a timed-out import keeps running, gigabytes and all)
+                #[cfg(windows)]
+                {
+                    let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).creation_flags(CREATE_NO_WINDOW).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                }
                 let _ = child.kill();
                 let _ = child.wait();
                 break None;

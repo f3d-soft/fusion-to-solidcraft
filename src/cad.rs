@@ -126,6 +126,49 @@ impl Doc {
     }
 }
 
+/// The volume (mm3) of a file's one body as cadmpeg measures it: measured, or where cadmpeg
+/// can't confirm some faces' orientation, its reading by the faces' senses when the reading by
+/// their loops' winding agrees. None for several bodies or no reading.
+/// (and its box, min then max, when cadmpeg measures a tight one)
+pub fn body_volume(step: &Path, timeout: std::time::Duration) -> Option<(f64, Option<[f64; 6]>)> {
+    let step = step.to_path_buf();
+    guarded(timeout, move || {
+        use cadmpeg_measure::{MeasureInput, MeasureOptions, Measurer, Selection, WorkProfile};
+        let doc = load(&step, DecodeDepth::Full)?;
+        let arena = DecodeArena::new();
+        let policy = DecodePolicy { limits: ResourceLimits::desktop() };
+        let ctx = DecodeContext::for_loaded_input(&arena, &policy, doc.input_bytes).map_err(|e| e.to_string())?;
+        let input = MeasureInput { ir: &doc.ir, fidelity: Some(&doc.fidelity), geometry_transferred: doc.report.geometry_transferred() };
+        let measured = Measurer::new(input, MeasureOptions { work: WorkProfile::Desktop, density: None, strictness: Default::default() }).measure(&ctx, &Selection::default());
+        let _ = ctx.finish_session();
+        let report = measured.map_err(|e| format!("{e:?}"))?;
+        let v = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+        let bodies = v["bodies"].as_array().cloned().unwrap_or_default();
+        if bodies.len() != 1 {
+            return Err("not one body".into());
+        }
+        let bb = &bodies[0]["bbox"];
+        let pt = |p: &serde_json::Value| Some([p["x"].as_f64()?, p["y"].as_f64()?, p["z"].as_f64()?]);
+        let bbox = (bb["status"] == "measured" && bb["kind"] == "tight")
+            .then(|| Some({
+                let (a, c) = (pt(&bb["min"])?, pt(&bb["max"])?);
+                [a[0], a[1], a[2], c[0], c[1], c[2]]
+            }))
+            .flatten();
+        let vol = &bodies[0]["volume"];
+        if let Some(x) = vol["value"].as_f64().filter(|_| vol["status"] == "measured") {
+            return Ok((x.abs(), bbox));
+        }
+        let cands = vol["candidates"].as_array().cloned().unwrap_or_default();
+        let get = |r: &str| cands.iter().find(|c| c["reading"] == r).and_then(|c| c["value"].as_f64());
+        match (get("face_sense"), get("loop_winding")) {
+            (Some(a), Some(b)) if (a - b).abs() <= 1e-6 * a.abs().max(1.0) && a.abs() > 0.0 => Ok((a.abs(), bbox)),
+            _ => Err("no agreed reading".into()),
+        }
+    })
+    .ok()
+}
+
 /// Run one cadmpeg job on its own thread (a large stack, as deep models need; a panic
 /// caught and reported), giving up after `timeout` as the separate program's time limit
 /// did. A job past its time is left to finish on its own; its result is dropped.
@@ -156,6 +199,70 @@ pub fn guarded_pub<T: Send + 'static>(timeout: std::time::Duration, f: impl FnOn
 pub fn to_step(src: &Path, out: &Path, timeout: std::time::Duration) -> Result<(), String> {
     let (src, out) = (src.to_path_buf(), out.to_path_buf());
     guarded(timeout, move || load(&src, depth_for(Format::Step))?.write(Format::Step, &out, true))
+}
+
+/// As `to_step`, with every component once and at its own origin: every placement taken
+/// off and each component's further instances left out. For testing the parts of an
+/// assembly as they would be exported one by one, apart from where the assembly puts them.
+pub fn to_step_at_origin(src: &Path, out: &Path, timeout: std::time::Duration) -> Result<(), String> {
+    let (src, out) = (src.to_path_buf(), out.to_path_buf());
+    guarded(timeout, move || {
+        let mut d = load(&src, depth_for(Format::Step))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut drop = std::collections::HashSet::new();
+        for o in d.ir.model.occurrences.iter_mut() {
+            o.transform = None;
+            if !seen.insert(o.prototype.clone()) {
+                drop.insert(o.id.clone());
+            }
+        }
+        d.ir.model.occurrences.retain(|o| !drop.contains(&o.id));
+        for p in d.ir.model.product_definitions.iter_mut() {
+            p.occurrences.retain(|i| !drop.contains(i));
+        }
+        d.write(Format::Step, &out, true)
+    })
+}
+
+/// Each solid body of a STEP written to a STEP of its own in `dir` (solid0.step, ...), in the
+/// file's order, where the file places it. Wire bodies (sketch curves) are left out; a sheet or
+/// mixed body, which SolidCraft would import as a body of its own, refuses.
+pub fn split_solids(step: &Path, dir: &Path, timeout: std::time::Duration) -> Result<Vec<std::path::PathBuf>, String> {
+    use cadmpeg_ir::topology::BodyKind;
+    let (step, dir) = (step.to_path_buf(), dir.to_path_buf());
+    guarded(timeout, move || {
+        let depth = depth_for(Format::Step);
+        let doc = load(&step, depth)?;
+        if doc.ir.geometry.bodies.iter().any(|b| !matches!(b.kind, BodyKind::Solid | BodyKind::Wire)) {
+            return Err("a sheet or mixed body".into());
+        }
+        let solids: Vec<_> = doc.ir.geometry.bodies.iter().filter(|b| matches!(b.kind, BodyKind::Solid)).map(|b| b.id.clone()).collect();
+        drop(doc);
+        if solids.is_empty() {
+            return Err("no solid body".into());
+        }
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for (i, id) in solids.iter().enumerate() {
+            // (read again for each body: a Doc can't be copied)
+            let mut d = load(&step, depth)?;
+            d.ir.geometry.bodies.retain(|b| &b.id == id);
+            // (and the other bodies' regions, shells and faces, which the writer would still
+            // write, as a surface model of their own)
+            d.ir.geometry.regions.retain(|r| &r.body == id);
+            let regions: std::collections::HashSet<_> = d.ir.geometry.regions.iter().map(|r| r.id.clone()).collect();
+            d.ir.geometry.shells.retain(|s| regions.contains(&s.region));
+            let shells: std::collections::HashSet<_> = d.ir.geometry.shells.iter().map(|s| s.id.clone()).collect();
+            d.ir.geometry.faces.retain(|f| shells.contains(&f.shell));
+            for p in d.ir.model.product_definitions.iter_mut() {
+                p.bodies.retain(|b| b == id);
+            }
+            let path = dir.join(format!("solid{i}.step"));
+            d.write(Format::Step, &path, true)?;
+            out.push(path);
+        }
+        Ok(out)
+    })
 }
 
 /// `cadmpeg convert src -o out.cadir.json --full-decode`: the design history too.

@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "f3dconvert"
-version = "1.9.0"
+version = "2.0.5"
 dependencies = [
  "cadmpeg-container",
  "cadmpeg-core",

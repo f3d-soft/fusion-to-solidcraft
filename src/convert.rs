@@ -11,7 +11,7 @@ use crate::{brep, cad, recognise, tools, verify};
 #[derive(Clone, Debug)]
 pub struct Options {
     pub native: bool,
-    pub keep_step: bool,
+    pub save_step: bool,
     pub preview: bool,
     pub timeline: bool,
     pub overwrite: bool,
@@ -21,6 +21,8 @@ pub struct Options {
     pub timeout: Duration,
     /// Edge breaks (chamfers, rounds) up to this size in mm are left off; 0 keeps them.
     pub breaks: f64,
+    /// Each component of an assembly once, at its own origin (see `cad::to_step_at_origin`).
+    pub at_origin: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -35,10 +37,10 @@ pub struct Outcome {
 }
 
 pub fn is_input(p: &Path) -> bool {
-    matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("f3d") | Some("f3z"))
+    matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("f3d") | Some("f3z") | Some("step") | Some("stp"))
 }
 
-/// The .f3d/.f3z files in a folder (and its subfolders, with `recurse`).
+/// The .f3d/.f3z/.step/.stp files in a folder (and its subfolders, with `recurse`).
 pub fn files_in(dir: &Path, recurse: bool, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
@@ -58,6 +60,27 @@ fn read_json(p: &Path) -> Option<Value> {
     serde_json::from_slice(&std::fs::read(p).ok()?).ok()
 }
 
+/// Whether a solidcraft-cli run failed only because a body couldn't be measured (SolidCraft
+/// 0.55 exits 1 then, after doing everything else).
+fn unmeasured_only(r: &tools::Out) -> bool {
+    let errs: Vec<&str> = r.text.lines().filter(|l| l.trim_start().starts_with("error")).collect();
+    !errs.is_empty() && errs.iter().all(|l| l.contains("could not be measured"))
+}
+
+/// Whether SolidCraft opened a STEP: it saved the design, and either the run succeeded or it
+/// only failed to measure some bodies (SolidCraft 0.55 exits 1 then, after saving the design
+/// and writing the other bodies' measurements with the unmeasured ones listed). An unmeasured
+/// body is an open shell, checked against cadmpeg's volume later, not a failed import.
+fn opened(r: &tools::Out, sc: &Path, json: &Path) -> bool {
+    if !sc.exists() {
+        return false;
+    }
+    r.ok || read_json(json).is_some_and(|v| {
+        let m = if v.get("total").is_some() { &v } else { &v["measure"] };
+        m["unmeasured_bodies"].as_array().is_some_and(|u| !u.is_empty()) && m["bodies"].as_array().is_some_and(|b| !b.is_empty())
+    })
+}
+
 /// solidcraft-cli's measurement: total volume and the bodies' joint bounding box.
 fn measure_of(v: &Value) -> Option<(verify::Measure, usize)> {
     let m = if v.get("total").is_some() { v } else { v.get("measure")? };
@@ -65,6 +88,10 @@ fn measure_of(v: &Value) -> Option<(verify::Measure, usize)> {
     let mut bb = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     let bodies = m["bodies"].as_array()?;
     for b in bodies {
+        // (an open body, which an import can hold, is measured without a box)
+        if b["bbox"].is_null() {
+            continue;
+        }
         for i in 0..3 {
             bb[i] = bb[i].min(b["bbox"]["min"][i].as_f64()?);
             bb[i + 3] = bb[i + 3].max(b["bbox"]["max"][i].as_f64()?);
@@ -74,6 +101,19 @@ fn measure_of(v: &Value) -> Option<(verify::Measure, usize)> {
 }
 
 /// Each body's name and measurement.
+/// Each body's centre of mass, by name.
+fn centres_of(v: &Value) -> std::collections::HashMap<String, [f64; 3]> {
+    let m = if v.get("total").is_some() { v } else { &v["measure"] };
+    let mut out = std::collections::HashMap::new();
+    for b in m["bodies"].as_array().into_iter().flatten() {
+        let c = &b["center_of_mass"];
+        if let (Some(n), Some(x), Some(y), Some(z)) = (b["name"].as_str(), c[0].as_f64(), c[1].as_f64(), c[2].as_f64()) {
+            out.insert(n.to_string(), [x, y, z]);
+        }
+    }
+    out
+}
+
 fn bodies_of(v: &Value) -> Vec<(String, verify::Measure)> {
     let m = if v.get("total").is_some() { v } else { &v["measure"] };
     let mut out = Vec::new();
@@ -134,8 +174,10 @@ fn name_f3z_parts(src: &Path, step: &Path) -> usize {
 
 /// Fusion's timeline from cadmpeg's full decode: one line per step with its named
 /// dimensions; and the thread sizes it names, by major diameter.
-fn timeline(cadir: &Path) -> (Vec<String>, Vec<(f64, String)>) {
-    let Some(d) = read_json(cadir) else { return (Vec::new(), Vec::new()) };
+/// (and how the first solid was made: "extrude", "revolve", ...; empty when the timeline
+/// starts with a base feature or one cadmpeg can't name)
+fn timeline(cadir: &Path) -> (Vec<String>, Vec<(f64, String)>, String) {
+    let Some(d) = read_json(cadir) else { return (Vec::new(), Vec::new(), String::new()) };
     let ds = &d["design"];
     let feats: Vec<&Value> = ds["features"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
     let by_id = |id: &str| feats.iter().find(|f| f["id"] == id).copied();
@@ -152,6 +194,7 @@ fn timeline(cadir: &Path) -> (Vec<String>, Vec<(f64, String)>) {
     }
     let mut lines = Vec::new();
     let mut threads = Vec::new();
+    let mut first: Option<String> = None;
     for c in ds["containers"].as_array().into_iter().flatten() {
         for m in c["value"]["members"].as_array().into_iter().flatten() {
             let Some(f) = m["value"].as_str().and_then(by_id) else { continue };
@@ -170,11 +213,167 @@ fn timeline(cadir: &Path) -> (Vec<String>, Vec<(f64, String)>) {
                 }
             }
             let sup = if f["suppressed"]["value"] == true { " (suppressed)" } else { "" };
+            // (the first step that makes a solid; sketches, work planes and the like make none)
+            if first.is_none() && sup.is_empty() && !["sketch", "spatial_sketch", "datum", "joint", "place", ""].contains(&fam) {
+                first = Some(fam.to_string());
+            }
             let ps = params.get(f["id"].as_str().unwrap_or_default()).map(|v| v.join(" ")).unwrap_or_default();
             lines.push(format!("{:<20}{:<14}{}{}{}", f["name"].as_str().unwrap_or("?"), fam, ps, extra, sup).trim_end().to_string());
         }
     }
-    (lines, threads)
+    let first = first.filter(|f| ["extrude", "revolve", "sweep", "loft", "coil", "helical_sweep", "hole", "primitive"].contains(&f.as_str())).unwrap_or_default();
+    (lines, threads, first)
+}
+
+/// A Fusion length parameter written as a number and a unit: its name, its size as
+/// SolidCraft writes it ("0.125 in"), that unit, its size in mm (never negative) and what it
+/// was ("Diameter Dimension of Sketch 3").
+struct FusionParam {
+    name: String,
+    num: String,
+    unit: String,
+    mm: f64,
+    what: String,
+}
+
+fn fusion_params(cadir: &Path) -> Vec<FusionParam> {
+    let Some(d) = read_json(cadir) else { return Vec::new() };
+    let ds = &d["design"];
+    let feats: std::collections::HashMap<&str, &str> = ds["features"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|f| Some((f["id"].as_str()?, f["name"].as_str()?)))
+        .collect();
+    let mut out = Vec::new();
+    for p in ds["parameters"].as_array().into_iter().flatten() {
+        let k = &p["kind"]["value"];
+        if k["length"] != 1 || k["angle"] != 0 || k["mass"] != 0 || k["time"] != 0 {
+            continue;
+        }
+        let Some(text) = p["definition"]["value"]["value"]["text"].as_str() else { continue };
+        let Some(mm) = p["value"]["value"].as_f64().map(f64::abs).filter(|v| *v > 1e-9) else { continue };
+        // just a number and its unit: "0.1875[in]", "-4.441[in]", "12[mm]"
+        let Some((num, unit)) = text.trim().trim_start_matches('-').strip_suffix(']').and_then(|t| t.split_once('[')) else { continue };
+        if !["in", "mm", "cm"].contains(&unit) || num.parse::<f64>().is_err() {
+            continue;
+        }
+        let role = p["source_settings"]["f3d:role"]["value"]["value"].as_str().unwrap_or("");
+        // ("Diameter Dimension-2": the number tells nothing)
+        let role = match role.rsplit_once('-') {
+            Some((r, n)) if n.chars().all(|c| c.is_ascii_digit()) => r,
+            _ => role,
+        };
+        let role = match role {
+            "AlongDistance" => "Distance",
+            "innerThickness" | "outerThickness" => "Thickness",
+            r => r,
+        };
+        let owner = p["owner"]["value"].as_str().and_then(|id| feats.get(id).copied()).unwrap_or("");
+        let what = match (role.is_empty(), owner.is_empty()) {
+            (false, false) => format!("{role} of {owner}"),
+            (false, true) => role.to_string(),
+            (true, false) => owner.to_string(),
+            _ => String::new(),
+        };
+        out.push(FusionParam { name: p["name"].as_str().unwrap_or("?").to_string(), num: num.to_string(), unit: unit.to_string(), mm, what });
+    }
+    out
+}
+
+/// Fusion's own name ("bore"), not one it numbered (d12, d3_1, spatial_sketchd7).
+fn named_by_hand(n: &str) -> bool {
+    let auto = n.strip_prefix("spatial_sketch").unwrap_or(n);
+    let auto = auto.strip_prefix('d').is_some_and(|r| !r.is_empty() && r.split('_').all(|x| !x.is_empty() && x.chars().all(|c| c.is_ascii_digit())));
+    !auto && n.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+/// The converted design's lengths given Fusion's sizes where they are the same: the
+/// parameter's expression as Fusion wrote it ("0.1875 in", or half a diameter, "0.31 in / 2"
+/// for a radius), a comment naming the Fusion dimension, and Fusion's name when it was one
+/// given by hand. In an inch design the other lengths that are a whole ten-thousandth of
+/// an inch are written in inches too. Some(the new design, how many, how many in inches),
+/// or None when nothing changed or the design wouldn't take it.
+fn fusion_sizes(o: &Options, work: &Path, sc: &Path, fps: &[FusionParam]) -> Option<(PathBuf, usize, usize)> {
+    if fps.is_empty() {
+        return None;
+    }
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let t = o.timeout;
+    let list = work.join("params.json");
+    let listed = work.join("params.out.json");
+    std::fs::write(&list, br#"{"commands":[{"command":"parameters.list","params":{}}]}"#).ok()?;
+    if !{ let r = tools::run(&o.sc_cli, &["run", &s(&list), "--in", &s(sc), "--results", "--json-out", &s(&listed), "--quiet"], work, t); r.ok || unmeasured_only(&r) } {
+        return None;
+    }
+    let ours = read_json(&listed)?[0]["parameters"].as_array()?.clone();
+    let names: std::collections::HashSet<String> = ours.iter().filter_map(|p| p["name"].as_str().map(str::to_lowercase)).collect();
+    let inches = fps.iter().filter(|f| f.unit == "in").count() > fps.iter().filter(|f| f.unit != "in").count();
+    let near = |a: f64, b: f64| (a - b).abs() <= 1e-5_f64.max(b * 1e-7);
+    let mut changes = Vec::new();
+    let mut taken: std::collections::HashSet<String> = Default::default();
+    let (mut n, mut n_in) = (0, 0);
+    for p in &ours {
+        let (Some(name), Some(v)) = (p["name"].as_str(), p["value"].as_f64()) else { continue };
+        if p["unit"] != "mm" || v <= 1e-9 || !p["uses"].as_array().is_some_and(|u| u.is_empty()) {
+            continue;
+        }
+        let whole: Vec<&FusionParam> = fps.iter().filter(|f| near(v, f.mm)).collect();
+        let half: Vec<&FusionParam> = fps.iter().filter(|f| f.what.starts_with("Diameter") && near(v, f.mm / 2.0)).collect();
+        let (hits, halved) = if !whole.is_empty() { (whole, false) } else { (half, true) };
+        let mut c = json!({"name": name});
+        if let Some(f) = hits.first() {
+            let mut seen: Vec<&str> = Vec::new();
+            let mut said = Vec::new();
+            for h in &hits {
+                if !seen.contains(&h.name.as_str()) && said.len() < 3 {
+                    seen.push(&h.name);
+                    said.push(if h.what.is_empty() { h.name.clone() } else { format!("{} ({})", h.name, h.what) });
+                }
+            }
+            let more = if hits.len() > said.len() { ", ..." } else { "" };
+            c["comment"] = json!(format!("{} Fusion {}{more}", if halved { "half of" } else { "the size of" }, said.join(", ")));
+            c["expression"] = json!(format!("{} {}{}", f.num, f.unit, if halved { " / 2" } else { "" }));
+            c["unit"] = json!(f.unit);
+            // (one Fusion name given by hand, free here: the dimension takes it)
+            if !halved && seen.len() == 1 && named_by_hand(&f.name) && !names.contains(&f.name.to_lowercase()) && taken.insert(f.name.to_lowercase()) {
+                c["new_name"] = json!(f.name);
+            }
+            n += 1;
+            n_in += (f.unit == "in") as usize;
+        } else if inches {
+            let x = (v / 25.4 * 1e4).round() / 1e4;
+            if x <= 0.0 || !near(v, x * 25.4) {
+                continue;
+            }
+            c["expression"] = json!(format!("{} in", (format!("{x:.4}").trim_end_matches('0').trim_end_matches('.'))));
+            c["unit"] = json!("in");
+            n_in += 1;
+        } else {
+            continue;
+        }
+        changes.push(json!({"command": "parameters.change", "params": c}));
+    }
+    if changes.is_empty() {
+        return None;
+    }
+    // the same design, measured before and after (sizes rounded to Fusion's move by a
+    // hundred-thousandth of a mm at most)
+    let before = work.join("named.before.json");
+    if !{ let r = tools::run(&o.sc_cli, &["eval", "--in", &s(sc), "--json-out", &s(&before), "--quiet"], work, t); r.ok || unmeasured_only(&r) } {
+        return None;
+    }
+    let script = work.join("named.json");
+    let out = work.join("named.sc");
+    let after = work.join("named.after.json");
+    std::fs::write(&script, serde_json::to_vec_pretty(&json!({"commands": changes})).ok()?).ok()?;
+    if !{ let r = tools::run(&o.sc_cli, &["run", &s(&script), "--in", &s(sc), "--save", &s(&out), "--json-out", &s(&after), "--quiet"], work, t); r.ok || unmeasured_only(&r) } || !out.exists() {
+        return None;
+    }
+    let (a, na) = read_json(&before).as_ref().and_then(measure_of)?;
+    let (b, nb) = read_json(&after).as_ref().and_then(measure_of)?;
+    let same = na == nb && (a.volume - b.volume).abs() <= 1e-5 * a.volume.abs().max(1.0) && (0..6).all(|i| (a.bbox[i] - b.bbox[i]).abs() <= 1e-3);
+    same.then_some((out, n, n_in))
 }
 
 fn face_table(o: &Options, step: &Path, work: &Path) -> Result<(PathBuf, PathBuf), String> {
@@ -192,16 +391,281 @@ fn breaks_note(n: usize) -> String {
 
 /// One body: recognise it, build it on its own in SolidCraft and check it against the
 /// original. Ok(the script that builds it, and how many pockets and holes), or why not.
+/// One body's commands added to a design's: every feature's name (and a reference to one by
+/// name) given the body's prefix, and with `rename`, the body called by another name.
+fn push_prefixed(cmds: &mut Vec<Value>, body_cmds: Vec<Value>, prefix: &str, rename: Option<(&str, &str)>) {
+    for mut c in body_cmds {
+        if let Some(n) = c["params"]["name"].as_str().map(String::from) {
+            c["params"]["name"] = json!(format!("{prefix}: {n}"));
+        }
+        // (and a feature's reference to another by name: a coil's sketch)
+        if let Some(n) = c["params"]["sketch"].as_str().map(String::from) {
+            c["params"]["sketch"] = json!(format!("{prefix}: {n}"));
+        }
+        // (and a pattern's features)
+        if let Some(fs) = c["params"]["features"].as_array().cloned() {
+            c["params"]["features"] = json!(fs.iter().map(|v| v.as_str().map(|n| json!(format!("{prefix}: {n}"))).unwrap_or(v.clone())).collect::<Vec<_>>());
+        }
+        if let Some((from, to)) = rename {
+            for key in ["body_name", "body"] {
+                if c["params"][key] == from {
+                    c["params"][key] = json!(to);
+                }
+            }
+            for key in ["targets", "bodies"] {
+                if let Some(a) = c["params"][key].as_array().cloned() {
+                    c["params"][key] = json!(a.iter().map(|v| if v == from { json!(to) } else { v.clone() }).collect::<Vec<_>>());
+                }
+            }
+        }
+        cmds.push(c);
+    }
+}
+
+type Rebuilt = Option<Result<(Vec<Value>, usize, usize, usize), String>>;
+
+/// Each body of a design (dir_prefix + its index) exported to its own STEP where it sits, in
+/// one run; then recognised, built and checked, four at a time.
+fn rebuild_each(o: &Options, work: &Path, dir_prefix: &str, isc: &Path, bodies: &[(String, verify::Measure)], specs: &[(f64, String)]) -> Result<Vec<Rebuilt>, String> {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let exports: Vec<Value> = bodies
+        .iter()
+        .enumerate()
+        .map(|(i, (name, _))| {
+            let dir = work.join(format!("{dir_prefix}{i}"));
+            let _ = std::fs::create_dir_all(&dir);
+            json!({"command": "file.export_step", "params": {"path": s(&dir.join("orig.step")), "bodies": [name]}})
+        })
+        .collect();
+    let ex = work.join(format!("export-{dir_prefix}.json"));
+    std::fs::write(&ex, serde_json::to_vec(&json!({"commands": exports})).unwrap()).map_err(|e| e.to_string())?;
+    let r = tools::run(&o.sc_cli, &["run", &s(&ex), "--in", &s(isc), "--quiet"], work, o.timeout);
+    // (SolidCraft 0.55 exits 1 after the exports when a body (an open shell) can't be measured)
+    let all_out = (0..bodies.len()).all(|i| work.join(format!("{dir_prefix}{i}")).join("orig.step").exists());
+    if !r.ok && !(all_out && unmeasured_only(&r)) {
+        return Err("SolidCraft could not export the bodies one by one".into());
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let results: std::sync::Mutex<Vec<Rebuilt>> = std::sync::Mutex::new(vec![None; bodies.len()]);
+    std::thread::scope(|sc| {
+        for _ in 0..4 {
+            sc.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if i >= bodies.len() {
+                    break;
+                }
+                let dir = work.join(format!("{dir_prefix}{i}"));
+                let bstep = dir.join("orig.step");
+                // the rebuilt body can't take the imported one's name: a removed body keeps it
+                let res = if bstep.exists() { one_body(o, &dir, &bstep, &format!("{} (native)", bodies[i].0), &bodies[i].1, specs) } else { Err("not exported".into()) };
+                results.lock().unwrap()[i] = Some(res);
+            });
+        }
+    });
+    Ok(results.into_inner().unwrap())
+}
+
+/// An assembly rebuilt part by part where each part was drawn: every component once at its own
+/// origin (no placement), rebuilt and checked there, then each body of the design made from its
+/// part's rebuild moved into place (the placement that carries the part's centre of mass onto
+/// the body's). The assembly's angles never reach the recognition or SolidCraft's kernel, and
+/// every copy of a part is built alike. An error (no placements, a body that can't be matched
+/// to its part, a moved body that doesn't land on the original) leaves the bodies to be
+/// rebuilt where they are. Also returns the log lines.
+fn at_origin(o: &Options, work: &Path, src: &Path, bodies: &[(String, verify::Measure)], body_count: usize, specs: &[(f64, String)]) -> Result<(Native, Vec<String>), String> {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let t = o.timeout;
+    let places = crate::view::transforms(src, t)?;
+    let ident = |m: &[[f64; 4]; 3]| (0..3).all(|i| (0..4).all(|j| (m[i][j] - if i == j { 1.0 } else { 0.0 }).abs() < 1e-9));
+    if places.iter().all(ident) {
+        return Err("every part is where it was drawn".into());
+    }
+    let stepo = work.join("origin.step");
+    cad::to_step_at_origin(src, &stepo, t)?;
+    let isco = work.join("origin.sc");
+    let ijo = work.join("origin.measure.json");
+    let r = tools::run(&o.sc_cli, &["run", "--in", &s(&stepo), "--save", &s(&isco), "--json-out", &s(&ijo), "--quiet"], work, t);
+    if !opened(&r, &isco, &ijo) {
+        return Err("SolidCraft could not open the parts at their origins".into());
+    }
+    let mo = read_json(&ijo).ok_or("no measurement of the parts")?;
+    let parts = bodies_of(&mo);
+    let pc = centres_of(&mo);
+    let wc = read_json(&work.join("import.measure.json")).map(|v| centres_of(&v)).unwrap_or_default();
+    let d3 = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    // each body: its part and placement
+    let mut place: Vec<Option<(usize, [[f64; 4]; 3])>> = vec![None; bodies.len()];
+    for (i, (wn, wm)) in bodies.iter().enumerate() {
+        let Some(&cw) = wc.get(wn) else { continue };
+        'parts: for (k, (pn, pm)) in parts.iter().enumerate() {
+            if (pm.volume - wm.volume).abs() > 1e-5 * wm.volume.max(1.0) {
+                continue;
+            }
+            let Some(&cp) = pc.get(pn) else { continue };
+            for m in &places {
+                if d3(crate::view::place(m, cp), cw) < 0.01 {
+                    place[i] = Some((k, *m));
+                    break 'parts;
+                }
+            }
+        }
+    }
+    // (a body matched to no part, an open one, say, stays imported)
+    if place.iter().all(|p| p.is_none()) {
+        return Err("no body matched to a part".into());
+    }
+    let results = rebuild_each(o, work, "o", &isco, &parts, specs)?;
+
+    let mut cmds: Vec<Value> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+    let mut lines: Vec<String> = vec![String::new(); bodies.len()];
+    let mut moved: Vec<(usize, String)> = Vec::new();
+    let mut why: std::collections::BTreeMap<String, usize> = Default::default();
+    let mut prefixes: Vec<String> = Vec::new();
+    // (a body whose part can't be rebuilt where it was drawn is tried where it sits: the
+    // better of the two for each body)
+    let mut retry: Vec<(usize, String)> = Vec::new();
+    for (i, (wn, _)) in bodies.iter().enumerate() {
+        let Some((k, m)) = place[i] else {
+            retry.push((i, "not matched to a part where it was drawn".into()));
+            continue;
+        };
+        match &results[k] {
+            Some(Ok((body_cmds, np, nh, nb))) => {
+                lines[i] = format!("  {wn}: native ({np} pocket(s), {nh} hole(s){})", breaks_note(*nb));
+                removed.push(wn.clone());
+                let mut prefix = wn.clone();
+                let mut n = 2;
+                while prefixes.iter().any(|p| p.eq_ignore_ascii_case(&prefix)) {
+                    prefix = format!("{wn} #{n}");
+                    n += 1;
+                }
+                prefixes.push(prefix.clone());
+                let (from, to) = (format!("{} (native)", parts[k].0), format!("{wn} (native)"));
+                push_prefixed(&mut cmds, body_cmds.clone(), &prefix, Some((&from, &to)));
+                cmds.push(json!({"command": "solid.move", "params": {"bodies": [to.clone()], "matrix": m, "tolerance": 1e-6, "name": format!("{prefix}: placed")}}));
+                moved.push((i, to));
+            }
+            Some(Err(e)) => retry.push((i, e.clone())),
+            None => retry.push((i, "not rebuilt".into())),
+        }
+    }
+    let isc = work.join("import.sc");
+    if !retry.is_empty() {
+        let sub: Vec<(String, verify::Measure)> = retry.iter().map(|(i, _)| (bodies[*i].0.clone(), verify::Measure { volume: bodies[*i].1.volume, bbox: bodies[*i].1.bbox })).collect();
+        let again = rebuild_each(o, work, "w", &isc, &sub, specs)?;
+        for ((i, first), r) in retry.iter().zip(again) {
+            let wn = &bodies[*i].0;
+            match r {
+                Some(Ok((body_cmds, np, nh, nb))) => {
+                    lines[*i] = format!("  {wn}: native ({np} pocket(s), {nh} hole(s){})", breaks_note(nb));
+                    removed.push(wn.clone());
+                    let mut prefix = wn.clone();
+                    let mut n = 2;
+                    while prefixes.iter().any(|p| p.eq_ignore_ascii_case(&prefix)) {
+                        prefix = format!("{wn} #{n}");
+                        n += 1;
+                    }
+                    prefixes.push(prefix.clone());
+                    push_prefixed(&mut cmds, body_cmds, &prefix, None);
+                    moved.push((*i, format!("{wn} (native)")));
+                }
+                _ => {
+                    lines[*i] = format!("  {wn}: imported ({first})");
+                    let key = if first.starts_with("check failed") { "rebuild didn't match".to_string() } else { first.split(" (").next().unwrap_or(first).to_string() };
+                    *why.entry(key).or_default() += 1;
+                }
+            }
+        }
+    }
+    let lines: Vec<String> = lines.into_iter().filter(|l| !l.is_empty()).collect();
+    if moved.is_empty() {
+        let top = why.iter().max_by_key(|(_, n)| **n).map(|(k, _)| k.clone()).unwrap_or_default();
+        return Err(format!("none of the parts could be rebuilt (mostly: {top})"));
+    }
+    cmds.insert(0, json!({"command": "solid.remove", "params": {"bodies": removed, "name": "Imported bodies rebuilt natively"}}));
+    let script_p = work.join("final-origin.json");
+    std::fs::write(&script_p, serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
+    let sc = work.join("native.sc");
+    let fj = work.join("final.measure.json");
+    let r = tools::run(&o.sc_cli, &["run", &s(&script_p), "--in", &s(&isc), "--save", &s(&sc), "--json-out", &s(&fj), "--quiet"], work, t);
+    if !(r.ok || unmeasured_only(&r)) || !sc.exists() {
+        let last = r.text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
+        return Err(format!("the moved parts could not be put into the design: {}", last.chars().take(200).collect::<String>()));
+    }
+    let fm = read_json(&fj).ok_or("no measurement of the finished design")?;
+    let (_, n) = measure_of(&fm).ok_or("no measurement of the finished design")?;
+    if n != body_count {
+        return Err(format!("the finished design has {n} bodies, not {body_count}"));
+    }
+    // each moved body where the original was: its centre of mass and box
+    let fb: std::collections::HashMap<String, verify::Measure> = bodies_of(&fm).into_iter().collect();
+    let fc = centres_of(&fm);
+    for (i, name) in &moved {
+        let (Some(m), Some(c)) = (fb.get(name), fc.get(name)) else {
+            return Err(format!("{name} isn't in the finished design"));
+        };
+        let w = &bodies[*i].1;
+        let off_box = (0..6).map(|j| (m.bbox[j] - w.bbox[j]).abs()).fold(0.0, f64::max);
+        let off_c = wc.get(&bodies[*i].0).map(|cw| d3(*c, *cw)).unwrap_or(f64::INFINITY);
+        // (the box tells a part placed wrong; the centre only roughly, as a rebuild that leaves
+        // a modelled thread or an edge break off has its centre a little elsewhere)
+        if off_box > 0.5 || off_c > 2.0 {
+            return Err(format!("{name} moved into place misses the original by {off_box:.3} mm (box), {off_c:.3} mm (centre)"));
+        }
+    }
+    let others: Vec<String> = why.iter().map(|(k, n)| format!("{n}: {k}")).collect();
+    Ok((Native { sc, rebuilt: moved.len(), total: bodies.len(), summary: others.join("; ") }, lines))
+}
+
 fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::Measure, specs: &[(f64, String)]) -> Result<(Vec<Value>, usize, usize, usize), String> {
     let (cadir, tsv) = face_table(o, step, work)?;
-    let _ = std::fs::write(work.join("orig.bbox.json"), serde_json::to_vec(&json!(orig_m.bbox)).unwrap());
     let orig = brep::load(&cadir, &tsv)?;
+    // (a body nothing could measure gets its box from its faces' boxes)
+    let boxed;
+    let orig_m = if orig_m.bbox.iter().any(|v| !v.is_finite()) {
+        // (a face cadmpeg can't box, a dense spline, is boxed by the points its mesher put on it)
+        let samples = read_json(&tsv.with_extension("samples.json"));
+        let mut bb = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+        for f in &orig.faces {
+            let mut fb = f.bbox;
+            if fb.iter().any(|v| !v.is_finite()) {
+                let pts = samples.as_ref().and_then(|s| s[&f.id]["points"].as_array().cloned()).unwrap_or_default();
+                if pts.is_empty() {
+                    return Err("a face with no box, in a body nothing could measure".into());
+                }
+                fb = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+                for p in &pts {
+                    for k in 0..3 {
+                        let v = p[k].as_f64().unwrap_or(f64::NAN);
+                        fb[k] = fb[k].min(v);
+                        fb[k + 3] = fb[k + 3].max(v);
+                    }
+                }
+            }
+            for k in 0..3 {
+                bb[k] = bb[k].min(fb[k]);
+                bb[k + 3] = bb[k + 3].max(fb[k + 3]);
+            }
+        }
+        if bb.iter().any(|v| !v.is_finite()) {
+            return Err("no box for a body nothing could measure".into());
+        }
+        boxed = verify::Measure { volume: orig_m.volume, bbox: bb };
+        &boxed
+    } else {
+        orig_m
+    };
+    let _ = std::fs::write(work.join("orig.bbox.json"), serde_json::to_vec(&json!(orig_m.bbox)).unwrap());
     let plan = recognise::plan(&orig, orig_m.bbox, specs, o.breaks)?;
     // Fully constrained sketches first; a body SolidCraft can't build that way, or whose
     // rebuild that way doesn't match, the plain way (a box, cylinder cuts, bare sketches).
     let mut first_err = String::new();
     let mut built: Option<Value> = None;
-    for constrained in [true, false] {
+    // (constrained sketches dimensioned as a drawing would be; failing that, by Auto Constrain
+    // alone; failing that, the plain way)
+    for (constrained, drawing) in [(true, true), (true, false), (false, false)] {
+        recognise::DRAWING_DIMS.with(|d| d.set(drawing));
         let script = recognise::script_with(&plan, body, constrained);
         match build_check(o, work, &orig, orig_m, &plan, &script) {
             Ok(()) => {
@@ -211,7 +675,12 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
             Err(e) => {
                 if constrained {
                     let _ = std::fs::write(work.join("native.constrained-failed.txt"), e.as_bytes());
-                    first_err = e;
+                    // (for the command line's log: which bodies lose their dimensions, and why)
+                    let how = if drawing { "drawing-style" } else { "Auto Constrain" };
+                    eprintln!("  {how} constrained build of {body} failed: {}", e.lines().next().unwrap_or("").chars().take(300).collect::<String>());
+                    if first_err.is_empty() {
+                        first_err = e;
+                    }
                 } else {
                     // (the plain way's reason, which says what the recognition got wrong, unless
                     // only the constrained one could be built at all)
@@ -246,7 +715,7 @@ fn build_check(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::Mea
     let (ncadir, ntsv) = face_table(o, &nstep, work).map_err(|_| "could not read the rebuild back".to_string())?;
     let nb = brep::load(&ncadir, &ntsv)?;
     let skip: Vec<usize> = plan.thread_faces.iter().chain(plan.ignored_faces.iter()).copied().collect();
-    verify::compare(orig, &skip, orig_m, &nb, &nm, plan.thread_volume, &plan.thread_radii, plan.break_volume, plan.break_size).map_err(|e| format!("check failed: {e}"))
+    verify::compare(orig, &skip, &plan.ignored_faces, orig_m, &nb, &nm, plan.thread_volume, &plan.thread_radii, plan.break_volume + recognise::g2_volume(orig, plan), plan.break_size).map_err(|e| format!("check failed: {e}"))
 }
 
 pub struct Native {
@@ -256,61 +725,165 @@ pub struct Native {
     pub summary: String,
 }
 
+/// Save one body's checked rebuild as a design of its own.
+fn save_lone(o: &Options, work: &Path, cmds: Vec<Value>, np: usize, nh: usize, nb: usize, log: &dyn Fn(String)) -> Result<Native, String> {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    log(format!("  native: {np} pocket(s), {nh} hole(s){}", breaks_note(nb)));
+    let script_p = work.join("final.json");
+    std::fs::write(&script_p, serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
+    let sc = work.join("native.sc");
+    let r = tools::run(&o.sc_cli, &["run", &s(&script_p), "--save", &s(&sc), "--quiet"], work, o.timeout);
+    if !r.ok || !sc.exists() {
+        return Err("SolidCraft could not save the rebuild".into());
+    }
+    Ok(Native { sc, rebuilt: 1, total: 1, summary: String::new() })
+}
+
+/// The one product name a STEP gives its part (SolidCraft names imported bodies by it: the
+/// first after it, the rest "<name> (2)", ...). None for an assembly of several parts.
+fn part_name(step: &Path) -> Option<String> {
+    let bytes = std::fs::read(step).ok()?;
+    let text: String = bytes.iter().map(|&b| b as char).collect(); // latin-1
+    let mut names: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let Some(rest) = line.split_once("= PRODUCT('").map(|(_, r)| r) else { continue };
+        let Some((n, _)) = rest.split_once("',") else { continue };
+        if !n.starts_with("f3d:") && !names.iter().any(|x| x == n) {
+            names.push(n.to_string());
+        }
+    }
+    (names.len() == 1 && !names[0].is_empty()).then(|| names.remove(0))
+}
+
+/// Rebuild a part (one product, one or more solid bodies) from cadmpeg's reading alone,
+/// without SolidCraft's import: each body written to a STEP of its own by cadmpeg, measured by
+/// cadmpeg, rebuilt and checked, then the design built from the rebuilds. A body cadmpeg can't
+/// measure (a modelled thread's dense spline faces) is checked by its faces and size alone.
+/// Err when any body can't be rebuilt: then the import's way is taken.
+/// (Ok also gives the volume, when every body's is known)
+/// The reason rebuild_solids gives when `need_volume` is set and cadmpeg can't measure a body.
+const UNMEASURED: &str = "cadmpeg can't measure a body; SolidCraft's import measures it";
+
+fn rebuild_solids(o: &Options, work: &Path, step: &Path, specs: &[(f64, String)], first: &str, need_volume: bool, log: &dyn Fn(String)) -> Result<(Native, Option<f64>), String> {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let t = o.timeout;
+    let pn = part_name(step).ok_or("not one part")?;
+    let solids = cad::split_solids(step, &work.join("solids"), t)?;
+    let n = solids.len();
+    let measures: Vec<verify::Measure> = solids
+        .iter()
+        .map(|path| match cad::body_volume(path, t) {
+            Some((v, bb)) => verify::Measure { volume: v, bbox: bb.unwrap_or([f64::NAN; 6]) },
+            None => verify::Measure { volume: f64::NAN, bbox: [f64::NAN; 6] },
+        })
+        .collect();
+    // (a body checked without its volume is checked less well: SolidCraft's import, which
+    // measures it, comes first, and the faces-only check is for when the import fails)
+    if need_volume && measures.iter().any(|m| m.volume.is_nan()) {
+        return Err(UNMEASURED.into());
+    }
+    let mut all: Vec<Value> = Vec::new();
+    let mut volume = Some(0.0);
+    let mut lines = Vec::new();
+    let mut last = (0, 0, 0);
+    for (i, (path, m)) in solids.iter().zip(measures).enumerate() {
+        let name = if i == 0 { pn.clone() } else { format!("{pn} ({})", i + 1) };
+        volume = volume.zip((!m.volume.is_nan()).then_some(m.volume)).map(|(a, b)| a + b);
+        let dir = work.join(format!("s{i}"));
+        let _ = std::fs::create_dir_all(&dir);
+        // (Fusion's timeline guides a design of one body only)
+        recognise::FUSION_FIRST.with(|g| *g.borrow_mut() = if n == 1 { first.to_string() } else { String::new() });
+        let r = one_body(o, &dir, path, &name, &m, specs);
+        recognise::FUSION_FIRST.with(|g| g.borrow_mut().clear());
+        let (cmds, np, nh, nb) = r.map_err(|e| format!("{name}: {e}"))?;
+        let unchecked = if m.volume.is_nan() { ", volume not checked: nothing could measure the original" } else { "" };
+        lines.push(format!("  {name}: native ({np} pocket(s), {nh} hole(s){}){unchecked}", breaks_note(nb)));
+        last = (np, nh, nb);
+        if n == 1 {
+            all = cmds;
+        } else {
+            push_prefixed(&mut all, cmds, &name, None);
+        }
+    }
+    if n == 1 {
+        if lines[0].contains("volume not checked") {
+            log("  volume not checked: nothing could measure the original".into());
+        }
+        return save_lone(o, work, all, last.0, last.1, last.2, log).map(|x| (x, volume));
+    }
+    for l in lines {
+        log(l);
+    }
+    let script_p = work.join("final.json");
+    std::fs::write(&script_p, serde_json::to_vec_pretty(&json!({"commands": all})).unwrap()).map_err(|e| e.to_string())?;
+    let sc = work.join("native.sc");
+    let fj = work.join("final.measure.json");
+    let r = tools::run(&o.sc_cli, &["run", &s(&script_p), "--save", &s(&sc), "--json-out", &s(&fj), "--quiet"], work, t);
+    if !r.ok || !sc.exists() {
+        return Err("SolidCraft could not build the rebuilt bodies together".into());
+    }
+    let (_, k) = read_json(&fj).as_ref().and_then(measure_of).ok_or("no measurement of the finished design")?;
+    if k != n {
+        return Err(format!("the finished design has {k} bodies, not {n}"));
+    }
+    Ok((Native { sc, rebuilt: n, total: n, summary: String::new() }, volume))
+}
+
 /// Rebuild every body that can be. The design keeps the import's bodies that can't.
-fn native(o: &Options, work: &Path, step: &Path, isc: &Path, bodies: &[(String, verify::Measure)], body_count: usize, specs: &[(f64, String)], log: &dyn Fn(String)) -> Result<Native, String> {
+fn native(o: &Options, work: &Path, src: &Path, step: &Path, isc: &Path, bodies: &[(String, verify::Measure)], body_count: usize, specs: &[(f64, String)], log: &dyn Fn(String)) -> Result<Native, String> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let t = o.timeout;
     if bodies.len() == 1 && body_count == 1 {
         let dir = work.join("b0");
         let _ = std::fs::create_dir_all(&dir);
-        let (cmds, np, nh, nb) = one_body(o, &dir, step, &bodies[0].0, &bodies[0].1, specs)?;
-        log(format!("  native: {np} pocket(s), {nh} hole(s){}", breaks_note(nb)));
-        let script_p = work.join("final.json");
-        std::fs::write(&script_p, serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
-        let sc = work.join("native.sc");
-        let r = tools::run(&o.sc_cli, &["run", &s(&script_p), "--save", &s(&sc), "--quiet"], work, t);
-        if !r.ok || !sc.exists() {
-            return Err("SolidCraft could not save the rebuild".into());
-        }
-        return Ok(Native { sc, rebuilt: 1, total: 1, summary: String::new() });
-    }
-
-    // Each body to its own STEP, where it sits in the design, in one run.
-    let exports: Vec<Value> = bodies
-        .iter()
-        .enumerate()
-        .map(|(i, (name, _))| {
-            let dir = work.join(format!("b{i}"));
-            let _ = std::fs::create_dir_all(&dir);
-            json!({"command": "file.export_step", "params": {"path": s(&dir.join("orig.step")), "bodies": [name]}})
-        })
-        .collect();
-    let ex = work.join("export.json");
-    std::fs::write(&ex, serde_json::to_vec(&json!({"commands": exports})).unwrap()).map_err(|e| e.to_string())?;
-    let r = tools::run(&o.sc_cli, &["run", &s(&ex), "--in", &s(isc), "--quiet"], work, t);
-    if !r.ok {
-        return Err("SolidCraft could not export the bodies one by one".into());
-    }
-
-    // Recognise, build and check them, four at a time.
-    let next = std::sync::atomic::AtomicUsize::new(0);
-    let results: std::sync::Mutex<Vec<Option<Result<(Vec<Value>, usize, usize, usize), String>>>> = std::sync::Mutex::new(vec![None; bodies.len()]);
-    std::thread::scope(|sc| {
-        for _ in 0..4 {
-            sc.spawn(|| loop {
-                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                if i >= bodies.len() {
-                    break;
+        // (a body placed in its design, its faces in their own frame: when the rebuild lands
+        // elsewhere, the body as SolidCraft has it, exported where it sits, is tried instead)
+        let (cmds, np, nh, nb) = match one_body(o, &dir, step, &bodies[0].0, &bodies[0].1, specs) {
+            Err(e) if e.contains("size differs") => {
+                let placed = dir.join("placed.step");
+                let ex = work.join("export-placed.json");
+                std::fs::write(&ex, serde_json::to_vec(&json!({"commands": [{"command": "file.export_step", "params": {"path": s(&placed), "bodies": [bodies[0].0.clone()]}}]})).unwrap()).map_err(|e| e.to_string())?;
+                let r = tools::run(&o.sc_cli, &["run", &s(&ex), "--in", &s(isc), "--quiet"], work, t);
+                if !(r.ok || unmeasured_only(&r)) || !placed.exists() {
+                    return Err(e);
                 }
-                let dir = work.join(format!("b{i}"));
-                let bstep = dir.join("orig.step");
-                // the rebuilt body can't take the imported one's name: a removed body keeps it
-                let res = if bstep.exists() { one_body(o, &dir, &bstep, &format!("{} (native)", bodies[i].0), &bodies[i].1, specs) } else { Err("not exported".into()) };
-                results.lock().unwrap()[i] = Some(res);
-            });
+                let pdir = work.join("b0p");
+                let _ = std::fs::create_dir_all(&pdir);
+                match one_body(o, &pdir, &placed, &bodies[0].0, &bodies[0].1, specs) {
+                    Ok(x) => x,
+                    // (SolidCraft may write a face of the placed body as a spline, a dome's
+                    // spindle torus: then the rebuild where it was drawn, moved into place)
+                    Err(_) => match at_origin(o, work, src, bodies, body_count, specs) {
+                        Ok((n, lines)) => {
+                            for l in lines {
+                                log(l);
+                            }
+                            return Ok(n);
+                        }
+                        Err(_) => return Err(e),
+                    },
+                }
+            }
+            r => r?,
+        };
+        return save_lone(o, work, cmds, np, nh, nb, log);
+    }
+
+    // An assembly: each part rebuilt once where it was drawn, then moved into place.
+    match at_origin(o, work, src, bodies, body_count, specs) {
+        Ok((n, lines)) => {
+            for l in lines {
+                log(l);
+            }
+            return Ok(n);
         }
-    });
-    let results = results.into_inner().unwrap();
+        Err(e) => {
+            if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                eprintln!("parts at their origins: {e}");
+            }
+        }
+    }
+    let results = rebuild_each(o, work, "b", isc, bodies, specs)?;
 
     // The import, with each rebuilt body in place of its imported one.
     let mut cmds: Vec<Value> = Vec::new();
@@ -333,12 +906,7 @@ fn native(o: &Options, work: &Path, step: &Path, isc: &Path, bodies: &[(String, 
                     k += 1;
                 }
                 prefixes.push(prefix.clone());
-                for mut c in body_cmds {
-                    if let Some(n) = c["params"]["name"].as_str().map(String::from) {
-                        c["params"]["name"] = json!(format!("{prefix}: {n}"));
-                    }
-                    cmds.push(c);
-                }
+                push_prefixed(&mut cmds, body_cmds, &prefix, None);
             }
             Some(Err(e)) => {
                 log(format!("  {name}: imported ({e})"));
@@ -359,7 +927,7 @@ fn native(o: &Options, work: &Path, step: &Path, isc: &Path, bodies: &[(String, 
     let sc = work.join("native.sc");
     let fj = work.join("final.measure.json");
     let r = tools::run(&o.sc_cli, &["run", &s(&script_p), "--in", &s(isc), "--save", &s(&sc), "--json-out", &s(&fj), "--quiet"], work, t);
-    if !r.ok || !sc.exists() {
+    if !(r.ok || unmeasured_only(&r)) || !sc.exists() {
         let last = r.text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
         return Err(format!("the rebuilt bodies could not be put into the design: {}", last.chars().take(200).collect::<String>()));
     }
@@ -405,7 +973,8 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
 
     // 1. STEP
     let step = work.join(format!("{name}.step"));
-    if let Err(why) = cad::to_step(src, &step, t).and_then(|_| if step.exists() { Ok(()) } else { Err("no STEP written".into()) }) {
+    let to_step = if o.at_origin { cad::to_step_at_origin } else { cad::to_step };
+    if let Err(why) = to_step(src, &step, t).and_then(|_| if step.exists() { Ok(()) } else { Err("no STEP written".into()) }) {
         out.note = format!("cadmpeg could not read it: {why}");
         let _ = std::fs::remove_dir_all(&work);
         return done(out);
@@ -418,18 +987,65 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
     }
 
     // 2. Fusion's timeline and thread sizes
-    let (tl, specs) = if o.timeline || o.native {
+    let (tl, specs, fps, first) = if o.timeline || o.native {
         let cadir = work.join("full.cadir.json");
-        if cad::to_cadir_full(src, &cadir, t).is_ok() { timeline(&cadir) } else { (Vec::new(), Vec::new()) }
+        if cad::to_cadir_full(src, &cadir, t).is_ok() {
+            let (tl, specs, first) = timeline(&cadir);
+            (tl, specs, fusion_params(&cadir), first)
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), String::new())
+        }
     } else {
-        (Vec::new(), Vec::new())
+        (Vec::new(), Vec::new(), Vec::new(), String::new())
     };
 
-    // 3. The import (always made: it is the fallback)
+    // 3. A part is rebuilt first, from cadmpeg's reading and measurement: a part that rebuilds
+    // never waits for SolidCraft to import faces the rebuild leaves out (a modelled thread's
+    // dense spline faces stall SolidCraft 0.55's import for half an hour). Anything that fails
+    // here goes the old way, from SolidCraft's import.
+    let mut unmeasured = false;
+    let first_try: Option<(Native, Option<f64>)> = if o.native {
+        match rebuild_solids(o, &work, &step, &specs, &first, true, log) {
+            Ok(x) => Some(x),
+            Err(e) if e == UNMEASURED => {
+                unmeasured = true;
+                log(format!("  rebuilt before the import: not yet ({e}); importing"));
+                None
+            }
+            Err(e) => {
+                log(format!("  rebuilt before the import: no ({}); importing", e.lines().next().unwrap_or("").chars().take(200).collect::<String>()));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let mut chosen;
+    out.result = "imported".into();
+    let made: Option<Result<Native, String>> = if let Some((n, vol)) = first_try {
+        out.volume = vol;
+        chosen = n.sc.clone();
+        Some(Ok(n))
+    } else {
+    // 4. The import (the fallback)
     let isc = work.join("import.sc");
     let ij = work.join("import.measure.json");
-    let r = tools::run(&o.sc_cli, &["run", "--in", &s(&step), "--save", &s(&isc), "--json-out", &s(&ij), "--quiet"], &work, t);
-    if !r.ok || !isc.exists() {
+    // (a part that rebuilds but that cadmpeg can't measure waits a minute at most for the
+    // import's measurement; then it is checked by its faces and size alone)
+    let it = if unmeasured { t.min(std::time::Duration::from_secs(60)) } else { t };
+    let r = tools::run(&o.sc_cli, &["run", "--in", &s(&step), "--save", &s(&isc), "--json-out", &s(&ij), "--quiet"], &work, it);
+    let faces_only = if unmeasured && !opened(&r, &isc, &ij) {
+        log("  SolidCraft's import failed: rebuilt and checked by its faces and size".into());
+        rebuild_solids(o, &work, &step, &specs, &first, false, log).map_err(|e| log(format!("  rebuilt without the import: no ({})", e.lines().next().unwrap_or("")))).ok()
+    } else {
+        None
+    };
+    if let Some((n, vol)) = faces_only {
+        out.volume = vol;
+        chosen = n.sc.clone();
+        Some(Ok(n))
+    } else {
+    if !opened(&r, &isc, &ij) {
         let last = r.text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
         out.note = format!("SolidCraft could not open the STEP: {last}");
         // an assembly of linked designs holds none of their bodies
@@ -448,23 +1064,59 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
         let _ = std::fs::remove_dir_all(&work);
         return done(out);
     }
+    // (a body SolidCraft opens as an open shell, as when it leaves out a free-form face it
+    // can't read, has no volume: one body's comes from cadmpeg, the rebuild checked against it)
+    if let Some(mut v) = read_json(&ij) {
+        let m = if v.get("total").is_some() { &mut v } else { &mut v["measure"] };
+        let open = m["bodies"].as_array().is_some_and(|bs| bs.len() == 1 && bs[0]["volume_mm3"].is_null());
+        if open {
+            if let Some((vol, bb)) = cad::body_volume(&step, t) {
+                m["bodies"][0]["volume_mm3"] = json!(vol);
+                if let (true, Some(bb)) = (m["bodies"][0]["bbox"].is_null(), bb) {
+                    m["bodies"][0]["bbox"] = json!({"min": [bb[0], bb[1], bb[2]], "max": [bb[3], bb[4], bb[5]]});
+                }
+                m["total"]["volume_mm3"] = json!(vol);
+                let _ = std::fs::write(&ij, serde_json::to_vec_pretty(&v).unwrap_or_default());
+                log(format!("  SolidCraft opens it with an open shell: cadmpeg's volume ({vol:.3} mm3) used to check the rebuild"));
+            }
+        }
+    }
     let im = read_json(&ij).as_ref().and_then(measure_of);
     if let Some((m, _)) = &im {
         out.volume = Some(m.volume);
     }
 
-    // 4. Native rebuild
-    let mut chosen = isc.clone();
-    out.result = "imported".into();
+    // 5. Native rebuild from the import
+    chosen = isc.clone();
     if o.native {
         let bodies = read_json(&ij).map(|v| bodies_of(&v)).unwrap_or_default();
         if bodies.is_empty() {
             out.note = "no measurement of the import".into();
+            None
         } else {
             let count = im.as_ref().map(|(_, n)| *n).unwrap_or(bodies.len());
-            match native(o, &work, &step, &isc, &bodies, count, &specs, log) {
+            // (Fusion's timeline guides a design of one body; an assembly's steps are its parts')
+            let guide = if bodies.len() == 1 && count == 1 { first.clone() } else { String::new() };
+            recognise::FUSION_FIRST.with(|g| *g.borrow_mut() = guide);
+            let made = native(o, &work, src, &step, &isc, &bodies, count, &specs, log);
+            recognise::FUSION_FIRST.with(|g| g.borrow_mut().clear());
+            Some(made)
+        }
+    } else {
+        out.note = "imported (native rebuild off)".into();
+        None
+    }
+    }
+    };
+    if let Some(made) = made {
+            match made {
                 Ok(n) => {
                     chosen = n.sc;
+                    if let Some((named, k, k_in)) = fusion_sizes(o, &work, &chosen, &fps) {
+                        chosen = named;
+                        let inch = if k_in > 0 { format!("; {k_in} length(s) in inches") } else { String::new() };
+                        log(format!("  {k} size(s) given as Fusion gave them{inch}"));
+                    }
                     if n.rebuilt == n.total {
                         out.result = "native".into();
                         out.note = if n.total == 1 {
@@ -479,9 +1131,6 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
                 }
                 Err(e) => out.note = e,
             }
-        }
-    } else {
-        out.note = "imported (native rebuild off)".into();
     }
 
     if let Err(e) = std::fs::copy(&chosen, &dest) {
@@ -490,8 +1139,18 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
         let _ = std::fs::remove_dir_all(&work);
         return done(out);
     }
-    if o.keep_step {
-        let _ = std::fs::copy(&step, dest_dir.join(format!("{name}.step")));
+    if o.save_step {
+        // the STEP of what was written (for CAM programs, which read STEP): SolidCraft's export
+        // of the .sc, else the original's as cadmpeg read it
+        let stp = dest_dir.join(format!("{name}.step"));
+        // (never over the STEP that was converted: it stays as it was)
+        let same = std::fs::canonicalize(&stp).ok().zip(std::fs::canonicalize(src).ok()).map(|(a, b)| a == b).unwrap_or(false);
+        if !same {
+            let r = tools::run(&o.sc_cli, &["run", "--in", &s(&dest), "--out", &s(&stp), "--quiet"], &work, t);
+            if !(r.ok || unmeasured_only(&r)) || !stp.exists() {
+                let _ = std::fs::copy(&step, &stp);
+            }
+        }
     }
     if o.timeline && !tl.is_empty() {
         let text = format!(
