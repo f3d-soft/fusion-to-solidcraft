@@ -11,6 +11,12 @@ $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 $app = Join-Path $here ".."
 
+# Paths to the package cache and the source folder are written into the binary (panic messages);
+# remap them so the installer carries no user name or local folder.
+$cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE ".cargo" }
+$src = (Resolve-Path $app).Path
+$env:RUSTFLAGS = "--remap-path-prefix=$cargoHome=cargo --remap-path-prefix=$src=f3d2sc"
+
 Push-Location $app
 try {
     npx --yes "@tauri-apps/cli@2.12.4" build --bundles nsis
