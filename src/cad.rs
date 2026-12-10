@@ -198,7 +198,49 @@ pub fn guarded_pub<T: Send + 'static>(timeout: std::time::Duration, f: impl FnOn
 /// `cadmpeg convert src -o out.step --reject-empty`
 pub fn to_step(src: &Path, out: &Path, timeout: std::time::Duration) -> Result<(), String> {
     let (src, out) = (src.to_path_buf(), out.to_path_buf());
-    guarded(timeout, move || load(&src, depth_for(Format::Step))?.write(Format::Step, &out, true))
+    guarded(timeout, move || {
+        let mut d = load(&src, depth_for(Format::Step))?;
+        d.drop_hidden();
+        d.write(Format::Step, &out, true)
+    })
+}
+
+/// How many hidden solid bodies the last `drop_hidden` left out (for the log; the reading
+/// runs on a worker thread of its own).
+pub fn hidden_left_out() -> usize {
+    HIDDEN.load(std::sync::atomic::Ordering::Relaxed)
+}
+static HIDDEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Doc {
+    /// Leave out the bodies the source file hides (`visible: false`): a Fusion design's stored
+    /// frame (an earlier state kept with its history, a second copy of the part at another
+    /// place and scale) and hidden construction bodies, which the STEP would otherwise carry
+    /// beside the part. Their regions, shells and faces go with them, and a product left with
+    /// no bodies that no occurrence uses. Nothing is left out when no shown body would remain.
+    pub fn drop_hidden(&mut self) {
+        use cadmpeg_ir::topology::BodyKind;
+        use std::collections::HashSet;
+        let hidden: HashSet<_> = self.ir.geometry.bodies.iter().filter(|b| b.visible == Some(false)).map(|b| b.id.clone()).collect();
+        let shown = self.ir.geometry.bodies.iter().filter(|b| b.visible != Some(false) && b.kind == BodyKind::Solid).count();
+        HIDDEN.store(0, std::sync::atomic::Ordering::Relaxed);
+        if hidden.is_empty() || shown == 0 {
+            return;
+        }
+        let n_solid = self.ir.geometry.bodies.iter().filter(|b| hidden.contains(&b.id) && b.kind == BodyKind::Solid).count();
+        self.ir.geometry.bodies.retain(|b| !hidden.contains(&b.id));
+        self.ir.geometry.regions.retain(|r| !hidden.contains(&r.body));
+        let regions: HashSet<_> = self.ir.geometry.regions.iter().map(|r| r.id.clone()).collect();
+        self.ir.geometry.shells.retain(|s| regions.contains(&s.region));
+        let shells: HashSet<_> = self.ir.geometry.shells.iter().map(|s| s.id.clone()).collect();
+        self.ir.geometry.faces.retain(|f| shells.contains(&f.shell));
+        let used: HashSet<_> = self.ir.model.occurrences.iter().map(|o| o.prototype.clone()).collect();
+        for p in self.ir.model.product_definitions.iter_mut() {
+            p.bodies.retain(|b| !hidden.contains(b));
+        }
+        self.ir.model.product_definitions.retain(|p| !p.bodies.is_empty() || used.contains(&p.id) || !p.occurrences.is_empty());
+        HIDDEN.store(n_solid, std::sync::atomic::Ordering::Relaxed);
+    }
 }
 
 /// As `to_step`, with every component once and at its own origin: every placement taken
@@ -208,6 +250,7 @@ pub fn to_step_at_origin(src: &Path, out: &Path, timeout: std::time::Duration) -
     let (src, out) = (src.to_path_buf(), out.to_path_buf());
     guarded(timeout, move || {
         let mut d = load(&src, depth_for(Format::Step))?;
+        d.drop_hidden();
         let mut seen = std::collections::HashSet::new();
         let mut drop = std::collections::HashSet::new();
         for o in d.ir.model.occurrences.iter_mut() {
@@ -309,7 +352,10 @@ impl Doc {
                 let x = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
                 area += 0.5 * (x[0] * x[0] + x[1] * x[1] + x[2] * x[2]).sqrt();
             }
-            out.insert(f.id.to_string(), serde_json::json!({"points": pts, "normals": nrm, "area": area}));
+            // (and the whole mesh, a coarse one: what the part covers seen from a side)
+            let tri_pts: Vec<[f64; 3]> = m.positions.iter().map(|p| [(p.x * 1e4).round() / 1e4, (p.y * 1e4).round() / 1e4, (p.z * 1e4).round() / 1e4]).collect();
+            let tris: Vec<[usize; 3]> = m.triangles.iter().map(|t| [t[0], t[1], t[2]]).collect();
+            out.insert(f.id.to_string(), serde_json::json!({"points": pts, "normals": nrm, "area": area, "tri_pts": tri_pts, "tris": tris}));
         }
         serde_json::Value::Object(out)
     }

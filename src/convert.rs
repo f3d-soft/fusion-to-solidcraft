@@ -631,15 +631,19 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
             let mut fb = f.bbox;
             if fb.iter().any(|v| !v.is_finite()) {
                 let pts = samples.as_ref().and_then(|s| s[&f.id]["points"].as_array().cloned()).unwrap_or_default();
-                if pts.is_empty() {
+                // (and failing those, its corners and its mesh)
+                let mut pv: Vec<[f64; 3]> = pts.iter().filter_map(|p| Some([p[0].as_f64()?, p[1].as_f64()?, p[2].as_f64()?])).collect();
+                if pv.is_empty() {
+                    pv = f.verts.iter().copied().chain(f.tris.iter().flat_map(|t| t.iter().copied())).collect();
+                }
+                if pv.is_empty() {
                     return Err("a face with no box, in a body nothing could measure".into());
                 }
                 fb = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
-                for p in &pts {
+                for p in &pv {
                     for k in 0..3 {
-                        let v = p[k].as_f64().unwrap_or(f64::NAN);
-                        fb[k] = fb[k].min(v);
-                        fb[k + 3] = fb[k + 3].max(v);
+                        fb[k] = fb[k].min(p[k]);
+                        fb[k + 3] = fb[k + 3].max(p[k]);
                     }
                 }
             }
@@ -657,7 +661,41 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
         orig_m
     };
     let _ = std::fs::write(work.join("orig.bbox.json"), serde_json::to_vec(&json!(orig_m.bbox)).unwrap());
-    let plan = recognise::plan(&orig, orig_m.bbox, specs, o.breaks)?;
+    // The recogniser's plans in turn: one that won't build or doesn't check gives way to the
+    // next it finds (a newer way of seeing the part may find a plan SolidCraft can't build,
+    // where an older one's would). The first plan's reason is the one given if none does.
+    let mut first_plan_err: Option<String> = None;
+    for k in 0..PLANS_TRIED {
+        recognise::PLAN_SKIP.with(|c| c.set(k));
+        let plan = recognise::plan(&orig, orig_m.bbox, specs, o.breaks);
+        recognise::PLAN_SKIP.with(|c| c.set(0));
+        let plan = match plan {
+            Ok(p) => p,
+            Err(e) => return Err(first_plan_err.unwrap_or(e)),
+        };
+        match build_plan(o, work, body, &orig, orig_m, &plan) {
+            Ok(x) => {
+                if k > 0 {
+                    eprintln!("  {body}: rebuilt from the recogniser's plan {} (the earlier ones didn't build or check)", k + 1);
+                }
+                return Ok(x);
+            }
+            Err(e) => {
+                if first_plan_err.is_none() {
+                    first_plan_err = Some(e);
+                }
+            }
+        }
+    }
+    Err(first_plan_err.unwrap_or_else(|| "no plan".into()))
+}
+
+/// How many of the recogniser's plans a body is tried with.
+const PLANS_TRIED: usize = 3;
+
+/// Build one plan (constrained sketches first) and check it.
+fn build_plan(o: &Options, work: &Path, body: &str, orig: &brep::Brep, orig_m: &verify::Measure, plan: &recognise::Plan) -> Result<(Vec<Value>, usize, usize, usize), String> {
+    let (orig, plan) = (orig, plan);
     // Fully constrained sketches first; a body SolidCraft can't build that way, or whose
     // rebuild that way doesn't match, the plain way (a box, cylinder cuts, bare sketches).
     let mut first_err = String::new();
@@ -666,8 +704,8 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
     // alone; failing that, the plain way)
     for (constrained, drawing) in [(true, true), (true, false), (false, false)] {
         recognise::DRAWING_DIMS.with(|d| d.set(drawing));
-        let script = recognise::script_with(&plan, body, constrained);
-        match build_check(o, work, &orig, orig_m, &plan, &script) {
+        let script = recognise::script_with(plan, body, constrained);
+        match build_check(o, work, orig, orig_m, plan, &script) {
             Ok(()) => {
                 built = Some(script);
                 break;
@@ -979,6 +1017,9 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
         let _ = std::fs::remove_dir_all(&work);
         return done(out);
     }
+    if cad::hidden_left_out() > 0 {
+        log(format!("  left out {} hidden bod{} (as Fusion shows the design)", cad::hidden_left_out(), if cad::hidden_left_out() == 1 { "y" } else { "ies" }));
+    }
     if src.extension().map(|e| e.eq_ignore_ascii_case("f3z")).unwrap_or(false) {
         let k = name_f3z_parts(src, &step);
         if k > 0 {
@@ -1091,8 +1132,21 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
     if o.native {
         let bodies = read_json(&ij).map(|v| bodies_of(&v)).unwrap_or_default();
         if bodies.is_empty() {
-            out.note = "no measurement of the import".into();
-            None
+            // (SolidCraft opened it but couldn't measure it, an open shell where it leaves out
+            // faces it can't read, and cadmpeg couldn't either: rebuilt from cadmpeg's reading
+            // and checked by its faces and size, as when the import fails)
+            match rebuild_solids(o, &work, &step, &specs, &first, false, log) {
+                Ok((n, vol)) => {
+                    log("  nothing could measure the import: rebuilt and checked by its faces and size".into());
+                    out.volume = vol;
+                    Some(Ok(n))
+                }
+                Err(e) => {
+                    log(format!("  rebuilt without a measurement: no ({})", e.lines().next().unwrap_or("").chars().take(200).collect::<String>()));
+                    out.note = "no measurement of the import".into();
+                    None
+                }
+            }
         } else {
             let count = im.as_ref().map(|(_, n)| *n).unwrap_or(bodies.len());
             // (Fusion's timeline guides a design of one body; an assembly's steps are its parts')

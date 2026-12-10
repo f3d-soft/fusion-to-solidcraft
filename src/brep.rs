@@ -74,6 +74,10 @@ pub struct Face {
     /// A free-form edge round taken as a cylinder that it is close to, not on: Fusion's
     /// curvature-continuous round.
     pub g2: bool,
+    /// The face's triangles, from cadmpeg's mesher (empty when it couldn't mesh the face, or
+    /// for files written before the triangles were kept): for what the part covers seen
+    /// along a direction (`recognise::silhouette`).
+    pub tris: Vec<[V3; 3]>,
 }
 
 impl Face {
@@ -158,6 +162,23 @@ pub fn load_text(text: &str, tsv_text: &str, samples: Option<&Value>) -> Result<
                 _ => Surf::Other("cylinder?".into()),
             },
             "cone" => match (v3(&val["origin"]), v3(&val["axis"]), val["radius"].as_f64(), val["half_angle"].as_f64()) {
+                // (an elliptic one, as cadmpeg reads Fusion's elliptic cylinder: `radius` along
+                // `ref_direction`, `ratio` times that across it)
+                (Some(o), Some(a), Some(r), Some(half)) if val["ratio"].as_f64().is_some_and(|k| (k - 1.0).abs() > 1e-9) => {
+                    let k = val["ratio"].as_f64().unwrap_or(1.0);
+                    let a = unit(a);
+                    match v3(&val["ref_direction"]) {
+                        Some(u) if half.abs() < 1e-12 && k > 0.0 => {
+                            let u = unit(sub(u, mul(a, dot(u, a))));
+                            if k <= 1.0 {
+                                Surf::Ellip { o, a, u, ra: r, rb: r * k }
+                            } else {
+                                Surf::Ellip { o, a, u: cross(a, u), ra: r * k, rb: r }
+                            }
+                        }
+                        _ => Surf::Other("elliptic cone".into()),
+                    }
+                }
                 (Some(o), Some(a), Some(r), Some(half)) => Surf::Cone { o, a: unit(a), r, half },
                 _ => Surf::Other("cone".into()),
             },
@@ -256,7 +277,7 @@ pub fn load_text(text: &str, tsv_text: &str, samples: Option<&Value>) -> Result<
         // (a seam, the join of a closed cylinder with itself, is in the loop twice and is no
         // boundary)
         let segs: Vec<(V3, V3)> = segs.into_iter().zip(&seg_edges).filter(|(_, e)| seg_edges.iter().filter(|x| x == e).count() == 1).map(|(s, _)| s).collect();
-        faces.push(Face { id, surf, reversed: f["sense"] == "reversed", bbox, ax, sweep, area, verts, segs, neighbours: Vec::new(), refit: false, mesh: Vec::new(), g2: false });
+        faces.push(Face { id, surf, reversed: f["sense"] == "reversed", bbox, ax, sweep, area, verts, segs, neighbours: Vec::new(), refit: false, mesh: Vec::new(), g2: false, tris: Vec::new() });
     }
     for list in edge_faces.values() {
         for &a in list {
@@ -270,6 +291,20 @@ pub fn load_text(text: &str, tsv_text: &str, samples: Option<&Value>) -> Result<
     // free-form faces that are really rounds or plain shapes, from cadmpeg's mesh of them
     if let Some(samples) = samples {
         refit(&mut faces, samples);
+        unmeasured_from_mesh(&mut faces, samples);
+        // (the triangles: "tri_pts" the points, "tris" three indices into them each)
+        for f in faces.iter_mut() {
+            let Some(s) = samples.get(&f.id) else { continue };
+            let (Some(pts), Some(tris)) = (s["tri_pts"].as_array(), s["tris"].as_array()) else { continue };
+            let pts: Vec<V3> = pts.iter().filter_map(|p| Some([p[0].as_f64()?, p[1].as_f64()?, p[2].as_f64()?])).collect();
+            f.tris = tris
+                .iter()
+                .filter_map(|t| {
+                    let i = |k: usize| t[k].as_u64().and_then(|x| pts.get(x as usize).copied());
+                    Some([i(0)?, i(1)?, i(2)?])
+                })
+                .collect();
+        }
     }
     let mut bbox = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     for f in &faces {
@@ -279,6 +314,71 @@ pub fn load_text(text: &str, tsv_text: &str, samples: Option<&Value>) -> Result<
         }
     }
     Ok(Brep { faces, bbox, bodies })
+}
+
+/// Faces cadmpeg couldn't measure at all (every face of a body with a modelled thread, say, when
+/// read from the Fusion file itself): a plain face's box and area, and a round one's span along
+/// its axis and its sweep round it, from cadmpeg's mesh of it.
+fn unmeasured_from_mesh(faces: &mut [Face], samples: &Value) {
+    let v3s = |v: &Value| -> Vec<V3> {
+        v.as_array().map(|a| a.iter().filter_map(|p| Some([p[0].as_f64()?, p[1].as_f64()?, p[2].as_f64()?])).collect()).unwrap_or_default()
+    };
+    for f in faces.iter_mut() {
+        let axis = match f.surf {
+            Surf::Cyl { o, a, .. } | Surf::Cone { o, a, .. } | Surf::Ellip { o, a, .. } => Some((o, a)),
+            _ => None,
+        };
+        let no_box = !f.bbox.iter().all(|x| x.is_finite()) || f.area <= 0.0;
+        let no_ax = axis.is_some() && !(f.ax.0.is_finite() && f.ax.1.is_finite());
+        if !no_box && !no_ax {
+            continue;
+        }
+        let Some(s) = samples.get(&f.id) else { continue };
+        let mut pts = v3s(&s["tri_pts"]);
+        if pts.is_empty() {
+            pts = v3s(&s["points"]);
+        }
+        if pts.len() < 3 {
+            continue;
+        }
+        if no_box {
+            let mut bb = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+            for p in &pts {
+                for k in 0..3 {
+                    bb[k] = bb[k].min(p[k]);
+                    bb[k + 3] = bb[k + 3].max(p[k]);
+                }
+            }
+            f.bbox = bb;
+            f.area = s["area"].as_f64().unwrap_or(0.0);
+        }
+        if let (true, Some((o, a))) = (no_ax, axis) {
+            let ts: Vec<f64> = pts.iter().map(|p| dot(sub(*p, o), a)).collect();
+            f.ax = (ts.iter().copied().fold(f64::INFINITY, f64::min), ts.iter().copied().fold(f64::NEG_INFINITY, f64::max));
+            // the way round: all but the widest gap between its points (the mesher steps at most
+            // 0.4 rad round a face, so a gap no wider is no gap: the face goes all the way round)
+            let h = if a[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+            let u = unit(sub(h, mul(a, dot(h, a))));
+            let w = cross(a, u);
+            let mut ang: Vec<f64> = pts
+                .iter()
+                .filter_map(|p| {
+                    let v = sub(*p, o);
+                    let r = sub(v, mul(a, dot(v, a)));
+                    (norm(r) > 1e-9).then(|| dot(r, w).atan2(dot(r, u)))
+                })
+                .collect();
+            if ang.len() >= 2 {
+                ang.sort_by(|x, y| x.total_cmp(y));
+                let tau = 2.0 * std::f64::consts::PI;
+                let mut gap = tau - (ang[ang.len() - 1] - ang[0]);
+                for k in 1..ang.len() {
+                    gap = gap.max(ang[k] - ang[k - 1]);
+                }
+                f.sweep = if gap <= 0.45 { tau } else { tau - gap };
+            }
+        }
+    }
 }
 
 /// Fusion saves some rounds as NURBS patches. Each free-form face whose mesh points lie on a

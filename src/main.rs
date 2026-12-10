@@ -17,6 +17,7 @@ mod brep;
 mod cad;
 mod convert;
 mod fasteners;
+mod hull;
 mod ini;
 mod recognise;
 mod tools;
@@ -390,6 +391,10 @@ fn main() {
                 }
             }
         }
+        // (F3DCONVERT_PLAN_SKIP=n: the recogniser's plan n+1, as the converter asks for it when
+        // the earlier ones don't build or check)
+        let skip = std::env::var("F3DCONVERT_PLAN_SKIP").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        recognise::PLAN_SKIP.with(|c| c.set(skip));
         match recognise::plan(&b, bbox, &[], breaks) {
             Ok(p) => {
                 println!("{} pockets, {} holes", p.pockets.len(), p.holes.len());
