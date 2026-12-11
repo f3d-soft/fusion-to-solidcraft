@@ -1,4 +1,4 @@
-//! cadmpeg, linked in: the reading of Fusion (.f3d/.f3z) and STEP files, the STEP and
+//! cadmpeg, linked in: the reading of Fusion (.f3d/.f3z), STEP and Alibre (.ad_prt) files, the STEP and
 //! CADIR JSON writers and the face measurements the converter needs, called directly
 //! instead of running the cadmpeg program. The crates are pinned to one cadmpeg commit
 //! (Cargo.toml), so a newer cadmpeg changes nothing until that pin is moved.
@@ -12,16 +12,16 @@ use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDepth, DecodePolicy, ResourceLimits, View};
+use cadmpeg_core::decode::{DecodeArena, DecodeContext, DecodeDemand, DecodePolicy, ResourceLimits, View};
 use cadmpeg_ir::codec::write::EncodeInput;
-use cadmpeg_ir::codec::DecodeOptions;
+use cadmpeg_ir::codec::{ContentDigest, DecodeOptions};
 use cadmpeg_ir::report::decode::DecodeReport;
 use cadmpeg_ir::{CadIr, SourceFidelity};
 use cadmpeg_registry::{build_encoder, Format, InputCatalog, ResolvedSource, DETECTION_PREFIX_LEN};
 
 
 /// The version and commit of the linked cadmpeg.
-pub const VERSION: &str = concat!("cadmpeg 0.6.12 (", env!("CADMPEG_REV"), ", linked)");
+pub const VERSION: &str = concat!("cadmpeg 0.7.4+ (", env!("CADMPEG_REV"), ", linked)");
 
 /// A decoded file.
 pub struct Doc {
@@ -31,22 +31,31 @@ pub struct Doc {
     input_bytes: u64,
 }
 
-fn options(depth: DecodeDepth) -> DecodeOptions {
-    DecodeOptions { depth, policy: DecodePolicy { limits: ResourceLimits::desktop() }, strictness: Default::default() }
+fn options(demand: DecodeDemand) -> DecodeOptions {
+    DecodeOptions { demand, policy: DecodePolicy { limits: ResourceLimits::desktop() }, strictness: Default::default() }
 }
 
-/// The decode depth a writer needs (the CLI asks the encoder); `Full` for the timeline.
-pub fn depth_for(format: Format) -> DecodeDepth {
-    build_encoder(format).request()
+/// What a writer needs decoded (the CLI asks the encoder); `everything()` for the timeline.
+pub fn depth_for(format: Format) -> DecodeDemand {
+    build_encoder(format).demand()
 }
 
-/// Read a Fusion or STEP file.
-pub fn load(path: &Path, depth: DecodeDepth) -> Result<Doc, String> {
+trait ReadSeek: std::io::Read + std::io::Seek {}
+impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
+
+/// Read a Fusion, STEP or Alibre file.
+pub fn load(path: &Path, depth: DecodeDemand) -> Result<Doc, String> {
     let catalog = InputCatalog::with_builtins();
     let options = options(depth);
     let arena = DecodeArena::new();
-    let ctx = DecodeContext::new(&arena, &options.policy, options.depth);
-    let mut file = File::open(path).map_err(|e| format!("can't open {}: {e}", path.display()))?;
+    let ctx = DecodeContext::new(&arena, &options.policy, options.demand);
+    let opened = File::open(path).map_err(|e| format!("can't open {}: {e}", path.display()))?;
+    // (an Alibre part made from an imported file: its body, as the ACIS it keeps it in)
+    let alibre = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ad_prt"));
+    let mut file: Box<dyn ReadSeek> = match alibre.then(|| std::fs::read(path).ok()).flatten().and_then(|b| crate::alibre::imported_body(&b)) {
+        Some(sab) => Box::new(std::io::Cursor::new(sab)),
+        None => Box::new(opened),
+    };
     let mut prefix = cadmpeg_container::compound::read_detection_prefix(&ctx, &mut file, DETECTION_PREFIX_LEN).map_err(|e| e.to_string())?;
     let resolved = catalog
         .resolve_seekable_source(&ctx, View::over_retained(&prefix), &mut file, None)
@@ -55,7 +64,7 @@ pub fn load(path: &Path, depth: DecodeDepth) -> Result<Doc, String> {
         return Err(format!("{} is not a file cadmpeg reads", path.display()));
     };
     ctx.complete_input(&mut file, &mut prefix).map_err(|e| e.to_string())?;
-    let result = codec.decode_with_context(&ctx, View::over_retained(&prefix), &options.strictness);
+    let result = codec.decode_with_context(&ctx, View::over_retained(&prefix), &options.strictness, ContentDigest::Record);
     ctx.finish_session().map_err(|e| e.to_string())?;
     let result = result.map_err(|f| format!("{f:?}").chars().take(400).collect::<String>())?;
     let (ir, report, fidelity) = result.into_parts();
@@ -134,7 +143,7 @@ pub fn body_volume(step: &Path, timeout: std::time::Duration) -> Option<(f64, Op
     let step = step.to_path_buf();
     guarded(timeout, move || {
         use cadmpeg_measure::{MeasureInput, MeasureOptions, Measurer, Selection, WorkProfile};
-        let doc = load(&step, DecodeDepth::Full)?;
+        let doc = load(&step, DecodeDemand::everything())?;
         let arena = DecodeArena::new();
         let policy = DecodePolicy { limits: ResourceLimits::desktop() };
         let ctx = DecodeContext::for_loaded_input(&arena, &policy, doc.input_bytes).map_err(|e| e.to_string())?;
@@ -201,8 +210,20 @@ pub fn to_step(src: &Path, out: &Path, timeout: std::time::Duration) -> Result<(
     guarded(timeout, move || {
         let mut d = load(&src, depth_for(Format::Step))?;
         d.drop_hidden();
-        d.write(Format::Step, &out, true)
+        d.write(Format::Step, &out, true)?;
+        alibre_units(&src, &out)
     })
+}
+
+/// An Alibre part whose body is in a unit other than centimetres (its header's): the STEP's
+/// length unit set to that unit (cadmpeg reads the body as centimetres).
+fn alibre_units(src: &Path, step: &Path) -> Result<(), String> {
+    if !src.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ad_prt")) {
+        return Ok(());
+    }
+    let Some(k) = std::fs::read(src).ok().and_then(|b| crate::alibre::unit_scale(&b)) else { return Ok(()) };
+    let bytes = std::fs::read(step).map_err(|e| e.to_string())?;
+    std::fs::write(step, crate::alibre::rescale_step(&bytes, k)).map_err(|e| e.to_string())
 }
 
 /// How many hidden solid bodies the last `drop_hidden` left out (for the log; the reading
@@ -263,7 +284,8 @@ pub fn to_step_at_origin(src: &Path, out: &Path, timeout: std::time::Duration) -
         for p in d.ir.model.product_definitions.iter_mut() {
             p.occurrences.retain(|i| !drop.contains(i));
         }
-        d.write(Format::Step, &out, true)
+        d.write(Format::Step, &out, true)?;
+        alibre_units(&src, &out)
     })
 }
 
@@ -311,7 +333,7 @@ pub fn split_solids(step: &Path, dir: &Path, timeout: std::time::Duration) -> Re
 /// `cadmpeg convert src -o out.cadir.json --full-decode`: the design history too.
 pub fn to_cadir_full(src: &Path, out: &Path, timeout: std::time::Duration) -> Result<(), String> {
     let (src, out) = (src.to_path_buf(), out.to_path_buf());
-    guarded(timeout, move || load(&src, DecodeDepth::Full)?.write(Format::Cadir, &out, false))
+    guarded(timeout, move || load(&src, DecodeDemand::everything())?.write(Format::Cadir, &out, false))
 }
 
 /// `cadmpeg dump x.step -o cadir` and `cadmpeg measure x.step --faces --tsv > tsv`, from
@@ -319,7 +341,7 @@ pub fn to_cadir_full(src: &Path, out: &Path, timeout: std::time::Duration) -> Re
 pub fn dump_and_measure(step: &Path, cadir: &Path, tsv: &Path, timeout: std::time::Duration) -> Result<(), String> {
     let (step, cadir, tsv) = (step.to_path_buf(), cadir.to_path_buf(), tsv.to_path_buf());
     guarded(timeout, move || {
-        let doc = load(&step, DecodeDepth::Full)?;
+        let doc = load(&step, DecodeDemand::everything())?;
         doc.write(Format::Cadir, &cadir, false)?;
         let table = doc.face_table()?;
         std::fs::write(&tsv, table).map_err(|e| e.to_string())?;

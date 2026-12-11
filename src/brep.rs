@@ -290,6 +290,7 @@ pub fn load_text(text: &str, tsv_text: &str, samples: Option<&Value>) -> Result<
     }
     // free-form faces that are really rounds or plain shapes, from cadmpeg's mesh of them
     if let Some(samples) = samples {
+        free_fit(&mut faces, samples);
         refit(&mut faces, samples);
         unmeasured_from_mesh(&mut faces, samples);
         // (the triangles: "tri_pts" the points, "tris" three indices into them each)
@@ -314,6 +315,83 @@ pub fn load_text(text: &str, tsv_text: &str, samples: Option<&Value>) -> Result<
         }
     }
     Ok(Brep { faces, bbox, bodies })
+}
+
+/// A body all of free-form faces (a part that came through an IGES or a spline-only STEP, its
+/// flat ends and round walls all B-splines) has no plain face to lend `refit` an axis: each of
+/// its faces among free-form neighbours that is a plane or a cylinder within a hundredth of a
+/// millimetre, by its mesh points and normals, becomes one.
+fn free_fit(faces: &mut [Face], samples: &Value) {
+    const TOL: f64 = 0.01;
+    let v3s = |v: &Value| -> Vec<V3> {
+        v.as_array().map(|a| a.iter().filter_map(|p| Some([p[0].as_f64()?, p[1].as_f64()?, p[2].as_f64()?])).collect()).unwrap_or_default()
+    };
+    let free: Vec<bool> = faces.iter().map(|f| matches!(f.surf, Surf::Other(_))).collect();
+    for fi in 0..faces.len() {
+        // (only among free-form neighbours: a face beside plain ones is `refit`'s)
+        if !free[fi] || faces[fi].neighbours.is_empty() || !faces[fi].neighbours.iter().all(|&j| free[j]) {
+            continue;
+        }
+        let Some(s) = samples.get(&faces[fi].id) else { continue };
+        let (pts, nrm) = (v3s(&s["points"]), v3s(&s["normals"]));
+        if pts.len() < 6 || nrm.len() != pts.len() {
+            continue;
+        }
+        let size = pts.iter().map(|p| dist(*p, pts[0])).fold(0.0, f64::max);
+        let tol = TOL + 1e-4 * size;
+        // a plane: one normal, and the points on it
+        let mean = unit(nrm.iter().fold([0.0; 3], |a, n| add(a, *n)));
+        if norm(mean) > 0.5 && nrm.iter().all(|n| dot(unit(*n), mean) > 1.0 - 1e-6) {
+            let o = mul(pts.iter().fold([0.0; 3], |a, p| add(a, *p)), 1.0 / pts.len() as f64);
+            if pts.iter().all(|p| dot(sub(*p, o), mean).abs() <= tol) {
+                faces[fi].surf = Surf::Plane { o, n: mean };
+                faces[fi].reversed = false;
+                faces[fi].refit = true;
+                continue;
+            }
+        }
+        // a cylinder: every normal across one direction (the two most different normals give
+        // it), the points on a circle about it, the normals radial
+        let (mut best, mut a) = (0.0, [0.0; 3]);
+        for i in 0..nrm.len() {
+            for j in i + 1..nrm.len() {
+                let c = cross(unit(nrm[i]), unit(nrm[j]));
+                if norm(c) > best {
+                    best = norm(c);
+                    a = c;
+                }
+            }
+        }
+        if best < 0.2 {
+            continue;
+        }
+        let a = canon_dir(unit(a));
+        if !nrm.iter().all(|n| dot(unit(*n), a).abs() < 1e-3) {
+            continue;
+        }
+        let h = if a[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let u = unit(sub(h, mul(a, dot(h, a))));
+        let w = cross(a, u);
+        let flat: Vec<(f64, f64)> = pts.iter().map(|p| (dot(*p, u), dot(*p, w))).collect();
+        let Some((c, r, worst)) = circle_fit(&flat) else { continue };
+        if worst > tol || r <= 0.0 || r > 1e5 {
+            continue;
+        }
+        let o = add(mul(u, c[0]), mul(w, c[1]));
+        // facing out (a shaft) or in (a bore)
+        let out: f64 = pts.iter().zip(&nrm).map(|(p, n)| {
+            let v = sub(*p, o);
+            dot(unit(sub(v, mul(a, dot(v, a)))), unit(*n))
+        }).sum();
+        if out.abs() < 0.9 * pts.len() as f64 {
+            continue;
+        }
+        faces[fi].surf = Surf::Cyl { o, a, r };
+        faces[fi].reversed = out < 0.0;
+        faces[fi].refit = true;
+        // (its span and sweep from the whole mesh, as for a face cadmpeg couldn't measure)
+        faces[fi].ax = (f64::NAN, f64::NAN);
+    }
 }
 
 /// Faces cadmpeg couldn't measure at all (every face of a body with a modelled thread, say, when

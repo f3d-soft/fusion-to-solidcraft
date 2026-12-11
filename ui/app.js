@@ -115,7 +115,7 @@ function addPaths(paths) {
   const n = added.length;
   applySort();
   render();
-  status(n ? `Added ${n} file${n === 1 ? "" : "s"}.` : "No new .f3d, .f3z or STEP files there.");
+  status(n ? `Added ${n} file${n === 1 ? "" : "s"}.` : "No new .f3d, .f3z, STEP or Alibre files there.");
   return added;
 }
 async function addScanned(paths) {
@@ -183,7 +183,7 @@ $("#add-files").onclick = async () => {
   try {
     const last = await invoke("get_state").then((s) => s.last_folder).catch(() => "");
     const picked = T
-      ? await T.dialog.open({ multiple: true, defaultPath: last || undefined, filters: [{ name: "Fusion designs and STEP parts", extensions: ["f3d", "f3z", "step", "stp"] }] })
+      ? await T.dialog.open({ multiple: true, defaultPath: last || undefined, filters: [{ name: "Fusion designs, STEP and Alibre parts", extensions: ["f3d", "f3z", "step", "stp", "ad_prt"] }] })
       : ["G:\\parts\\bracket.f3d"];
     if (!picked) return;
     const list = Array.isArray(picked) ? picked : [picked];

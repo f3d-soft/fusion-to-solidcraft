@@ -17,8 +17,8 @@
       <div class="head">
         <h2>Files <span id="count" class="count"></span></h2>
         <div class="tools">
-          <button id="add-files" title="Pick .f3d/.f3z/.step/.stp files; use it again for files in other folders">Add files...</button>
-          <button id="add-folders" title="Pick one or more folders: every .f3d/.f3z/.step/.stp in them is added">Add folders...</button>
+          <button id="add-files" title="Pick .f3d/.f3z/.step/.stp/.ad_prt files; use it again for files in other folders">Add files...</button>
+          <button id="add-folders" title="Pick one or more folders: every .f3d/.f3z/.step/.stp/.ad_prt in them is added">Add folders...</button>
           <label class="check" title="Add folders with the files in their subfolders"><input type="checkbox" id="recurse"> Include subfolders</label>
           <label class="check" title="After Add files, show each file you picked, so you can check it is the right part"><input type="checkbox" id="show-added"> Show added files</label>
           <button id="view" title="Show the selected file's part (Space)">View part</button>
@@ -165,7 +165,7 @@
         <div id="help-body" tabindex="0">
           <section id="h-start">
             <h3>Getting started</h3>
-            <p>Fusion to SolidCraft turns Autodesk Fusion designs (<b>.f3d</b>) and assemblies (<b>.f3z</b>), and STEP files (<b>.step</b>, <b>.stp</b>) from any CAD program, into SolidCraft designs (<b>.sc</b>), many files at a time. Where it can, it rebuilds each part as SolidCraft features you can edit (sketches, extrudes, revolves, holes, rounds, chamfers, patterns, threads) instead of the plain solid SolidCraft makes when it opens a STEP file.</p>
+            <p>Fusion to SolidCraft turns Autodesk Fusion designs (<b>.f3d</b>) and assemblies (<b>.f3z</b>), STEP files (<b>.step</b>, <b>.stp</b>) from any CAD program, and Alibre Design parts (<b>.ad_prt</b>), into SolidCraft designs (<b>.sc</b>), many files at a time. Where it can, it rebuilds each part as SolidCraft features you can edit (sketches, extrudes, revolves, holes, rounds, chamfers, patterns, threads) instead of the plain solid SolidCraft makes when it opens a STEP file.</p>
             <ol>
               <li>Add the files: <b>Add files...</b>, <b>Add folders...</b>, or drop them on the list.</li>
               <li>Choose where the .sc files go: next to each file, or all in one folder.</li>
@@ -176,7 +176,7 @@
           <section id="h-files">
             <h3>Adding files</h3>
             <ul>
-              <li><b>Add files...</b> picks .f3d/.f3z/.step/.stp files from one folder; use it again for files in other folders. It opens in the folder you last used.</li>
+              <li><b>Add files...</b> picks .f3d/.f3z/.step/.stp/.ad_prt files from one folder; use it again for files in other folders. It opens in the folder you last used.</li>
               <li><b>Add folders...</b> adds every Fusion and STEP file in the folders you pick; with <b>Include subfolders</b> ticked, the files in their subfolders too.</li>
               <li>Files and folders dropped on the list are added the same way.</li>
               <li>A file already on the list isn't added twice.</li>

@@ -174,6 +174,27 @@ pub struct CosThread {
 
 /// A thread's size as SolidCraft writes it, from Fusion's (or the size tables'): TR26x8 is
 /// Tr26x8, with its nominal diameter (mm). None for a size it wouldn't know.
+/// The name of the body rebuilt from the imported body `base`: "<base> (native)". SolidCraft 0.61
+/// takes a body name of at most 128 characters, and an assembly's imported bodies can carry
+/// long instance paths, so a longer one keeps the start of `base` and a short code of the whole,
+/// which keeps two long names apart.
+pub fn native_body_name(base: &str) -> String {
+    const MAX: usize = 128;
+    let full = format!("{base} (native)");
+    if full.chars().count() <= MAX {
+        return full;
+    }
+    // FNV-1a of the whole name
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in base.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    let tail = format!("~{:06x} (native)", h & 0xff_ffff);
+    let keep: String = base.chars().take(MAX - tail.chars().count()).collect();
+    format!("{}{tail}", keep.trim_end())
+}
+
 pub fn sc_size(name: &str) -> Option<(String, f64)> {
     let n = name.trim();
     let num = |t: &str| -> Option<f64> {

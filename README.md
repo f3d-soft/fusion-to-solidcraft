@@ -2,7 +2,8 @@
 
 A Windows app that turns Autodesk Fusion designs (`.f3d`) and assemblies (`.f3z`) into
 SolidCraft designs (`.sc`), many at a time, and wherever it can, rebuilds each part from
-SolidCraft's own features so the result can be edited, not just looked at.
+SolidCraft's own features so the result can be edited, not just looked at. It also takes
+STEP files (`.step`, `.stp`) and Alibre Design parts (`.ad_prt`).
 
 It is built for the kind of parts model engineers make: blocks and plates machined from
 stock, parts turned on a lathe, links and levers, nuts, bolts and studs, with their drilled,
@@ -50,7 +51,7 @@ Fusion's own file format. f3d2sc builds on it and adds what is needed to land th
 SolidCraft as an editable design.
 
 **What f3d2sc takes from cadmpeg.** Six of its library crates, built into the app (no
-separate cadmpeg program is run), pinned to one commit (0.6.12, `f752d32`):
+separate cadmpeg program is run), pinned to one commit (0.7.4+, `42ddd90`):
 
 | Crate | Used for |
 |---|---|
@@ -235,7 +236,7 @@ cadmpeg reads the timeline's order and dimensions but not the sketch geometry ye
 
 cadmpeg (github.com/cadmpeg/cadmpeg, Apache-2.0) is linked in as six of its crates
 (`cadmpeg-registry` with only its `f3d` and `step` codecs, `-core`, `-ir`, `-container`,
-`-measure`), pinned in `Cargo.toml` to one commit (0.6.12, `f752d32`); Cargo fetches them
+`-measure`), pinned in `Cargo.toml` to one commit (0.7.4+, `42ddd90`); Cargo fetches them
 from GitHub on the first build. A newer cadmpeg reads more of Fusion's files; to take one,
 move the `rev` of all six in `Cargo.toml` and `CADMPEG_REV` in `build.rs` together, rebuild,
 and run the regression set. Until then nothing about cadmpeg changes.

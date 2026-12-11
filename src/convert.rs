@@ -37,10 +37,10 @@ pub struct Outcome {
 }
 
 pub fn is_input(p: &Path) -> bool {
-    matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("f3d") | Some("f3z") | Some("step") | Some("stp"))
+    matches!(p.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).as_deref(), Some("f3d") | Some("f3z") | Some("step") | Some("stp") | Some("ad_prt"))
 }
 
-/// The .f3d/.f3z/.step/.stp files in a folder (and its subfolders, with `recurse`).
+/// The .f3d/.f3z/.step/.stp/.ad_prt files in a folder (and its subfolders, with `recurse`).
 pub fn files_in(dir: &Path, recurse: bool, out: &mut Vec<PathBuf>) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
     let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
@@ -457,7 +457,7 @@ fn rebuild_each(o: &Options, work: &Path, dir_prefix: &str, isc: &Path, bodies: 
                 let dir = work.join(format!("{dir_prefix}{i}"));
                 let bstep = dir.join("orig.step");
                 // the rebuilt body can't take the imported one's name: a removed body keeps it
-                let res = if bstep.exists() { one_body(o, &dir, &bstep, &format!("{} (native)", bodies[i].0), &bodies[i].1, specs) } else { Err("not exported".into()) };
+                let res = if bstep.exists() { one_body(o, &dir, &bstep, &recognise::native_body_name(&bodies[i].0), &bodies[i].1, specs) } else { Err("not exported".into()) };
                 results.lock().unwrap()[i] = Some(res);
             });
         }
@@ -541,7 +541,7 @@ fn at_origin(o: &Options, work: &Path, src: &Path, bodies: &[(String, verify::Me
                     n += 1;
                 }
                 prefixes.push(prefix.clone());
-                let (from, to) = (format!("{} (native)", parts[k].0), format!("{wn} (native)"));
+                let (from, to) = (recognise::native_body_name(&parts[k].0), recognise::native_body_name(wn));
                 push_prefixed(&mut cmds, body_cmds.clone(), &prefix, Some((&from, &to)));
                 cmds.push(json!({"command": "solid.move", "params": {"bodies": [to.clone()], "matrix": m, "tolerance": 1e-6, "name": format!("{prefix}: placed")}}));
                 moved.push((i, to));
@@ -568,7 +568,7 @@ fn at_origin(o: &Options, work: &Path, src: &Path, bodies: &[(String, verify::Me
                     }
                     prefixes.push(prefix.clone());
                     push_prefixed(&mut cmds, body_cmds, &prefix, None);
-                    moved.push((*i, format!("{wn} (native)")));
+                    moved.push((*i, recognise::native_body_name(wn)));
                 }
                 _ => {
                     lines[*i] = format!("  {wn}: imported ({first})");
@@ -1028,7 +1028,9 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
     }
 
     // 2. Fusion's timeline and thread sizes
-    let (tl, specs, fps, first) = if o.timeline || o.native {
+    // (Fusion's only: another format's design layer, an Alibre part's, isn't read as Fusion's)
+    let fusion = src.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("f3d") || e.eq_ignore_ascii_case("f3z")).unwrap_or(false);
+    let (tl, specs, fps, first) = if fusion && (o.timeline || o.native) {
         let cadir = work.join("full.cadir.json");
         if cad::to_cadir_full(src, &cadir, t).is_ok() {
             let (tl, specs, first) = timeline(&cadir);
