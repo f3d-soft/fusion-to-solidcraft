@@ -43,6 +43,30 @@ tapped and counterbored holes, pockets and slots.
   scaled (with BA threads re-called as UNC/UNF or metric). See
   [tools/drawings/README.md](tools/drawings/README.md).
 
+## STEP files: SolidCraft's own open, this app, and Model Importer
+
+SolidCraft opens a STEP file by itself (File > Open), and so do this app and its plugin,
+Model Importer. They give different results:
+
+- **SolidCraft's own open** brings each body in as an **Import**: the solid as the STEP
+  describes it, one feature in the timeline. You can measure it, export it and print it, but
+  it has no sketches or features to edit, and SolidCraft's kernel refuses many imported bodies
+  for booleans, so you often cannot cut, join or change it either.
+- **This app** reads the STEP with cadmpeg, recognises each body's stock and features (the
+  same recognition as for a Fusion part, without Fusion's timeline: thread sizes come from the
+  standard tables) and builds the body again from SolidCraft's own sketches, extrudes,
+  revolves, holes, fillets and so on. Each rebuild is checked against the original (size,
+  volume, faces); a body that does not pass stays an Import, with the reason in the log.
+  Many files at a time, from the app's window or its command line.
+- **Model Importer** does the same inside SolidCraft, one file at a time: with the plugin
+  installed, File > Open offers *Fusion, Alibre or STEP, rebuilt as features* for `.step` and
+  `.stp` files (and `.f3d`, `.f3z` and `.ad_prt`). It checks each rebuilt body with a test
+  build in SolidCraft before it opens the design, and gives itself about two minutes: bodies
+  not rebuilt by then, or that do not check, stay imported, as in the app.
+
+In both, a body that is not rebuilt stays in the design as SolidCraft's own open would bring
+it in, so nothing of the original is lost.
+
 ## How it relates to cadmpeg
 
 [cadmpeg](https://github.com/cadmpeg/cadmpeg) (Apache-2.0) is an open-source reader and
@@ -55,7 +79,7 @@ separate cadmpeg program is run), pinned to one commit (0.7.4+, `42ddd90`):
 
 | Crate | Used for |
 |---|---|
-| `cadmpeg-registry` (only its `f3d` and `step` codecs) | detecting and decoding Fusion `.f3d` files (and the designs inside an `.f3z`), writing STEP, reading STEP back |
+| `cadmpeg-registry` (only its `f3d`, `step`, `alibre` and `sat` codecs) | detecting and decoding Fusion `.f3d` files (and the designs inside an `.f3z`), STEP files and Alibre `.ad_prt` parts (their ACIS body), writing STEP, reading STEP back |
 | `cadmpeg-core` | the decode context, limits and policies |
 | `cadmpeg-ir` | cadmpeg's neutral model (CADIR): bodies, faces, the Fusion timeline's feature order and named dimensions |
 | `cadmpeg-container` | reading the file's container (the detection prefix) |
@@ -235,7 +259,7 @@ cadmpeg reads the timeline's order and dimensions but not the sketch geometry ye
 ## cadmpeg
 
 cadmpeg (github.com/cadmpeg/cadmpeg, Apache-2.0) is linked in as six of its crates
-(`cadmpeg-registry` with only its `f3d` and `step` codecs, `-core`, `-ir`, `-container`,
+(`cadmpeg-registry` with only its `f3d`, `step`, `alibre` and `sat` codecs, `-core`, `-ir`, `-container`,
 `-measure`), pinned in `Cargo.toml` to one commit (0.7.4+, `42ddd90`); Cargo fetches them
 from GitHub on the first build. A newer cadmpeg reads more of Fusion's files; to take one,
 move the `rev` of all six in `Cargo.toml` and `CADMPEG_REV` in `build.rs` together, rebuild,
