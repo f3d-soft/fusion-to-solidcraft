@@ -45,8 +45,8 @@ tapped and counterbored holes, pockets and slots.
 
 ## STEP files: SolidCraft's own open, this app, and Model Importer
 
-SolidCraft opens a STEP file by itself (File > Open), and so do this app and its plugin,
-Model Importer. They give different results:
+SolidCraft opens a STEP file by itself (File > Open); this app and its plugin, Model
+Importer, read STEP files too. They give different results:
 
 - **SolidCraft's own open** brings each body in as an **Import**: the solid as the STEP
   describes it, one feature in the timeline. You can measure it, export it and print it, but
@@ -58,11 +58,15 @@ Model Importer. They give different results:
   revolves, holes, fillets and so on. Each rebuild is checked against the original (size,
   volume, faces); a body that does not pass stays an Import, with the reason in the log.
   Many files at a time, from the app's window or its command line.
-- **Model Importer** does the same inside SolidCraft, one file at a time: with the plugin
-  installed, File > Open offers *Fusion, Alibre or STEP, rebuilt as features* for `.step` and
-  `.stp` files (and `.f3d`, `.f3z` and `.ad_prt`). It checks each rebuilt body with a test
-  build in SolidCraft before it opens the design, and gives itself about two minutes: bodies
-  not rebuilt by then, or that do not check, stay imported, as in the app.
+- **Model Importer** does the same inside SolidCraft, one file at a time, for Fusion
+  (`.f3d`, `.f3z`) and Alibre (`.ad_prt`) files: with the plugin installed, File > Open reads
+  them through it. It checks each rebuilt body with a test build in SolidCraft before it
+  opens the design, and gives itself about two minutes: bodies not rebuilt by then, or that
+  do not check, stay imported, as in the app. It reads STEP files as well, but SolidCraft's
+  File > Open always reads a `.step` or `.stp` with its own reader (the *Open STEP* dialog)
+  and offers no other; the plugin's STEP reading is reached only by naming it, as a command
+  script or an AI agent can (`file.import` with the format `model-importer.open`). To rebuild
+  a STEP file yourself, convert it with this app.
 
 In both, a body that is not rebuilt stays in the design as SolidCraft's own open would bring
 it in, so nothing of the original is lost.
