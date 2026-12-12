@@ -210,6 +210,8 @@ pub fn to_step(src: &Path, out: &Path, timeout: std::time::Duration) -> Result<(
     guarded(timeout, move || {
         let mut d = load(&src, depth_for(Format::Step))?;
         d.drop_hidden();
+        UNREAD.store(d.count_unread(), std::sync::atomic::Ordering::Relaxed);
+        SOLIDS.store(d.solid_count(), std::sync::atomic::Ordering::Relaxed);
         d.write(Format::Step, &out, true)?;
         alibre_units(&src, &out)
     })
@@ -224,6 +226,37 @@ fn alibre_units(src: &Path, step: &Path) -> Result<(), String> {
     let Some(k) = std::fs::read(src).ok().and_then(|b| crate::alibre::unit_scale(&b)) else { return Ok(()) };
     let bytes = std::fs::read(step).map_err(|e| e.to_string())?;
     std::fs::write(step, crate::alibre::rescale_step(&bytes, k)).map_err(|e| e.to_string())
+}
+
+/// How many faces of the last file `to_step` read have a surface cadmpeg couldn't read (left
+/// out of the STEP, so the part opens with holes in it and may measure short).
+pub fn unread_faces() -> usize {
+    UNREAD.load(std::sync::atomic::Ordering::Relaxed)
+}
+pub fn reset_unread() {
+    UNREAD.store(0, std::sync::atomic::Ordering::Relaxed);
+}
+static UNREAD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many solid bodies the last file `to_step` read has (after the hidden ones are left out).
+pub fn solid_bodies() -> usize {
+    SOLIDS.load(std::sync::atomic::Ordering::Relaxed)
+}
+static SOLIDS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+impl Doc {
+    /// The faces whose surface cadmpeg left unread (`unknown`).
+    pub fn count_unread(&self) -> usize {
+        use cadmpeg_ir::geometry::{SolvedSurfaceGeometry, SurfaceGeometry};
+        let unknown: std::collections::HashSet<_> = self.ir.geometry.surfaces.iter().filter(|s| matches!(s.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Unknown { .. }))).map(|s| s.id.clone()).collect();
+        self.ir.geometry.faces.iter().filter(|f| unknown.contains(&f.surface)).count()
+    }
+
+    /// The solid bodies.
+    pub fn solid_count(&self) -> usize {
+        use cadmpeg_ir::topology::BodyKind;
+        self.ir.geometry.bodies.iter().filter(|b| b.kind == BodyKind::Solid).count()
+    }
 }
 
 /// How many hidden solid bodies the last `drop_hidden` left out (for the log; the reading
@@ -272,6 +305,8 @@ pub fn to_step_at_origin(src: &Path, out: &Path, timeout: std::time::Duration) -
     guarded(timeout, move || {
         let mut d = load(&src, depth_for(Format::Step))?;
         d.drop_hidden();
+        UNREAD.store(d.count_unread(), std::sync::atomic::Ordering::Relaxed);
+        SOLIDS.store(d.solid_count(), std::sync::atomic::Ordering::Relaxed);
         let mut seen = std::collections::HashSet::new();
         let mut drop = std::collections::HashSet::new();
         for o in d.ir.model.occurrences.iter_mut() {

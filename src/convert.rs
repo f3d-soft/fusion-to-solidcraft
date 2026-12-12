@@ -820,6 +820,22 @@ fn rebuild_solids(o: &Options, work: &Path, step: &Path, specs: &[(f64, String)]
     if need_volume && measures.iter().any(|m| m.volume.is_nan()) {
         return Err(UNMEASURED.into());
     }
+    // A second opinion on each original: SolidCraft's own reading of it, where that comes
+    // quickly. cadmpeg can read a face the wrong way round (the far side of a sphere, say),
+    // measure the part as it reads it, and the rebuild then matches its mistake; SolidCraft's
+    // import then decides, as it does when cadmpeg can't measure.
+    for (i, (path, m)) in solids.iter().zip(&measures).enumerate() {
+        if m.volume.is_nan() {
+            continue;
+        }
+        let mj = work.join(format!("second{i}.json"));
+        let r = tools::run(&o.sc_cli, &["eval", &s(path), "--json-out", &s(&mj), "--quiet", "--allow-errors"], work, std::time::Duration::from_secs(60).min(t));
+        let Some((sm, 1)) = r.ok.then(|| read_json(&mj)).flatten().as_ref().and_then(measure_of) else { continue };
+        let off_box = (0..6).any(|k| m.bbox[k].is_finite() && (m.bbox[k] - sm.bbox[k]).abs() > 0.05);
+        if (sm.volume - m.volume).abs() > 0.005 * m.volume.max(1e-9) + 1e-3 || off_box {
+            return Err(format!("cadmpeg and SolidCraft read the original differently (volume {:.3} against {:.3} mm3); importing", m.volume, sm.volume));
+        }
+    }
     let mut all: Vec<Value> = Vec::new();
     let mut volume = Some(0.0);
     let mut lines = Vec::new();
@@ -992,8 +1008,14 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
         volume: None,
         seconds: 0.0,
     };
+    cad::reset_unread();
     let done = |mut out: Outcome| {
         out.seconds = t0.elapsed().as_secs_f64();
+        // (a part with faces cadmpeg couldn't read is imported with holes in it: said first)
+        let u = cad::unread_faces();
+        if u > 0 && out.result != "skipped" {
+            out.note = format!("INCOMPLETE: {u} face(s) couldn't be read, so the part has holes and may come out the wrong size; {}", out.note);
+        }
         out
     };
     if dest.exists() && !o.overwrite {
@@ -1014,12 +1036,27 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
     let to_step = if o.at_origin { cad::to_step_at_origin } else { cad::to_step };
     if let Err(why) = to_step(src, &step, t).and_then(|_| if step.exists() { Ok(()) } else { Err("no STEP written".into()) }) {
         out.note = format!("cadmpeg could not read it: {why}");
-        let _ = std::fs::remove_dir_all(&work);
+        if std::env::var_os("F3D_KEEP").is_none() { let _ = std::fs::remove_dir_all(&work); }
         return done(out);
     }
     if cad::hidden_left_out() > 0 {
         log(format!("  left out {} hidden bod{} (as Fusion shows the design)", cad::hidden_left_out(), if cad::hidden_left_out() == 1 { "y" } else { "ies" }));
     }
+    // (an incomplete reading is never rebuilt: the check would compare the rebuild against a
+    // part with faces missing. A body with holes opens in SolidCraft as an open shell, which it
+    // can't measure, so in a design of several bodies only the others are rebuilt; a lone body
+    // is imported as it is)
+    let o_partial;
+    let o = if cad::unread_faces() > 0 && cad::solid_bodies() <= 1 {
+        log(format!("  warning: {} face(s) couldn't be read (a surface cadmpeg doesn't read yet); importing as it is, with holes", cad::unread_faces()));
+        o_partial = Options { native: false, ..o.clone() };
+        &o_partial
+    } else {
+        if cad::unread_faces() > 0 {
+            log(format!("  warning: {} face(s) couldn't be read (a surface cadmpeg doesn't read yet); the bodies with them are imported as they are, with holes", cad::unread_faces()));
+        }
+        o
+    };
     if src.extension().map(|e| e.eq_ignore_ascii_case("f3z")).unwrap_or(false) {
         let k = name_f3z_parts(src, &step);
         if k > 0 {
@@ -1104,7 +1141,7 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
                 );
             }
         }
-        let _ = std::fs::remove_dir_all(&work);
+        if std::env::var_os("F3D_KEEP").is_none() { let _ = std::fs::remove_dir_all(&work); }
         return done(out);
     }
     // (a body SolidCraft opens as an open shell, as when it leaves out a free-form face it
@@ -1137,7 +1174,8 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
             // (SolidCraft opened it but couldn't measure it, an open shell where it leaves out
             // faces it can't read, and cadmpeg couldn't either: rebuilt from cadmpeg's reading
             // and checked by its faces and size, as when the import fails)
-            match rebuild_solids(o, &work, &step, &specs, &first, false, log) {
+            let tried = if cad::unread_faces() > 0 { Err("faces couldn't be read".to_string()) } else { rebuild_solids(o, &work, &step, &specs, &first, false, log) };
+            match tried {
                 Ok((n, vol)) => {
                     log("  nothing could measure the import: rebuilt and checked by its faces and size".into());
                     out.volume = vol;
@@ -1145,7 +1183,12 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
                 }
                 Err(e) => {
                     log(format!("  rebuilt without a measurement: no ({})", e.lines().next().unwrap_or("").chars().take(200).collect::<String>()));
-                    out.note = "no measurement of the import".into();
+                    out.note = if cad::unread_faces() > 0 {
+                        // (the warning in front says why)
+                        "imported as it is".into()
+                    } else {
+                        "INCOMPLETE: the import is open (some of its faces didn't come through), so the part has holes and may come out the wrong size; imported as it is".into()
+                    };
                     None
                 }
             }
@@ -1192,7 +1235,7 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
     if let Err(e) = std::fs::copy(&chosen, &dest) {
         out.result = "failed".into();
         out.note = format!("can't write {}: {e}", dest.display());
-        let _ = std::fs::remove_dir_all(&work);
+        if std::env::var_os("F3D_KEEP").is_none() { let _ = std::fs::remove_dir_all(&work); }
         return done(out);
     }
     if o.save_step {
@@ -1221,7 +1264,7 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
         let _ = tools::run(&o.sc_cli, &["snapshot", "--in", &s(&dest), "--out", &s(&png), "--view", "iso", "--width", "800", "--height", "600", "--no-grid"], &work, t);
     }
     if std::env::var_os("F3DCONVERT_KEEP").is_none() {
-        let _ = std::fs::remove_dir_all(&work);
+        if std::env::var_os("F3D_KEEP").is_none() { let _ = std::fs::remove_dir_all(&work); }
     } else {
         log(format!("  work files kept in {}", work.display()));
     }

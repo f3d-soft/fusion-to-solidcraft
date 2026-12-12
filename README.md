@@ -31,7 +31,13 @@ tapped and counterbored holes, pockets and slots.
 - **Checks every rebuilt body.** Each rebuild is compared face by face with the original:
   size to 0.01 mm, volume to 0.05 %. Only bodies that pass replace their imports; the rest
   stay imported, with the reason given. Each design is reported **Native**, **Partly
-  native** or **Imported**.
+  native** or **Imported**. A threaded body may be off by up to 0.5 mm across its thread
+  (the helix), never along it, and a rebuild comes out bigger, never smaller, by an edge
+  break left sharp (under 0.254 mm; `--keep-breaks` keeps them).
+- **Says when a part is incomplete.** Some surfaces can't be read yet (some procedural
+  surfaces in Alibre parts). A body missing faces has holes and may be the wrong size, so
+  it is never rebuilt, and the result starts with **INCOMPLETE**; in a design of several
+  bodies the others are still rebuilt.
 - **Understands threads.** Fusion's modelled threads are read as threads: a tapped hole is
   cut at its tap-drill size and named for the thread (`1/4-20 UNC tap drill`); a bolt's
   shank is made at the thread's major diameter.
@@ -79,7 +85,7 @@ Fusion's own file format. f3d2sc builds on it and adds what is needed to land th
 SolidCraft as an editable design.
 
 **What f3d2sc takes from cadmpeg.** Six of its library crates, built into the app (no
-separate cadmpeg program is run), pinned to one commit (0.7.4+, `42ddd90`):
+separate cadmpeg program is run), pinned to one commit (0.7.4+, `d0e427b`):
 
 | Crate | Used for |
 |---|---|
@@ -264,7 +270,7 @@ cadmpeg reads the timeline's order and dimensions but not the sketch geometry ye
 
 cadmpeg (github.com/cadmpeg/cadmpeg, Apache-2.0) is linked in as six of its crates
 (`cadmpeg-registry` with only its `f3d`, `step`, `alibre` and `sat` codecs, `-core`, `-ir`, `-container`,
-`-measure`), pinned in `Cargo.toml` to one commit (0.7.4+, `42ddd90`); Cargo fetches them
+`-measure`), pinned in `Cargo.toml` to one commit (0.7.4+, `d0e427b`); Cargo fetches them
 from GitHub on the first build. A newer cadmpeg reads more of Fusion's files; to take one,
 move the `rev` of all six in `Cargo.toml` and `CADMPEG_REV` in `build.rs` together, rebuild,
 and run the regression set. Until then nothing about cadmpeg changes.

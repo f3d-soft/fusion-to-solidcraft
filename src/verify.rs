@@ -110,9 +110,15 @@ pub fn compare(orig: &Brep, skip: &[usize], patch_faces: &[usize], orig_m: &Meas
     // free-form faces may be boxed loosely: up to 0.5 mm either way then)
     // (and a sharp corner left where a break was may stand out a little further, on a part
     // that stands at an angle)
-    let tol = if thread_volume > 0.0 { 0.5 } else { 0.01 } + break_size;
+    // (along a thread's own axis the length holds: 0.05 mm)
+    let loose = if thread_volume > 0.0 { 0.5 } else { 0.01 } + break_size;
+    let tight = if thread_volume > 0.0 { 0.05 } else { 0.01 } + break_size;
     for i in 0..6 {
-        if (orig_m.bbox[i] - native_m.bbox[i]).abs() > tol {
+        let k = i % 3;
+        let tol = if thread_cyls.is_empty() || thread_cyls.iter().any(|(d, _, _)| d[k].abs() <= 0.99) { loose } else { tight };
+        // (an edge break left sharp makes the rebuild bigger, never smaller)
+        let short = if i < 3 { native_m.bbox[i] - orig_m.bbox[i] } else { orig_m.bbox[i] - native_m.bbox[i] };
+        if (orig_m.bbox[i] - native_m.bbox[i]).abs() > tol || short > tol - break_size {
             return Err(format!("the rebuild's size differs ({:.3} mm against {:.3} mm)", native_m.bbox[i], orig_m.bbox[i]));
         }
     }
