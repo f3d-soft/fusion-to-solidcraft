@@ -570,7 +570,13 @@ fn at_origin(o: &Options, work: &Path, src: &Path, bodies: &[(String, verify::Me
                     push_prefixed(&mut cmds, body_cmds, &prefix, None);
                     moved.push((*i, recognise::native_body_name(wn)));
                 }
-                _ => {
+                r => {
+                    // (a body with no part matched where it was drawn has only the reason its
+                    // retry where it sits gave)
+                    let first = match &r {
+                        Some(Err(e)) if first == "not matched to a part where it was drawn" || first == "not rebuilt" => e,
+                        _ => first,
+                    };
                     lines[*i] = format!("  {wn}: imported ({first})");
                     let key = if first.starts_with("check failed") { "rebuild didn't match".to_string() } else { first.split(" (").next().unwrap_or(first).to_string() };
                     *why.entry(key).or_default() += 1;

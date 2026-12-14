@@ -177,10 +177,13 @@ For each file:
      part at its tap drill), one thread per threaded length, and the check allows for the
      grooves; a bolt or rod with no plain round face takes its axis from its end faces;
    - plates, levers and links: flat sections stacked along one direction (outline of
-     straight, round and elliptic walls, bosses, steps), each drawn and extruded, joined;
+     straight, round, elliptic and spline walls, bosses, steps), each drawn and extruded,
+     joined; a spline wall is drawn with Fusion's own control points and knots;
      drafted walls (up to 20°) as tapered extrudes; a round boss through several layers
      (a connecting rod's eye with rings either side) as one column; a round boss standing
      out of a plate's side joined after it;
+   - surfaces stored as free-form (NURBS) that are really flat, round, conical, spherical
+     or toroidal (common in Alibre parts and STEP imports) are read as those exact shapes;
    - rounded edges where a hole or a round wall meets a flat face, and the ball corners
      where such rounds meet, filleted after the sharp edge is built;
    - every hole, at any angle, with its counterbores and steps: holes alike (size,

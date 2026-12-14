@@ -69,6 +69,11 @@ fn sigs(b: &Brep, skip: &[usize]) -> Vec<Sig> {
         if f.area > 0.0 && long.is_finite() && long > 0.0 && f.area / long < 0.05 {
             continue;
         }
+        // (a polynomial spline swept straight and taken as a round only comes close to it:
+        // its fit moves with the face's trim, so it is no signature; the volume covers it)
+        if !matches!(f.surf, Surf::Plane { .. } | Surf::Other(_)) && f.extr.as_ref().is_some_and(|e| e.w.iter().all(|x| (x - e.w[0]).abs() < 1e-12)) {
+            continue;
+        }
         let s = match f.surf {
             Surf::Cyl { o, a, r } => {
                 let d = canon_dir(a);
@@ -185,6 +190,14 @@ pub fn compare(orig: &Brep, skip: &[usize], patch_faces: &[usize], orig_m: &Meas
     let thread_sigs: Vec<Sig> = thread_cyls.iter().map(|(d, f, r)| Sig::Cyl { d: canon_dir(*d), f: line_foot(*f, canon_dir(*d)), r: *r }).collect();
     let extra: Vec<&Sig> = b.iter().filter(|s| !all.iter().any(|t| same(s, t)) && !thread_sigs.iter().any(|t| same(s, t))).collect();
     if !missing.is_empty() || !extra.is_empty() {
+        if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+            for m in &missing {
+                eprintln!("check: not rebuilt: {}", describe(m));
+            }
+            for m in &extra {
+                eprintln!("check: not in the original: {}", describe(m));
+            }
+        }
         let mut why = Vec::new();
         if let Some(m) = missing.first() {
             why.push(format!("{} face(s) not rebuilt, e.g. {}", missing.len(), describe(m)));
