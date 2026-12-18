@@ -392,7 +392,8 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     return Err(format!("{name}: corners other than rolling ball"));
                 }
                 for set in v["sets"].as_array().ok_or(format!("{name}: no edges"))? {
-                    if set["kind"] != "edges" {
+                    // (a chamfer's set comes with its edges and no kind)
+                    if set["kind"] != "edges" && !(set["kind"].is_null() && set["edges"].is_object()) {
                         return Err(format!("{name}: a {} set", set["kind"]));
                     }
                     let mut edges: Vec<Value> = Vec::new();
@@ -406,7 +407,21 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     let terms = if set["edges"]["picks"]["kind"] == "named" { Vec::new() } else {
                         set["edges"]["picks"]["value"]["terms"].as_array().cloned().ok_or(format!("{name}: edges given another way"))?
                     };
-                    for t in &terms {
+                    // (a seed cadmpeg couldn't place on its own: the set's resolved
+                    // edges carry the points instead)
+                    let bare = terms.iter().flat_map(|t| t["seeds"].as_array().into_iter().flatten()).any(|sd| v3(&sd["witness"]["point"]).is_none());
+                    let resolved: Vec<[f64; 3]> = set["edges"]["picks"]["value"]["resolved"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|r| v3(&r["witness"]["point"]))
+                        .collect();
+                    if bare && !resolved.is_empty() {
+                        for w in &resolved {
+                            edges.push(json!([r6(w[0]), r6(w[1]), r6(w[2])]));
+                        }
+                    }
+                    for t in terms.iter().filter(|_| !(bare && !resolved.is_empty())) {
                         // (an operand group: its edges, each with a point on it)
                         if t["rule"]["kind"] != "explicit" && t["rule"]["value"] != "f3d:operand_group" {
                             return Err(format!("{name}: edges chosen by a {} rule", t["rule"]["kind"]));
