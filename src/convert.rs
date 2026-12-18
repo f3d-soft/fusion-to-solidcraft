@@ -803,11 +803,12 @@ pub struct Native {
 }
 
 /// The design with each body cadmpeg left unnamed ("cadmpeg_model", "cadmpeg_model (2)", ...)
-/// renamed after the component Fusion shows for the design; None when none is, or it can't be.
-fn fusion_body_names(o: &Options, work: &Path, sc: &Path) -> Option<(PathBuf, String)> {
+/// renamed after the component Fusion shows for the design, or the file (`src`) where Fusion
+/// keeps no name for it ("(Unsaved)"); None when it can't be.
+fn fusion_body_names(o: &Options, work: &Path, sc: &Path, src: &Path) -> Option<(PathBuf, String)> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let full = read_json(&work.join("full.cadir.json"))?;
-    let name = full["native"]["f3d"]["act_component_links"].as_array()?.iter().find_map(|l| l["display_name"].as_str().filter(|n| !n.trim().is_empty()))?.trim().to_string();
+    let name = crate::replay::design_name(&full, &src.file_stem()?.to_string_lossy())?;
     let mj = work.join("names.measure.json");
     let r = tools::run(&o.sc_cli, &["eval", &s(sc), "--json-out", &s(&mj), "--quiet", "--allow-errors"], work, o.timeout);
     if !(r.ok || unmeasured_only(&r)) {
@@ -1591,7 +1592,7 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
     // (a body cadmpeg could give no name, "cadmpeg_model", takes the name Fusion shows for the
     // design's component, as a one-body design's does)
     if fusion {
-        if let Some((named, name)) = fusion_body_names(o, &work, &chosen) {
+        if let Some((named, name)) = fusion_body_names(o, &work, &chosen, src) {
             chosen = named;
             out.note = out.note.replace("cadmpeg_model", &name);
         }

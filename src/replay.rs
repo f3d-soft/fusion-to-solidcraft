@@ -556,6 +556,17 @@ thread_local! {
 const TAPER_SIGN: f64 = -1.0;
 
 /// The second body a mirror makes.
+/// The name Fusion shows for the design's component (from cadmpeg's full decode, `native`),
+/// or, where Fusion keeps none for it ("(Unsaved)", a design never saved under a name of its
+/// own), the file's name (`file_stem`).
+pub fn design_name(full: &Value, file_stem: &str) -> Option<String> {
+    let shown = full["native"]["f3d"]["act_component_links"].as_array().and_then(|ls| {
+        ls.iter().find_map(|l| l["display_name"].as_str().map(str::trim).filter(|n| !n.is_empty() && *n != "(Unsaved)"))
+    });
+    let n = shown.unwrap_or(file_stem).trim();
+    (!n.is_empty()).then(|| n.to_string())
+}
+
 pub fn mirror_name(body: &str) -> String {
     format!("{body} (mirror)")
 }
