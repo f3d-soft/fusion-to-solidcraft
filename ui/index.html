@@ -50,6 +50,7 @@
           <h2>Options</h2>
           <label class="check" title="A part machined from a block or bar is rebuilt from SolidCraft features you can edit, and checked against the original. Anything else, or a rebuild that doesn't match, is imported as a solid."><input type="checkbox" id="native"> Rebuild as native SolidCraft features where possible</label>
           <label class="check" title="Deburring chamfers and rounds of 0.010 in (0.25 mm) or less, on outside edges and round the mouths of holes, have no bearing on the part. Left off, they don't stop a part being rebuilt as features; its edges there come out sharp."><input type="checkbox" id="ignore-breaks"> Leave off small edge breaks (0.010&Prime; or less)</label>
+          <label class="check" title="For an assembly, also save each of its parts once, at its own origin, as a design of its own, rebuilt as features where it can be. They go in a folder named after the assembly, with &quot;parts&quot; after its name."><input type="checkbox" id="parts"> Also save each part of an assembly on its own</label>
           <label class="check"><input type="checkbox" id="preview"> Save a preview picture (.png)</label>
           <label class="check"><input type="checkbox" id="timeline"> Save the Fusion timeline listing (.timeline.txt)</label>
           <label class="check"><input type="checkbox" id="save-step"> Save a STEP file beside it (for CAM)</label>
@@ -201,6 +202,7 @@
             <h3>Options</h3>
             <ul>
               <li><b>Rebuild as native SolidCraft features where possible</b>: a part machined from a block or bar (a block at any angle, a turned part, stacked plates, a hex or square fastener) is built again from SolidCraft features you can edit: holes with their counterbores, tapped holes named for their thread, pockets, slots, flats, chamfers and fillets. Its sketches are fully constrained (all but very large ones, such as a gear's teeth), so each size is a dimension you can change in SolidCraft's timeline. They are dimensioned as a drawing would be: sizes that repeat are tied together (holes of one size in a sketch share one diameter, a mirrored pair is held symmetric), and a turned part's profile is dimensioned as a lathe drawing, with lengths from its end faces, radii from the axis and chamfers by their size, so any one size can be changed on its own. From a Fusion file, a size that is the same as one of Fusion's dimensions is written as Fusion wrote it (<code>0.1875 in</code>, or <code>0.31 in / 2</code> for the radius of a diameter), with a comment naming that Fusion dimension and what it belonged to, and takes Fusion's name when it was one you gave it; in an inch design the other sizes that come to a whole ten-thousandth of an inch are written in inches too. Each rebuild is checked against the original (size to 0.01 mm, volume to 0.05 %); a body that doesn't match stays imported. Off, every part is imported as a plain solid.</li>
+              <li><b>Also save each part of an assembly on its own</b>: each part of an assembly, once and at its own origin, saved as a design of its own in a folder named &quot;&lt;assembly&gt; parts&quot; beside it, for an assembly you got from someone else and want as separate parts. The assembly itself is saved as before.</li>
               <li><b>Leave off small edge breaks (0.010&Prime; or less)</b>: deburring chamfers and rounds of 0.25 mm or less don't stop a part being rebuilt; those edges come out sharp.</li>
               <li><b>Save a preview picture (.png)</b> beside each .sc.</li>
               <li><b>Save the Fusion timeline listing (.timeline.txt)</b>: the order and kinds of Fusion's features and their named parameters, for reference (Fusion files only).</li>
@@ -254,7 +256,7 @@
           <section id="h-cli">
             <h3>Command line</h3>
             <p>For scripts, <code>f3dconvert.exe</code> in the install folder also runs without its window:</p>
-            <pre>f3dconvert --cli [--no-native] [--overwrite] [--keep-breaks] -o OUTFOLDER FILES-OR-FOLDERS
+            <pre>f3dconvert --cli [--no-native] [--overwrite] [--keep-breaks] [--parts] -o OUTFOLDER FILES-OR-FOLDERS
 f3dconvert --fastener FAMILY SIZE LENGTH|- OUTFOLDER
 f3dconvert --view FILE OUT.json</pre>
             <p><code>--cli</code> converts with a preview picture and timeline listing for each file and exits with the number that failed. <code>--fastener</code> makes one fastener (for example <code>iso4017 M8 30</code>, or <code>ba_nut 8BA -</code> for a part with no length). <code>--view</code> writes what the View part card shows.</p>

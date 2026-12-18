@@ -23,6 +23,8 @@ pub struct Options {
     pub breaks: f64,
     /// Each component of an assembly once, at its own origin (see `cad::to_step_at_origin`).
     pub at_origin: bool,
+    /// Also write each part of an assembly as a design of its own, in "<name> parts".
+    pub parts: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -667,6 +669,30 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
         orig_m
     };
     let _ = std::fs::write(work.join("orig.bbox.json"), serde_json::to_vec(&json!(orig_m.bbox)).unwrap());
+    // Fusion's own timeline first, replayed step by step, when it can be; checked as any rebuild
+    if let Some(cadir) = REPLAY_FROM.with(|r| r.borrow().clone()) {
+        match read_json(&cadir).ok_or_else(|| "no timeline".to_string()).and_then(|d| crate::replay::script(&d, body)) {
+            Ok(cmds) => {
+                let script = json!({"commands": cmds});
+                match build_check(o, work, &orig, orig_m, &recognise::empty_plan(), &script) {
+                    Ok(()) => {
+                        eprintln!("  {body}: Fusion's timeline replayed ({} steps)", cmds.len());
+                        return Ok((cmds, 0, 0, 0));
+                    }
+                    Err(e) => {
+                        if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                            eprintln!("  replay of {body}: {}", e.lines().next().unwrap_or(""));
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                    eprintln!("  replay of {body}: {e}");
+                }
+            }
+        }
+    }
     // The recogniser's plans in turn: one that won't build or doesn't check gives way to the
     // next it finds (a newer way of seeing the part may find a plan SolidCraft can't build,
     // where an older one's would). The first plan's reason is the one given if none does.
@@ -696,8 +722,15 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
     Err(first_plan_err.unwrap_or_else(|| "no plan".into()))
 }
 
+thread_local! {
+    /// Set when a body was kept as Fusion's first steps plus fixed imported pieces: the note.
+    static PARTIAL_REPLAY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// The design's full decode (cadmpeg), its timeline to replay, for a one-body Fusion design.
+    static REPLAY_FROM: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 /// How many of the recogniser's plans a body is tried with.
-const PLANS_TRIED: usize = 3;
+const PLANS_TRIED: usize = 4;
 
 /// Build one plan (constrained sketches first) and check it.
 fn build_plan(o: &Options, work: &Path, body: &str, orig: &brep::Brep, orig_m: &verify::Measure, plan: &recognise::Plan) -> Result<(Vec<Value>, usize, usize, usize), String> {
@@ -767,6 +800,268 @@ pub struct Native {
     pub rebuilt: usize,
     pub total: usize,
     pub summary: String,
+}
+
+/// The design with each body cadmpeg left unnamed ("cadmpeg_model", "cadmpeg_model (2)", ...)
+/// renamed after the component Fusion shows for the design; None when none is, or it can't be.
+fn fusion_body_names(o: &Options, work: &Path, sc: &Path) -> Option<(PathBuf, String)> {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let full = read_json(&work.join("full.cadir.json"))?;
+    let name = full["native"]["f3d"]["act_component_links"].as_array()?.iter().find_map(|l| l["display_name"].as_str().filter(|n| !n.trim().is_empty()))?.trim().to_string();
+    let mj = work.join("names.measure.json");
+    let r = tools::run(&o.sc_cli, &["eval", &s(sc), "--json-out", &s(&mj), "--quiet", "--allow-errors"], work, o.timeout);
+    if !(r.ok || unmeasured_only(&r)) {
+        return None;
+    }
+    let v = read_json(&mj)?;
+    let m = if v.get("bodies").is_some() { &v } else { &v["measure"] };
+    let unnamed: Vec<String> = m["bodies"].as_array()?.iter().filter_map(|b| b["name"].as_str()).filter(|n| *n == "cadmpeg_model" || n.starts_with("cadmpeg_model (")).map(String::from).collect();
+    if unnamed.is_empty() {
+        return None;
+    }
+    let script = work.join("names.json");
+    std::fs::write(&script, serde_json::to_vec(&json!({"commands": [{"command": "body.rename", "params": {"bodies": unnamed, "name": name}}]})).ok()?).ok()?;
+    let out = work.join("named-bodies.sc");
+    let r = tools::run(&o.sc_cli, &["run", &s(&script), "--in", &s(sc), "--save", &s(&out), "--quiet", "--allow-errors"], work, o.timeout);
+    ((r.ok || unmeasured_only(&r)) && out.exists()).then_some((out, name))
+}
+
+/// A two-body design whose timeline ends by mirroring one body as the other (a casting pattern's
+/// two halves): either half rebuilt (Fusion's timeline up to the mirror, the recogniser, or the
+/// partial replay), the mirror added, the mirrored body checked against the other half.
+#[allow(clippy::too_many_arguments)]
+fn halves(o: &Options, work: &Path, isc: &Path, bodies: &[(String, verify::Measure)], specs: &[(f64, String)], full: &Path, plane: ([f64; 3], [f64; 3]), log: &dyn Fn(String)) -> Result<Native, String> {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let t = o.timeout;
+    let exports: Vec<Value> = (0..2).map(|i| json!({"command": "file.export_step", "params": {"path": s(&work.join(format!("h{i}")).join("orig.step")), "bodies": [bodies[i].0.clone()]}})).collect();
+    for i in 0..2 {
+        let _ = std::fs::create_dir_all(work.join(format!("h{i}")));
+    }
+    let ex = work.join("export-h.json");
+    std::fs::write(&ex, serde_json::to_vec(&json!({"commands": exports})).unwrap()).map_err(|e| e.to_string())?;
+    let r = tools::run(&o.sc_cli, &["run", &s(&ex), "--in", &s(isc), "--quiet"], work, t);
+    if !(r.ok || unmeasured_only(&r)) {
+        return Err("SolidCraft could not export the halves".into());
+    }
+    let mut why = String::new();
+    for i in 0..2 {
+        let (me, other) = (&bodies[i], &bodies[1 - i]);
+        let dir = work.join(format!("h{i}"));
+        let step = dir.join("orig.step");
+        if !step.exists() {
+            continue;
+        }
+        REPLAY_FROM.with(|r| *r.borrow_mut() = Some(full.to_path_buf()));
+        crate::replay::HALF_ONLY.with(|h| h.set(true));
+        let mut note: Option<String> = None;
+        let made = match one_body(o, &dir, &step, &me.0, &me.1, specs) {
+            Ok((cmds, ..)) => Ok(cmds),
+            Err(e) => match partial_replay(o, &dir.join("partial"), &step, &me.0, &me.1, full) {
+                Ok((cmds, n, stop, driving)) => {
+                    let rest = if driving { "the rest of the shape imported as fixed pieces" } else { "kept for reference: the shape itself imported after them" };
+                    note = Some(format!("one of a mirrored pair: Fusion's first {n} step(s) of {} kept as features, {rest} (the replay stopped at {stop}); {}, its mirror image, left out", me.0, other.0));
+                    Ok(cmds)
+                }
+                Err(pe) => {
+                    if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                        eprintln!("  half {}: partial replay: {pe}", me.0);
+                    }
+                    Err(e)
+                }
+            },
+        };
+        crate::replay::HALF_ONLY.with(|h| h.set(false));
+        REPLAY_FROM.with(|r| *r.borrow_mut() = None);
+        let cmds = match made {
+            Ok(c) => c,
+            Err(e) => {
+                why = e;
+                continue;
+            }
+        };
+        // (the other half is only its mirror image, kept in Fusion to print or cut the pair: the
+        // design is the one half; the mirror is made here only to check that it is that)
+        let mut checked = cmds.clone();
+        checked.push(json!({"command": "solid.mirror", "params": {"bodies": [me.0.clone()], "plane": {"origin": plane.0, "normal": plane.1}, "body_name": other.0.clone(), "name": "Mirror (other half)"}}));
+        let check_p = work.join("mirror-check.json");
+        std::fs::write(&check_p, serde_json::to_vec_pretty(&json!({"commands": checked})).unwrap()).map_err(|e| e.to_string())?;
+        let fj = work.join("mirror-check.measure.json");
+        let r = tools::run(&o.sc_cli, &["run", &s(&check_p), "--json-out", &s(&fj), "--quiet", "--allow-errors"], work, t);
+        if !(r.ok || unmeasured_only(&r)) {
+            why = "SolidCraft could not mirror the half".into();
+            continue;
+        }
+        // (the mirrored half against the other half as Fusion has it)
+        let v = read_json(&fj).unwrap_or(Value::Null);
+        let m = if v.get("bodies").is_some() { &v } else { &v["measure"] };
+        let bs = m["bodies"].as_array().cloned().unwrap_or_default();
+        if bs.len() != 2 {
+            why = format!("the half and its mirror came out as {} bodies", bs.len());
+            continue;
+        }
+        let Some(mb) = bs.iter().find(|b| b["name"] == other.0.as_str()) else {
+            why = "the mirrored half has another name".into();
+            continue;
+        };
+        let ov = other.1.volume;
+        let mv = mb["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+        let vol_ok = ov.is_nan() || (mv - ov).abs() <= 1e-3 * ov.abs().max(1.0);
+        let bb = |k: &str| mb["bbox"][k].as_array().map(|a| a.iter().filter_map(|x| x.as_f64()).collect::<Vec<_>>()).unwrap_or_default();
+        let (lo, hi) = (bb("min"), bb("max"));
+        let ob = other.1.bbox;
+        let tol = 1e-3 * (0..3).map(|k| ob[k + 3] - ob[k]).fold(0.0, f64::max).max(1.0);
+        let box_ok = lo.len() == 3 && hi.len() == 3 && (0..3).all(|k| !ob[k].is_finite() || ((lo[k] - ob[k]).abs() <= tol && (hi[k] - ob[k + 3]).abs() <= tol));
+        if !(vol_ok && box_ok) {
+            why = format!("the mirrored half isn't the other half (volume {mv:.3} against {ov:.3} mm3)");
+            continue;
+        }
+        let script_p = work.join("final.json");
+        std::fs::write(&script_p, serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
+        let sc = work.join("native.sc");
+        let r = tools::run(&o.sc_cli, &["run", &s(&script_p), "--save", &s(&sc), "--quiet", "--allow-errors"], work, t);
+        if !(r.ok || unmeasured_only(&r)) || !sc.exists() {
+            why = "SolidCraft could not save the half".into();
+            continue;
+        }
+        let summary = format!("one of a mirrored pair: {} rebuilt as SolidCraft features and checked; {}, its mirror image, left out", me.0, other.0);
+        match note {
+            Some(n) => {
+                log(format!("  {}: {n}", me.0));
+                PARTIAL_REPLAY.with(|p| *p.borrow_mut() = Some(n));
+            }
+            None => log(format!("  {summary}")),
+        }
+        return Ok(Native { sc, rebuilt: 1, total: 1, summary });
+    }
+    Err(if why.is_empty() { "neither half could be rebuilt".into() } else { why })
+}
+
+/// A body Fusion's timeline can't be replayed to the end for: its steps as far as they go, as
+/// SolidCraft features, then what the rest of the timeline cut away and added, as fixed pieces
+/// imported from STEP (the original less the start, the start less the original), cut from and
+/// joined to it. A change to those first steps' sizes carries through; the pieces stay as they
+/// are. Checked against the original as any rebuild. Gives the commands, how many solid steps
+/// were kept and where the replay stopped.
+fn partial_replay(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::Measure, cadir: &Path) -> Result<(Vec<Value>, usize, String, bool), String> {
+    let s = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let t = o.timeout;
+    let d = read_json(cadir).ok_or("no timeline")?;
+    let (pre, n, stop) = crate::replay::script_upto(&d, body)?;
+    let why = stop.unwrap_or_else(|| "the check".into());
+    let _ = std::fs::create_dir_all(work);
+    let (fc, tsv) = face_table(o, step, work)?;
+    let orig = brep::load(&fc, &tsv)?;
+    let ins = |p: &Path, name: &str| json!({"command": "file.insert_step", "params": {"path": s(p), "link": false, "flatten": true, "name": name}});
+    // (the bodies a script leaves, by name)
+    let k = std::cell::Cell::new(0);
+    // (the pieces are worked out without SolidCraft's full check, which refuses a boolean with an
+    // original that fails it, as a modelled thread's faces can; the finished part is checked)
+    let names_v = |cmds: &[Value], lax: bool| -> Result<Vec<(String, f64)>, String> {
+        k.set(k.get() + 1);
+        let sp = work.join(format!("pr{}.json", k.get()));
+        let mj = work.join(format!("pr{}.measure.json", k.get()));
+        std::fs::write(&sp, serde_json::to_vec(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
+        let (sp_, mj_) = (s(&sp), s(&mj));
+        let mut args = vec!["run", sp_.as_str(), "--json-out", mj_.as_str(), "--quiet"];
+        if lax {
+            args.extend(["--validation", "off"]);
+        }
+        let r = tools::run(&o.sc_cli, &args, work, t);
+        if !(r.ok || unmeasured_only(&r)) {
+            return Err(format!("SolidCraft refused it: {}", r.text.lines().find(|l| l.contains("error")).unwrap_or("").trim()));
+        }
+        let v = read_json(&mj).ok_or("no measurement")?;
+        let m = if v.get("bodies").is_some() { &v } else { &v["measure"] };
+        Ok(m["bodies"].as_array().map(|bs| bs.iter().filter_map(|b| Some((b["name"].as_str()?.to_string(), b["volume_mm3"].as_f64().unwrap_or(0.0)))).collect()).unwrap_or_default())
+    };
+    let names = |cmds: &[Value]| names_v(cmds, false);
+    // (a step SolidCraft can't build, as a round larger than it allows, ends the start too:
+    // the start is cut back a solid step at a time until it builds)
+    let mut pre = pre;
+    let mut n = n;
+    let mut why = why;
+    let (mut with_orig, all) = loop {
+        let mut w = pre.clone();
+        w.push(ins(step, "Original"));
+        match names(&w) {
+            Ok(a) => break (w, a),
+            Err(e) => {
+                let Some(k) = pre.iter().rposition(|c| c["command"].as_str().is_some_and(|x| x.starts_with("solid."))) else { return Err(e) };
+                let makes = |c: &Value| matches!(c["command"].as_str(), Some("solid.extrude" | "solid.revolve"));
+                if !pre[..k].iter().any(makes) {
+                    return Err(e);
+                }
+                if makes(&pre[k]) {
+                    n -= 1;
+                }
+                let failed = pre[k]["params"]["name"].as_str().unwrap_or("a step").to_string();
+                // (the sketch drawn for it goes with it)
+                let mut cut_at = k;
+                while cut_at > 0 && pre[cut_at - 1]["command"].as_str().is_some_and(|x| x.starts_with("sketch.")) {
+                    cut_at -= 1;
+                }
+                pre.truncate(cut_at);
+                why = format!("{failed}: SolidCraft can't build it");
+            }
+        }
+    };
+    let _ = &mut with_orig;
+    let others: Vec<&String> = all.iter().map(|(n, _)| n).filter(|n| n.as_str() != body).collect();
+    if others.len() != 1 || !all.iter().any(|(n, _)| n == body) {
+        return Err(format!("the start and the original aren't one body each ({} bodies)", all.len()));
+    }
+    let orig_name = others[0].clone();
+    // (target less tool, kept as a STEP: None when nothing is left)
+    let tiny = 1e-6 * orig_m.volume.abs().max(1.0);
+    let piece = |target: &str, tool: &str, file: &str| -> Result<Option<PathBuf>, String> {
+        let mut c = with_orig.clone();
+        c.push(json!({"command": "solid.combine", "params": {"target": target, "tools": [tool], "operation": "cut", "keep_tools": true, "name": "Difference"}}));
+        let left: Vec<(String, f64)> = names_v(&c, true)?.into_iter().filter(|(n, _)| n != tool).collect();
+        if left.iter().map(|(_, v)| v).sum::<f64>() <= tiny {
+            return Ok(None);
+        }
+        let out = work.join(file);
+        c.push(json!({"command": "file.export_step", "params": {"path": s(&out), "bodies": left.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>()}}));
+        names_v(&c, true)?;
+        Ok(out.exists().then_some(out))
+    };
+    let patched = || -> Result<Vec<Value>, String> {
+    let cut = piece(body, &orig_name, "later-cuts.step")?;
+    let add = piece(&orig_name, body, "later-additions.step")?;
+    if cut.is_none() && add.is_none() {
+        return Err("the start is already the whole part".into());
+    }
+    let mut fin = pre.clone();
+    for (p, op, name) in [(cut, "cut", "Later cuts"), (add, "join", "Later additions")] {
+        let Some(p) = p else { continue };
+        let before: Vec<String> = names(&fin)?.into_iter().map(|(n, _)| n).collect();
+        fin.push(ins(&p, &format!("{name} (imported)")));
+        let tools_: Vec<String> = names(&fin)?.into_iter().map(|(n, _)| n).filter(|n| !before.contains(n)).collect();
+        if tools_.is_empty() {
+            return Err(format!("{name}: nothing came in"));
+        }
+        fin.push(json!({"command": "solid.combine", "params": {"target": body, "tools": tools_, "operation": op, "name": name}}));
+    }
+    build_check(o, work, &orig, orig_m, &recognise::empty_plan(), &json!({"commands": fin}))?;
+    Ok(fin)
+    };
+    match patched() {
+        Ok(fin) => Ok((fin, n, why, true)),
+        Err(e) => {
+            if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                eprintln!("  partial replay with fixed pieces: {e}");
+            }
+            // (SolidCraft can't cut or join the pieces: the first steps stay in the history for
+            // reference, their body removed, and the whole shape is imported after them)
+            let mut fin = pre.clone();
+            fin.push(json!({"command": "solid.remove", "params": {"bodies": [body], "name": "Remove the replayed start"}}));
+            fin.push(ins(step, "Rest of the design (imported)"));
+            // (the shape is the import itself, as the converter would give it alone: it only has
+            // to build, measured or not)
+            names(&fin)?;
+            Ok((fin, n, why, false))
+        }
+    }
 }
 
 /// Save one body's checked rebuild as a design of its own.
@@ -853,7 +1148,11 @@ fn rebuild_solids(o: &Options, work: &Path, step: &Path, specs: &[(f64, String)]
         let _ = std::fs::create_dir_all(&dir);
         // (Fusion's timeline guides a design of one body only)
         recognise::FUSION_FIRST.with(|g| *g.borrow_mut() = if n == 1 { first.to_string() } else { String::new() });
+        let full = work.join("full.cadir.json");
+        let one = n == 1 && full.exists() && std::env::var_os("F3DCONVERT_NO_REPLAY").is_none();
+        REPLAY_FROM.with(|r| *r.borrow_mut() = one.then(|| full.clone()));
         let r = one_body(o, &dir, path, &name, &m, specs);
+        REPLAY_FROM.with(|r| *r.borrow_mut() = None);
         recognise::FUSION_FIRST.with(|g| g.borrow_mut().clear());
         let (cmds, np, nh, nb) = r.map_err(|e| format!("{name}: {e}"))?;
         let unchecked = if m.volume.is_nan() { ", volume not checked: nothing could measure the original" } else { "" };
@@ -924,9 +1223,51 @@ fn native(o: &Options, work: &Path, src: &Path, step: &Path, isc: &Path, bodies:
                     },
                 }
             }
-            r => r?,
+            Ok(x) => x,
+            Err(e) => {
+                // Fusion's timeline as far as it goes, the rest of the shape as fixed pieces
+                let Some(full) = REPLAY_FROM.with(|r| r.borrow().clone()) else { return Err(e) };
+                match partial_replay(o, &work.join("partial"), step, &bodies[0].0, &bodies[0].1, &full) {
+                    Ok((cmds, n, why, driving)) => {
+                        let rest = if driving { "the rest of the shape imported as fixed pieces" } else { "kept for reference: the shape itself imported after them" };
+                        let note = format!("Fusion's first {n} step(s) kept as features, {rest} (the replay stopped at {why}); not rebuilt: {}", e.lines().next().unwrap_or(""));
+                        log(format!("  partial replay: Fusion's first {n} step(s) kept as features, {rest} (stopped at {why})"));
+                        let script_p = work.join("final.json");
+                        std::fs::write(&script_p, serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
+                        let sc = work.join("native.sc");
+                        let r = tools::run(&o.sc_cli, &["run", &s(&script_p), "--save", &s(&sc), "--quiet", "--allow-errors"], work, t);
+                        if !(r.ok || unmeasured_only(&r)) || !sc.exists() {
+                            return Err(e);
+                        }
+                        PARTIAL_REPLAY.with(|p| *p.borrow_mut() = Some(note));
+                        return Ok(Native { sc, rebuilt: 1, total: 1, summary: String::new() });
+                    }
+                    Err(pe) => {
+                        if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                            eprintln!("  partial replay: {pe}");
+                        }
+                        return Err(e);
+                    }
+                }
+            }
         };
         return save_lone(o, work, cmds, np, nh, nb, log);
+    }
+
+    // A pattern half and its mirror (Fusion's timeline ends with the mirror): one half rebuilt,
+    // the other mirrored from it, the two kept apart as Fusion keeps them.
+    if bodies.len() == 2 && body_count == 2 && std::env::var_os("F3DCONVERT_NO_REPLAY").is_none() {
+        let full = work.join("full.cadir.json");
+        if let Some(plane) = read_json(&full).and_then(|d| crate::replay::final_mirror(&d)) {
+            match halves(o, work, isc, bodies, specs, &full, plane, log) {
+                Ok(n) => return Ok(n),
+                Err(e) => {
+                    if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                        eprintln!("pattern half and its mirror: {e}");
+                    }
+                }
+            }
+        }
     }
 
     // An assembly: each part rebuilt once where it was drawn, then moved into place.
@@ -1203,7 +1544,11 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
             // (Fusion's timeline guides a design of one body; an assembly's steps are its parts')
             let guide = if bodies.len() == 1 && count == 1 { first.clone() } else { String::new() };
             recognise::FUSION_FIRST.with(|g| *g.borrow_mut() = guide);
+            let full = work.join("full.cadir.json");
+            let one = bodies.len() == 1 && count == 1 && full.exists() && std::env::var_os("F3DCONVERT_NO_REPLAY").is_none();
+            REPLAY_FROM.with(|r| *r.borrow_mut() = one.then(|| full.clone()));
             let made = native(o, &work, src, &step, &isc, &bodies, count, &specs, log);
+            REPLAY_FROM.with(|r| *r.borrow_mut() = None);
             recognise::FUSION_FIRST.with(|g| g.borrow_mut().clear());
             Some(made)
         }
@@ -1222,9 +1567,14 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
                         let inch = if k_in > 0 { format!("; {k_in} length(s) in inches") } else { String::new() };
                         log(format!("  {k} size(s) given as Fusion gave them{inch}"));
                     }
-                    if n.rebuilt == n.total {
+                    if let Some(note) = PARTIAL_REPLAY.with(|p| p.borrow_mut().take()) {
+                        out.result = "partial".into();
+                        out.note = note;
+                    } else if n.rebuilt == n.total {
                         out.result = "native".into();
-                        out.note = if n.total == 1 {
+                        out.note = if !n.summary.is_empty() {
+                            n.summary.clone()
+                        } else if n.total == 1 {
                             "rebuilt as SolidCraft features and checked".into()
                         } else {
                             format!("all {} bodies rebuilt as SolidCraft features and checked", n.total)
@@ -1238,6 +1588,14 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
             }
     }
 
+    // (a body cadmpeg could give no name, "cadmpeg_model", takes the name Fusion shows for the
+    // design's component, as a one-body design's does)
+    if fusion {
+        if let Some((named, name)) = fusion_body_names(o, &work, &chosen) {
+            chosen = named;
+            out.note = out.note.replace("cadmpeg_model", &name);
+        }
+    }
     if let Err(e) = std::fs::copy(&chosen, &dest) {
         out.result = "failed".into();
         out.note = format!("can't write {}: {e}", dest.display());
@@ -1268,6 +1626,27 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
     if o.preview {
         let png = dest_dir.join(format!("{name}.png"));
         let _ = tools::run(&o.sc_cli, &["snapshot", "--in", &s(&dest), "--out", &s(&png), "--view", "iso", "--width", "800", "--height", "600", "--no-grid"], &work, t);
+    }
+    // (an assembly's parts, each once and at its own origin, as designs of their own)
+    if o.parts && out.result != "failed" {
+        match cad::parts_to_steps(src, &work.join("parts"), t) {
+            Ok(parts) if !parts.is_empty() => {
+                let folder = dest_dir.join(format!("{name} parts"));
+                let _ = std::fs::create_dir_all(&folder);
+                let po = Options { out_dir: Some(folder.clone()), parts: false, timeline: false, ..o.clone() };
+                let mut native = 0;
+                for (pn, ps) in &parts {
+                    let r = convert(ps, &po, &|_| {});
+                    if r.result == "native" {
+                        native += 1;
+                    }
+                    log(format!("    part {pn}: {} ({})", r.result, r.note.lines().next().unwrap_or("")));
+                }
+                log(format!("  parts: {} part(s) in {} ({native} native)", parts.len(), folder.display()));
+            }
+            Ok(_) => {}
+            Err(e) => log(format!("  parts: not written ({e})")),
+        }
     }
     if std::env::var_os("F3DCONVERT_KEEP").is_none() {
         if std::env::var_os("F3D_KEEP").is_none() { let _ = std::fs::remove_dir_all(&work); }

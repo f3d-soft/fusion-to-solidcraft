@@ -28,6 +28,19 @@ tapped and counterbored holes, pockets and slots.
   sections, a hex or square for fasteners) and its features (holes at any angle with their
   counterbores, tapped holes, threads, pockets, slots, bosses, flats, chamfers and fillets)
   and builds the body again from those.
+- **Replays Fusion's timeline.** A one-body Fusion design is first rebuilt the way Fusion
+  built it, step by step from its own timeline: its sketches on their planes, extrudes (one
+  way or symmetric, drafted, or starting off the sketch plane; new body, cut, join or
+  intersect), revolves, fillets and chamfers on the same edges, shells and mirrors. The
+  result is checked like any rebuild; a design with a step the replay can't make yet
+  (patterns, threads, text and others), or whose replay doesn't check, is recognised from
+  its shape as before. A part that would otherwise come in imported keeps Fusion's first
+  steps as features: the rest of the shape is added as fixed pieces, or imported after them.
+- **Mirrored pairs come out as one half.** A Fusion part kept as a body and its mirror
+  image (casting-pattern halves, left- and right-hand print pairs) is converted as the one
+  half; bodies take Fusion's own names.
+- **Splits assemblies into parts** (option). Each distinct part of an assembly is written as
+  its own design in a "<name> parts" folder beside it, rebuilt natively where it can be.
 - **Checks every rebuilt body.** Each rebuild is compared face by face with the original:
   size to 0.01 mm, volume to 0.05 %. Only bodies that pass replace their imports; the rest
   stay imported, with the reason given. Each design is reported **Native**, **Partly
@@ -108,9 +121,9 @@ separate cadmpeg program is run), pinned to one commit (0.7.4+, `d0e427b`):
   window, the log.
 - The fastener maker and the drawing tools, which don't use cadmpeg at all.
 
-**What neither does yet.** Fusion's sketches and feature history can't be replayed:
-cadmpeg reads the timeline's order and dimensions but not the sketch geometry, so the
-rebuild works from the finished shape, not from Fusion's history. A newer cadmpeg that
+**What neither does yet.** Only part of Fusion's history is replayed (sketches, extrudes,
+revolves, fillets, chamfers, shells and mirrors, one-body designs); the rest is rebuilt from the finished
+shape. A newer cadmpeg that
 reads more of Fusion's files can be taken by moving the pinned commit (see
 [cadmpeg](#cadmpeg) below).
 
@@ -250,8 +263,8 @@ pockets other than their upright corners, holes whose drill point breaks into a 
 diameters, free-form surfaces, pockets at an angle to the stock or with floors at several
 depths, threads as cut grooves, patterns (each hole is its own feature) and named
 parameters for the dimensions. Rebuilt bodies of an assembly sit at the design's top level, not in their
-components. Fusion's sketches and feature history can't be replayed:
-cadmpeg reads the timeline's order and dimensions but not the sketch geometry yet.
+components. The timeline replay covers one-body designs and sketches, extrudes, revolves,
+fillets, chamfers, shells and mirrors only.
 
 ## Files
 

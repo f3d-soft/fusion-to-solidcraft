@@ -21,6 +21,7 @@ mod fasteners;
 mod hull;
 mod ini;
 mod recognise;
+mod replay;
 mod tools;
 mod verify;
 mod view;
@@ -68,6 +69,7 @@ fn get_state() -> Value {
         "save_step": flag(&ini, "save_step", true),
         "overwrite": flag(&ini, "overwrite", false),
         "ignore_breaks": flag(&ini, "ignore_breaks", true),
+        "parts": flag(&ini, "parts", false),
         "recurse": flag(&ini, "recurse", true),
         "show_added": flag(&ini, "show_added", true),
         "check_updates": flag(&ini, "check_updates", true),
@@ -130,6 +132,8 @@ struct Job {
     overwrite: bool,
     #[serde(default = "yes")]
     ignore_breaks: bool,
+    #[serde(default)]
+    parts: bool,
     out_folder: Option<String>,
 }
 
@@ -153,6 +157,7 @@ fn options(j: &Job) -> convert::Options {
         timeout: Duration::from_secs(1800),
         breaks: if j.ignore_breaks { BREAKS_MM } else { 0.0 },
         at_origin: false,
+        parts: j.parts,
     }
 }
 
@@ -320,6 +325,7 @@ fn cli(args: &[String]) -> i32 {
     let mut overwrite = false;
     let mut breaks = BREAKS_MM;
     let mut at_origin = false;
+    let mut parts = false;
     let mut out_dir = None;
     let mut inputs = Vec::new();
     let mut it = args.iter();
@@ -329,6 +335,7 @@ fn cli(args: &[String]) -> i32 {
             "--overwrite" => overwrite = true,
             "--keep-breaks" => breaks = 0.0,
             "--at-origin" => at_origin = true,
+            "--parts" => parts = true,
             "-o" => out_dir = it.next().map(|d| std::path::absolute(d).unwrap_or_else(|_| PathBuf::from(d))),
             _ => inputs.push(PathBuf::from(a)),
         }
@@ -353,6 +360,7 @@ fn cli(args: &[String]) -> i32 {
         timeout: Duration::from_secs(1800),
         breaks,
         at_origin,
+        parts,
     };
     let mut bad = 0;
     for f in &files {
@@ -368,6 +376,34 @@ fn cli(args: &[String]) -> i32 {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // (Fusion's timeline as the replay's SolidCraft commands, from a full decode: for testing)
+    if args.first().map(|a| a == "--replay-script").unwrap_or(false) && args.len() > 2 {
+        let d: Value = serde_json::from_slice(&std::fs::read(&args[1]).unwrap_or_default()).unwrap_or(Value::Null);
+        match replay::script_upto(&d, "Body") {
+            Ok((c, n, stop)) => {
+                let _ = std::fs::write(&args[2], serde_json::to_vec_pretty(&json!({"commands": c})).unwrap());
+                if let Some(e) = stop {
+                    eprintln!("stopped after {n} solid step(s): {e}");
+                    std::process::exit(2);
+                }
+                std::process::exit(0);
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
+    // (Fusion's full design layer, timeline included, as cadmpeg decodes it: for surveys)
+    if args.first().map(|a| a == "--dump-full").unwrap_or(false) && args.len() > 2 {
+        match cad::to_cadir_full(Path::new(&args[1]), Path::new(&args[2]), Duration::from_secs(300)) {
+            Ok(()) => std::process::exit(0),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+    }
     if args.first().map(|a| a == "--plan").unwrap_or(false) && args.len() > 1 {
         // re-plan from a kept work folder (F3DCONVERT_KEEP=1): orig.cadir.json, orig.faces.tsv, import.measure.json
         let w = PathBuf::from(&args[1]);

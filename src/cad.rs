@@ -45,6 +45,57 @@ impl<T: std::io::Read + std::io::Seek> ReadSeek for T {}
 
 /// Read a Fusion, STEP or Alibre file.
 pub fn load(path: &Path, depth: DecodeDemand) -> Result<Doc, String> {
+    match load_from(path, depth, None) {
+        // A Fusion file saved with the Manufacture workspace active keeps its design under
+        // "FusionAssetName" but its preview under "FusionAssetName[Active]", and cadmpeg refuses the
+        // name that resolves to two folders. Read a copy without that stray preview instead.
+        Err(e) if e.contains("resolves to multiple archive folders") => match cam_save_copy(path) {
+            Some(bytes) => load_from(path, depth, Some(bytes)).map_err(|e2| format!("{e} (and without the stray preview: {e2})")),
+            None => Err(e),
+        },
+        r => r,
+    }
+}
+
+/// The Fusion file's bytes without entries under "X[Active]/" where "X/" also exists, when every
+/// such entry is a preview picture; None when the file has no such entries.
+fn cam_save_copy(path: &Path) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
+    let mut z = zip::ZipArchive::new(File::open(path).ok()?).ok()?;
+    let names: Vec<String> = (0..z.len()).filter_map(|i| z.by_index_raw(i).ok().map(|f| f.name().to_string())).collect();
+    let tops: std::collections::HashSet<&str> = names.iter().filter_map(|n| n.split_once('/').map(|(t, _)| t)).collect();
+    let stray = |n: &str| {
+        n.split_once('/').is_some_and(|(t, rest)| {
+            t.strip_suffix("[Active]").is_some_and(|base| tops.contains(base)) && (rest.is_empty() || rest.starts_with("Previews/"))
+        })
+    };
+    let dropped: Vec<&String> = names.iter().filter(|n| stray(n)).collect();
+    let all_previews = names.iter().all(|n| {
+        n.split_once('/').map_or(true, |(t, rest)| !(t.strip_suffix("[Active]").is_some_and(|b| tops.contains(b))) || stray(n) || rest.is_empty())
+    });
+    if dropped.is_empty() || !all_previews {
+        return None;
+    }
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).ok()?;
+        let name = f.name().to_string();
+        if stray(&name) {
+            continue;
+        }
+        if f.is_dir() {
+            out.add_directory(name, zip::write::SimpleFileOptions::default()).ok()?;
+            continue;
+        }
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        out.start_file(name, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).ok()?;
+        out.write_all(&buf).ok()?;
+    }
+    Some(out.finish().ok()?.into_inner())
+}
+
+fn load_from(path: &Path, depth: DecodeDemand, bytes: Option<Vec<u8>>) -> Result<Doc, String> {
     let catalog = InputCatalog::with_builtins();
     let options = options(depth);
     let arena = DecodeArena::new();
@@ -54,7 +105,10 @@ pub fn load(path: &Path, depth: DecodeDemand) -> Result<Doc, String> {
     let alibre = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("ad_prt"));
     let mut file: Box<dyn ReadSeek> = match alibre.then(|| std::fs::read(path).ok()).flatten().and_then(|b| crate::alibre::imported_body(&b)) {
         Some(sab) => Box::new(std::io::Cursor::new(sab)),
-        None => Box::new(opened),
+        None => match bytes {
+            Some(b) => Box::new(std::io::Cursor::new(b)),
+            None => Box::new(opened),
+        },
     };
     let mut prefix = cadmpeg_container::compound::read_detection_prefix(&ctx, &mut file, DETECTION_PREFIX_LEN).map_err(|e| e.to_string())?;
     let resolved = catalog
@@ -321,6 +375,65 @@ pub fn to_step_at_origin(src: &Path, out: &Path, timeout: std::time::Duration) -
         }
         d.write(Format::Step, &out, true)?;
         alibre_units(&src, &out)
+    })
+}
+
+/// Each part of an assembly (a product with bodies of its own) written once to a STEP of its own
+/// in `dir`, at its own origin, named after the part: (name, path). Empty when the file holds
+/// fewer than two parts.
+pub fn parts_to_steps(src: &Path, dir: &Path, timeout: std::time::Duration) -> Result<Vec<(String, std::path::PathBuf)>, String> {
+    let (src, dir) = (src.to_path_buf(), dir.to_path_buf());
+    guarded(timeout, move || {
+        use cadmpeg_ir::topology::BodyKind;
+        use std::collections::HashSet;
+        let mut d = load(&src, depth_for(Format::Step))?;
+        d.drop_hidden();
+        let solids: HashSet<_> = d.ir.geometry.bodies.iter().filter(|b| b.kind == BodyKind::Solid).map(|b| b.id.clone()).collect();
+        let parts: Vec<(usize, String)> = d
+            .ir
+            .model
+            .product_definitions
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.bodies.iter().any(|b| solids.contains(b)))
+            .map(|(i, p)| (i, p.label.clone().or_else(|| p.source_name.clone()).filter(|n| !n.trim().is_empty() && !n.starts_with("f3d:")).unwrap_or_else(|| format!("Part {}", i + 1))))
+            .collect();
+        if parts.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let _ = std::fs::create_dir_all(&dir);
+        let mut taken: Vec<String> = Vec::new();
+        let mut out = Vec::new();
+        for (i, label) in parts {
+            let mut name: String = label.chars().map(|c| if r#"<>:"/\|?*"#.contains(c) || c.is_control() { '_' } else { c }).collect::<String>().trim().trim_end_matches('.').to_string();
+            if name.is_empty() {
+                name = format!("Part {}", i + 1);
+            }
+            let base = name.clone();
+            let mut k = 2;
+            while taken.iter().any(|t| t.eq_ignore_ascii_case(&name)) {
+                name = format!("{base} ({k})");
+                k += 1;
+            }
+            taken.push(name.clone());
+            let mut p = load(&src, depth_for(Format::Step))?;
+            p.drop_hidden();
+            let keep: HashSet<_> = p.ir.model.product_definitions[i].bodies.iter().cloned().collect();
+            p.ir.geometry.bodies.retain(|b| keep.contains(&b.id));
+            p.ir.geometry.regions.retain(|r| keep.contains(&r.body));
+            let regions: HashSet<_> = p.ir.geometry.regions.iter().map(|r| r.id.clone()).collect();
+            p.ir.geometry.shells.retain(|s| regions.contains(&s.region));
+            let shells: HashSet<_> = p.ir.geometry.shells.iter().map(|s| s.id.clone()).collect();
+            p.ir.geometry.faces.retain(|f| shells.contains(&f.shell));
+            let mut prod = p.ir.model.product_definitions[i].clone();
+            prod.occurrences.clear();
+            p.ir.model.occurrences.clear();
+            p.ir.model.product_definitions = vec![prod];
+            let path = dir.join(format!("{name}.step"));
+            p.write(Format::Step, &path, true)?;
+            out.push((name, path));
+        }
+        Ok(out)
     })
 }
 
