@@ -1,7 +1,7 @@
 {
   "productName": "Fusion to SolidCraft",
   "mainBinaryName": "f3dconvert",
-  "version": "2.5.1",
+  "version": "2.6.0",
   "identifier": "com.f3d-soft.f3dconvert",
   "build": {
     "frontendDist": "ui"

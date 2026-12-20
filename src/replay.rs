@@ -39,6 +39,8 @@ struct Design<'a> {
     sketches: HashMap<&'a str, Plane>,
     entities: HashMap<&'a str, &'a Value>,
     params: HashMap<&'a str, f64>,
+    /// The finished model's geometry (`geometry`), for points on the faces a step picks.
+    geom: &'a Value,
 }
 
 fn read(d: &Value) -> Result<Design<'_>, String> {
@@ -78,7 +80,7 @@ fn read(d: &Value) -> Result<Design<'_>, String> {
     if order.is_empty() {
         return Err("no timeline".into());
     }
-    Ok(Design { feats, order, sketches, entities, params })
+    Ok(Design { feats, order, sketches, entities, params, geom: &d["geometry"] })
 }
 
 /// An amount: a number, a parameter, or either negated.
@@ -172,6 +174,7 @@ pub fn script(cadir: &Value, body: &str) -> Result<Vec<Value>, String> {
 /// how many solid-making steps they hold, and why the replay stopped there (None: the whole
 /// timeline). Err when not even its start makes one solid.
 pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Option<String>), String> {
+    THREADS.with(|th| th.borrow_mut().clear());
     let d = read(cadir)?;
     let mut c: Vec<Value> = Vec::new();
     let mut bodies = 0usize;
@@ -358,6 +361,51 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 c.push(json!({"command": "solid.revolve", "params": p}));
             }
             // a shell: the faces it opens, by a point on each face's surface
+            // a thread on a cylindrical face, found again by a point halfway along it
+            "thread" => {
+                let v = &op["value"];
+                if bodies != 1 {
+                    return Err(format!("{name}: no body to thread"));
+                }
+                let sp = &v["spec"];
+                let size = sp["standard"]["size"]["value"].as_str().ok_or(format!("{name}: a thread of no standard size"))?;
+                let (designation, _) = crate::recognise::sc_size(size).ok_or(format!("{name}: a thread size SolidCraft doesn't read ({size})"))?;
+                let length = match sp["length"]["kind"].as_str().unwrap_or("") {
+                    "full" => None,
+                    "blind" => Some(amount(&d, &sp["length"]["value"]).ok_or(format!("{name}: its length isn't known"))?),
+                    other => return Err(format!("{name}: a thread length given as {other}")),
+                };
+                // (a modelled thread is made cosmetic, as the recogniser makes it: SolidCraft's own
+                // groove isn't Fusion's, so the check allows for the grooves instead)
+                let modeled = sp["modeled"]["value"] == true;
+                let minor = sp["minor_diameter"]["value"].as_f64().map(|d| d / 2.0);
+                let picks = v["face"]["picks"]["value"].as_array().ok_or(format!("{name}: no face"))?;
+                for pk in picks {
+                    let s = &pk["witness"]["surface"];
+                    let (Some(o), Some(ax), Some(rf), Some(r)) = (v3(&s["origin"]), v3(&s["axis"]), v3(&s["ref_direction"]), s["radius"].as_f64()) else {
+                        return Err(format!("{name}: a face that isn't a known cylinder"));
+                    };
+                    // (the face as the finished model has it; one a later step replaced, as a modelled
+                    // thread replaces its own face, by the finished model's face on the same axis)
+                    let fid = pk["resolved"][0]["value"].as_str().unwrap_or("");
+                    let (t0, t1) = face_span(&d, fid, o, ax).or_else(|| coaxial_span(&d, o, ax, r)).ok_or(format!("{name}: its face's ends aren't known"))?;
+                    let t = (t0 + t1) / 2.0;
+                    let pt = [o[0] + ax[0] * t + rf[0] * r, o[1] + ax[1] * t + rf[1] * r, o[2] + ax[2] * t + rf[2] * r];
+                    let mut p = json!({"face": [r6(pt[0]), r6(pt[1]), r6(pt[2])], "designation": designation, "modeled": false, "name": name});
+                    if modeled {
+                        let mi = minor.unwrap_or(r * 0.8).min(r);
+                        THREADS.with(|th| th.borrow_mut().push(ThreadAllowance { o, ax, r, minor: mi, t0, t1 }));
+                    }
+                    if let Some(l) = length {
+                        p["length"] = json!(r6(l.abs()));
+                    }
+                    if sp["hand"] == "left" {
+                        p["hand"] = json!("left");
+                    }
+                    c.push(json!({"command": "solid.thread", "params": p}));
+                }
+                n += 1;
+            }
             "shell" => {
                 let v = &op["value"];
                 if bodies != 1 {
@@ -524,6 +572,62 @@ pub fn final_mirror(cadir: &Value) -> Option<([f64; 3], [f64; 3])> {
 }
 
 /// A mirror's plane: a face (by the point and normal Fusion keeps on it) or a construction plane.
+/// How far along `ax` from `o` the face `fid` of the finished model runs: the span of its
+/// edges' end points.
+fn face_span(d: &Design, fid: &str, o: V3, ax: V3) -> Option<(f64, f64)> {
+    let g = d.geom;
+    let by_id = |k: &str, id: &str| g[k].as_array().and_then(|a| a.iter().find(|x| x["id"] == id));
+    let face = by_id("faces", fid)?;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for lid in face["loops"]["loops"].as_array()? {
+        let lp = by_id("loops", lid.as_str()?)?;
+        for ce in lp["boundary"]["coedges"].as_array().into_iter().flatten() {
+            let Some(e) = by_id("coedges", ce.as_str()?).and_then(|c| by_id("edges", c["edge"].as_str()?)) else { continue };
+            for end in ["start", "end"] {
+                let Some(p) = e["ends"][end].as_str().and_then(|vid| by_id("vertices", vid)).and_then(|v| by_id("points", v["point"].as_str()?)) else { continue };
+                let Some(q) = v3(&p["position"]) else { continue };
+                let t = (q[0] - o[0]) * ax[0] + (q[1] - o[1]) * ax[1] + (q[2] - o[2]) * ax[2];
+                lo = lo.min(t);
+                hi = hi.max(t);
+            }
+        }
+    }
+    (lo.is_finite() && hi > lo).then_some((lo, hi))
+}
+
+/// The span along `ax` of the finished model's cylinder faces on the axis through `o` along `ax`
+/// whose radius is within a fifth of `r` (a modelled thread's face is set to the thread's own
+/// size): the face a step picked, when a later step replaced it.
+fn coaxial_span(d: &Design, o: V3, ax: V3, r: f64) -> Option<(f64, f64)> {
+    let g = d.geom;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for f in g["faces"].as_array()? {
+        let Some(sid) = f["surface"].as_str() else { continue };
+        let Some(s) = g["surfaces"].as_array().and_then(|a| a.iter().find(|x| x["id"] == sid)) else { continue };
+        let s = &s["geometry"]["value"];
+        if s["kind"] != "cylinder" {
+            continue;
+        }
+        let (Some(so), Some(sa), Some(sr)) = (v3(&s["origin"]), v3(&s["axis"]), s["radius"].as_f64()) else { continue };
+        let dot = sa[0] * ax[0] + sa[1] * ax[1] + sa[2] * ax[2];
+        if dot.abs() < 1.0 - 1e-6 || (sr - r).abs() > 0.2 * r {
+            continue;
+        }
+        // (on the same line: the offset between origins along the axis only)
+        let dv = [so[0] - o[0], so[1] - o[1], so[2] - o[2]];
+        let along = dv[0] * ax[0] + dv[1] * ax[1] + dv[2] * ax[2];
+        let off = ((dv[0] - along * ax[0]).powi(2) + (dv[1] - along * ax[1]).powi(2) + (dv[2] - along * ax[2]).powi(2)).sqrt();
+        if off > 1e-3 {
+            continue;
+        }
+        if let Some((a, b)) = f["id"].as_str().and_then(|id| face_span(d, id, o, ax)) {
+            lo = lo.min(a);
+            hi = hi.max(b);
+        }
+    }
+    (lo.is_finite() && hi > lo).then_some((lo, hi))
+}
+
 fn mirror_plane(d: &Design, op: &Value) -> Option<([f64; 3], [f64; 3])> {
     let inputs = op["value"]["layout"]["value"]["plane"]["inputs"].as_array()?;
     if inputs.len() != 1 {
@@ -545,7 +649,22 @@ fn mirror_plane(d: &Design, op: &Value) -> Option<([f64; 3], [f64; 3])> {
     None
 }
 
+/// A modelled thread the replay made cosmetic (SolidCraft's grooves aren't Fusion's), for the
+/// check: its axis (origin, direction), the face's radius (its crests), the thread's minor
+/// radius, and its span along the axis.
+#[derive(Clone, Debug)]
+pub struct ThreadAllowance {
+    pub o: V3,
+    pub ax: V3,
+    pub r: f64,
+    pub minor: f64,
+    pub t0: f64,
+    pub t1: f64,
+}
+
 thread_local! {
+    /// The modelled threads the last script made cosmetic.
+    pub static THREADS: std::cell::RefCell<Vec<ThreadAllowance>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Set while a pattern half is replayed alone: the timeline stops at its mirror.
     pub static HALF_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// How many bodies the last script_upto made (1, or 2 for a pattern half and its mirror).

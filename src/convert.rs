@@ -674,7 +674,8 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
         match read_json(&cadir).ok_or_else(|| "no timeline".to_string()).and_then(|d| crate::replay::script(&d, body)) {
             Ok(cmds) => {
                 let script = json!({"commands": cmds});
-                match build_check(o, work, &orig, orig_m, &recognise::empty_plan(), &script) {
+                let plan = replay_allowance(&orig);
+                match build_check(o, work, &orig, orig_m, &plan, &script) {
                     Ok(()) => {
                         eprintln!("  {body}: Fusion's timeline replayed ({} steps)", cmds.len());
                         return Ok((cmds, 0, 0, 0));
@@ -727,6 +728,29 @@ thread_local! {
     static PARTIAL_REPLAY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// The design's full decode (cadmpeg), its timeline to replay, for a one-body Fusion design.
     static REPLAY_FROM: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The check's allowance for the modelled threads the replay made cosmetic: the original's faces
+/// round each thread (its helix, its crests) left out, the rebuild's plain cylinder at the
+/// thread's crests standing for them, and the grooves' material allowed for.
+fn replay_allowance(orig: &brep::Brep) -> recognise::Plan {
+    let mut plan = recognise::empty_plan();
+    for th in crate::replay::THREADS.with(|t| t.borrow().clone()) {
+        let len = th.t1 - th.t0;
+        plan.thread_volume += std::f64::consts::PI * (th.r * th.r - th.minor * th.minor) * len * 0.5;
+        plan.thread_radii.push((th.ax, th.o, th.r));
+        for (i, f) in orig.faces.iter().enumerate() {
+            let c = f.centre();
+            let v = [c[0] - th.o[0], c[1] - th.o[1], c[2] - th.o[2]];
+            let t = v[0] * th.ax[0] + v[1] * th.ax[1] + v[2] * th.ax[2];
+            let rho = ((v[0] - t * th.ax[0]).powi(2) + (v[1] - t * th.ax[1]).powi(2) + (v[2] - t * th.ax[2]).powi(2)).sqrt();
+            let round = !matches!(f.surf, brep::Surf::Plane { .. });
+            if round && rho < th.r * 1.6 + 1e-6 && t > th.t0 - 2.0 * th.r && t < th.t1 + 2.0 * th.r {
+                plan.thread_faces.push(i);
+            }
+        }
+    }
+    plan
 }
 
 /// How many of the recogniser's plans a body is tried with.
