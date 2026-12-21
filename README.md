@@ -31,10 +31,11 @@ tapped and counterbored holes, pockets and slots.
 - **Replays Fusion's timeline.** A one-body Fusion design is first rebuilt the way Fusion
   built it, step by step from its own timeline: its sketches on their planes, extrudes (one
   way or symmetric, drafted, or starting off the sketch plane; new body, cut, join or
-  intersect), revolves, fillets and chamfers on the same edges, shells, mirrors and threads. The
-  result is checked like any rebuild; a design with a step the replay can't make yet
-  (patterns, lofts, text and others), or whose replay doesn't check, is recognised from
-  its shape as before. A part that would otherwise come in imported keeps Fusion's first
+  intersect, through all or two ways, picking each sketch region as Fusion did), revolves,
+  fillets and chamfers on the same edges, shells, mirrors, circular patterns, joins of two
+  bodies and threads. The result is checked like any rebuild; a design with a step the
+  replay can't make yet (lofts, text and others), or whose replay doesn't check, is
+  recognised from its shape as before. A part that would otherwise come in imported keeps Fusion's first
   steps as features: the rest of the shape is added as fixed pieces, or imported after them.
 - **Mirrored pairs come out as one half.** A Fusion part kept as a body and its mirror
   image (casting-pattern halves, left- and right-hand print pairs) is converted as the one

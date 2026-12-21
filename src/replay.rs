@@ -41,6 +41,10 @@ struct Design<'a> {
     params: HashMap<&'a str, f64>,
     /// The finished model's geometry (`geometry`), for points on the faces a step picks.
     geom: &'a Value,
+    /// Each face and edge of the finished model, and each body itself: the body it is part of.
+    body_of: HashMap<&'a str, &'a str>,
+    /// Each finished body's box (from its edges' ends).
+    boxes: HashMap<&'a str, [f64; 6]>,
 }
 
 fn read(d: &Value) -> Result<Design<'_>, String> {
@@ -80,7 +84,203 @@ fn read(d: &Value) -> Result<Design<'_>, String> {
     if order.is_empty() {
         return Err("no timeline".into());
     }
-    Ok(Design { feats, order, sketches, entities, params, geom: &d["geometry"] })
+    let body_of = body_map(&d["geometry"]);
+    let boxes = body_boxes(&d["geometry"], &body_of);
+    Ok(Design { feats, order, sketches, entities, params, geom: &d["geometry"], body_of, boxes })
+}
+
+/// Each finished body's box, from the ends of its edges.
+fn body_boxes<'a>(g: &'a Value, body_of: &HashMap<&'a str, &'a str>) -> HashMap<&'a str, [f64; 6]> {
+    let ids = |k: &str| g[k].as_array().into_iter().flatten();
+    let pts: HashMap<&str, V3> = ids("points").filter_map(|p| Some((p["id"].as_str()?, v3(&p["position"])?))).collect();
+    let verts: HashMap<&str, V3> = ids("vertices").filter_map(|v| Some((v["id"].as_str()?, *pts.get(v["point"].as_str()?)?))).collect();
+    let mut out: HashMap<&str, [f64; 6]> = HashMap::new();
+    for e in ids("edges") {
+        let Some(b) = e["id"].as_str().and_then(|id| body_of.get(id)) else { continue };
+        for end in ["start", "end"] {
+            let Some(p) = e["ends"][end].as_str().and_then(|v| verts.get(v)) else { continue };
+            let bx = out.entry(b).or_insert([f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY]);
+            for k in 0..3 {
+                bx[k] = bx[k].min(p[k]);
+                bx[k + 3] = bx[k + 3].max(p[k]);
+            }
+        }
+    }
+    out
+}
+
+/// Points a step works at: its sketch profile's curves (on the sketch's plane) and the points and
+/// surface origins its picks carry. For telling which body it acts on when its picks don't say.
+fn step_points(d: &Design, v: &Value) -> Vec<V3> {
+    let mut out = Vec::new();
+    for pk in v["profile"]["picks"]["value"].as_array().into_iter().flatten() {
+        let t = &pk["target"]["value"];
+        let Some(pl) = t["sketch"].as_str().and_then(|s| d.sketches.get(s)) else { continue };
+        let ents = t["region"]["outer"].as_array().into_iter().flatten().chain(t["region"]["holes"].as_array().into_iter().flatten().flat_map(|h| h.as_array().into_iter().flatten()));
+        for en in ents {
+            let Some(cmd) = en["entity"].as_str().and_then(|id| d.entities.get(id)).and_then(|e| curve_cmd(e).ok()) else { continue };
+            fn uv(x: &Value, acc: &mut Vec<[f64; 2]>) {
+                if let Some(a) = x.as_array() {
+                    if a.len() == 2 && a.iter().all(|n| n.is_number()) {
+                        acc.push([a[0].as_f64().unwrap(), a[1].as_f64().unwrap()]);
+                    } else {
+                        a.iter().for_each(|y| uv(y, acc));
+                    }
+                } else if let Some(o) = x.as_object() {
+                    o.values().for_each(|y| uv(y, acc));
+                }
+            }
+            let mut acc = Vec::new();
+            uv(&cmd["params"], &mut acc);
+            for [u, w] in acc {
+                out.push([pl.o[0] + pl.x[0] * u + pl.y[0] * w, pl.o[1] + pl.x[1] * u + pl.y[1] * w, pl.o[2] + pl.x[2] * u + pl.y[2] * w]);
+            }
+        }
+    }
+    fn wit(x: &Value, out: &mut Vec<V3>) {
+        match x {
+            Value::Object(o) => {
+                if let Some(w) = o.get("witness") {
+                    if let Some(p) = v3(&w["point"]).or_else(|| v3(&w["surface"]["origin"])) {
+                        out.push(p);
+                    }
+                }
+                o.iter().filter(|(k, _)| *k != "witness").for_each(|(_, y)| wit(y, out));
+            }
+            Value::Array(a) => a.iter().for_each(|y| wit(y, out)),
+            _ => {}
+        }
+    }
+    wit(v, &mut out);
+    out
+}
+
+/// The finished body a step whose picks don't say acts on, by where its points lie: the one
+/// whose box holds more of them than any other's. None when no box holds one or two tie.
+fn body_by_place<'a>(d: &Design<'a>, v: &Value) -> Option<&'a str> {
+    let pts = step_points(d, v);
+    if pts.is_empty() {
+        return None;
+    }
+    let mut score: Vec<(&str, usize)> = d
+        .boxes
+        .iter()
+        .map(|(b, bx)| {
+            let pad = 1e-3 * (0..3).map(|k| bx[k + 3] - bx[k]).fold(1.0, f64::max);
+            (*b, pts.iter().filter(|p| (0..3).all(|k| p[k] >= bx[k] - pad && p[k] <= bx[k + 3] + pad)).count())
+        })
+        .collect();
+    score.sort_by(|a, b| b.1.cmp(&a.1));
+    match score.as_slice() {
+        [(b, n), rest @ ..] if *n > 0 && rest.first().is_none_or(|r| r.1 < *n) => Some(b),
+        _ => None,
+    }
+}
+
+/// The finished model's faces, edges and bodies, each to the id of its body.
+fn body_map(g: &Value) -> HashMap<&str, &str> {
+    let ids = |k: &str| g[k].as_array().into_iter().flatten();
+    let mut m: HashMap<&str, &str> = HashMap::new();
+    let mut region: HashMap<&str, &str> = HashMap::new();
+    for b in ids("bodies") {
+        if let Some(id) = b["id"].as_str() {
+            m.insert(id, id);
+        }
+    }
+    for r in ids("regions") {
+        if let (Some(id), Some(b)) = (r["id"].as_str(), r["body"].as_str()) {
+            region.insert(id, b);
+        }
+    }
+    let mut shell: HashMap<&str, &str> = HashMap::new();
+    for sh in ids("shells") {
+        if let (Some(id), Some(b)) = (sh["id"].as_str(), sh["region"].as_str().and_then(|r| region.get(r))) {
+            shell.insert(id, b);
+        }
+    }
+    let mut face: HashMap<&str, &str> = HashMap::new();
+    for f in ids("faces") {
+        if let (Some(id), Some(b)) = (f["id"].as_str(), f["shell"].as_str().and_then(|x| shell.get(x))) {
+            face.insert(id, b);
+            m.insert(id, b);
+        }
+    }
+    let mut lp: HashMap<&str, &str> = HashMap::new();
+    for l in ids("loops") {
+        if let (Some(id), Some(b)) = (l["id"].as_str(), l["face"].as_str().and_then(|x| face.get(x))) {
+            lp.insert(id, b);
+        }
+    }
+    for ce in ids("coedges") {
+        if let (Some(e), Some(b)) = (ce["edge"].as_str(), ce["owner_loop"].as_str().and_then(|x| lp.get(x))) {
+            m.insert(e, b);
+        }
+    }
+    m
+}
+
+/// The finished bodies a step's picks resolve to (its targets, faces, edges), or None when
+/// none of its picks says.
+fn step_bodies<'a>(d: &Design<'a>, v: &'a Value) -> Option<Vec<&'a str>> {
+    fn walk<'a>(d: &Design<'a>, v: &'a Value, out: &mut Vec<&'a str>, unknown: &mut bool) {
+        match v {
+            Value::Object(o) => {
+                if let Some(rs) = o.get("resolved").and_then(|r| r.as_array()) {
+                    for r in rs {
+                        if let Some(id) = r["value"].as_str() {
+                            match d.body_of.get(id) {
+                                Some(b) => {
+                                    if !out.contains(b) {
+                                        out.push(b)
+                                    }
+                                }
+                                // (a pick of a face or edge a later step took away; a
+                                // sketch's or a plane's pick says nothing of the body)
+                                None if id.contains(":brep:") => *unknown = true,
+                                None => {}
+                            }
+                        }
+                    }
+                }
+                for (k, x) in o {
+                    if k != "resolved" {
+                        walk(d, x, out, unknown);
+                    }
+                }
+            }
+            Value::Array(a) => a.iter().for_each(|x| walk(d, x, out, unknown)),
+            _ => {}
+        }
+    }
+    let (mut out, mut unknown) = (Vec::new(), false);
+    // (a feature that adds to or cuts bodies names them as its targets)
+    let t = &v["output"]["boolean"]["targets"];
+    walk(d, if t.is_null() { v } else { t }, &mut out, &mut unknown);
+    (!out.is_empty() && !unknown).then_some(out)
+}
+
+/// For a design of several bodies, the ways the timeline might make one of them: the n-th body a
+/// step starts (in timeline order) paired with a finished solid it could become. Empty for a
+/// design of one body.
+pub fn body_candidates(cadir: &Value) -> Vec<(usize, String)> {
+    let Ok(d) = read(cadir) else { return Vec::new() };
+    let starts = d
+        .order
+        .iter()
+        .filter_map(|id| d.feats.get(id))
+        .filter(|f| f["suppressed"]["value"] != true && f["definition"]["operation"]["value"]["output"]["boolean"]["kind"] == "new_body")
+        .count();
+    let solids: Vec<String> = d.geom["bodies"].as_array().into_iter().flatten().filter(|b| b["kind"] == "solid" && b["visible"] != false).filter_map(|b| b["id"].as_str().map(String::from)).collect();
+    if starts < 2 && solids.len() < 2 {
+        return Vec::new();
+    }
+    let mut c = Vec::new();
+    for k in 0..starts.min(6) {
+        for s in &solids {
+            c.push((k, s.clone()));
+        }
+    }
+    c
 }
 
 /// An amount: a number, a parameter, or either negated.
@@ -181,6 +381,14 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
     let mut n = 0usize;
     let mut stop: Option<String> = None;
     let mut halted = false;
+    // (how many bodies the timeline has started so far, this one's and the others')
+    let mut starts = 0usize;
+    // (bodies made beside the first until a join takes them in, by name; and where the first of
+    // them was started: the commands then, the solid steps, its step's name)
+    let mut extra: Vec<String> = Vec::new();
+    let mut extra_from: Option<(usize, usize, String)> = None;
+    // (after a split into pattern halves: the finished half kept)
+    let mut kept_half: Option<String> = None;
     for id in &d.order {
         let Some(f) = d.feats.get(id) else { continue };
         if f["suppressed"]["value"] == true {
@@ -188,7 +396,64 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
         }
         let op = &f["definition"]["operation"];
         let name = f["name"].as_str().unwrap_or("Feature").to_string();
-        let (before, b0, n0) = (c.len(), bodies, n);
+        let (before, b0, n0, e0) = (c.len(), bodies, n, extra.clone());
+        // (after a split: a step on the other half is left out)
+        if let Some(keep) = kept_half.as_deref() {
+            if let Some(bs) = step_bodies(&d, &op["value"]) {
+                if !bs.contains(&keep) {
+                    continue;
+                }
+                if bs.len() > 1 && op["value"]["output"]["boolean"]["op"]["kind"] != "cut" {
+                    stop = Some(format!("{name}: a step on both halves"));
+                    break;
+                }
+            }
+        }
+        // (one body of several: a step on another body is left out)
+        if let Some((k, solid)) = ONE_OF.with(|o| o.borrow().clone()) {
+            let v = &op["value"];
+            let kind = op["kind"].as_str().unwrap_or("");
+            if !matches!(kind, "sketch" | "datum" | "place" | "native" | "spatial_sketch" | "joint" | "rigid_group") {
+                if v["output"]["boolean"]["kind"] == "new_body" {
+                    let this = starts;
+                    starts += 1;
+                    if this != k {
+                        continue;
+                    }
+                } else {
+                    match step_bodies(&d, v) {
+                        Some(bs) if bs.iter().all(|b| *b == solid) => {
+                            if bodies == 0 {
+                                stop = Some(format!("{name}: a step on a body made before it"));
+                                break;
+                            }
+                        }
+                        Some(bs) if !bs.contains(&solid.as_str()) => continue,
+                        // (a cut through several: here, through this one)
+                        Some(_) if v["output"]["boolean"]["op"]["kind"] == "cut" => {}
+                        Some(_) => {
+                            stop = Some(format!("{name}: a step on two bodies"));
+                            break;
+                        }
+                        // (a step whose picks don't say: on this body when it is the only one made)
+                        None if starts <= 1 || bodies == 0 && starts <= k => {
+                            if bodies == 0 {
+                                continue;
+                            }
+                        }
+                        // (and otherwise by where its profile and picks lie)
+                        None => match body_by_place(&d, v) {
+                            Some(b) if b == solid => {}
+                            Some(_) => continue,
+                            None => {
+                                stop = Some(format!("{name}: a step on one of {starts} bodies"));
+                                break;
+                            }
+                        },
+                    }
+                }
+            }
+        }
         let r = (|| -> Result<(), String> {
         match op["kind"].as_str().unwrap_or("") {
             // (sketches are drawn with the features that use them; planes are in the sketches;
@@ -218,7 +483,25 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     return Err(format!("{name}: a direction other than the sketch's normal"));
                 }
                 let span = &v["span"];
+                // (Two Sides: the second side's length, against the first side's way)
+                let mut dist2: Option<f64> = None;
+                let mut through_all = false;
                 let (dir, dist) = match span["kind"].as_str().unwrap_or("") {
+                    "between" if span["start"]["kind"] == "at_origin" && span["end"]["kind"] == "through_all" => {
+                        through_all = true;
+                        (if rev { "negative" } else { "positive" }, 1.0)
+                    }
+                    "between" if span["start"]["kind"] == "amount" && span["end"]["kind"] == "amount" => {
+                        // (Fusion's Two Sides: the first side runs `end` along the way, the second
+                        // `start` the other way; a negative one turns its own side over)
+                        let e = amount(&d, &span["end"]["value"]).ok_or(format!("{name}: its distance isn't known"))?;
+                        let s0 = amount(&d, &span["start"]["value"]).ok_or(format!("{name}: its second distance isn't known"))?;
+                        if e.abs() < 1e-9 && s0.abs() < 1e-9 {
+                            return Err(format!("{name}: no distance"));
+                        }
+                        dist2 = Some(TWO_SIDES_SIGN * s0);
+                        (if rev { "negative" } else { "positive" }, e)
+                    }
                     "between" => {
                         if span["start"]["kind"] != "at_origin" || span["end"]["kind"] != "amount" {
                             return Err(format!("{name}: an extent the replay can't give yet ({} to {})", span["start"]["kind"], span["end"]["kind"]));
@@ -237,13 +520,14 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     }
                     other => return Err(format!("{name}: an extent the replay can't give yet ({other})")),
                 };
-                if dist < 1e-9 {
+                if dist2.is_none() && dist < 1e-9 {
                     return Err(format!("{name}: no distance"));
                 }
                 let out = &v["output"];
                 if out["body"]["kind"] != "solid" {
                     return Err(format!("{name}: a surface extrude"));
                 }
+                let mut merge = false;
                 let (operation, targets): (&str, Option<Value>) = match out["boolean"]["kind"].as_str().unwrap_or("") {
                     "new_body" => ("new", None),
                     "apply" => {
@@ -254,31 +538,58 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                             "intersect" => "intersect",
                             _ => return Err(format!("{name}: a {k} extrude")),
                         };
-                        if bodies != 1 {
+                        // (a join that takes in every body made so far: into the first, then the
+                        // others joined to it)
+                        let all = o2 == "join" && bodies > 1 && out["boolean"]["targets"]["picks"]["value"].as_array().is_some_and(|ps| ps.len() == bodies);
+                        if bodies != 1 && !all {
                             return Err(format!("{name}: a {o2} with {bodies} bodies to choose from"));
                         }
+                        merge = all;
                         (o2, Some(json!([body])))
                     }
                     other => return Err(format!("{name}: an extrude that {other}s")),
                 };
+                let mut new_name = body.to_string();
                 if operation == "new" {
                     if bodies >= 1 {
-                        return Err(format!("{name}: a second body"));
+                        // (another body beside the first, while a later join takes it in)
+                        if ONE_OF.with(|o| o.borrow().is_some()) || HALF_ONLY.with(|h| h.get()) || extra.len() >= 3 {
+                            return Err(format!("{name}: a second body"));
+                        }
+                        new_name = format!("{body} ({})", bodies + 1);
+                        if extra.is_empty() {
+                            extra_from = Some((before, n0, name.clone()));
+                        }
+                        extra.push(new_name.clone());
                     }
                     bodies += 1;
                 }
                 // its own sketch, its regions' curves only
                 let sname = format!("{name} profile");
-                let ids = sketch_cmds(&d, &mut c, sk, &curves, &sname, &name)?;
+                // (regions picked by points draw every curve round them; by curves, the merged set)
+                let pts = region_points(&d, v);
+                let drawn: Vec<String> = DRAWN.with(|x| x.borrow().clone());
+                let dr: Vec<&str> = drawn.iter().map(|s| s.as_str()).collect();
+                let ids = sketch_cmds(&d, &mut c, sk, if pts.is_some() && !dr.is_empty() { &dr } else { &curves }, &sname, &name)?;
                 let mut p = json!({"sketch": sname, "distance": r6(dist), "direction": dir, "operation": operation, "name": name});
-                if let Some(pr) = profiles_param(&regions, &ids) {
+                // (each Fusion region by a point inside it; else by its curves)
+                if let Some(pts) = pts {
+                    p["profiles"] = json!(pts.iter().map(|q| json!({"point": q})).collect::<Vec<_>>());
+                } else if let Some(pr) = profiles_param(&regions, &ids) {
                     p["profiles"] = pr;
                 }
                 if start_offset.abs() > 1e-9 {
                     p["start_offset"] = json!(r6(start_offset));
                 }
+                if let Some(d2) = dist2 {
+                    p["distance2"] = json!(r6(d2));
+                }
+                if through_all {
+                    p.as_object_mut().unwrap().remove("distance");
+                    p["through_all"] = json!(true);
+                }
                 if operation == "new" {
-                    p["body_name"] = json!(body);
+                    p["body_name"] = json!(new_name);
                 }
                 if let Some(t) = targets {
                     p["targets"] = t;
@@ -291,13 +602,20 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     }
                     let a = amount(&d, &dr["end"]).ok_or(format!("{name}: its draft angle isn't known"))?;
                     if a.abs() > 1e-12 {
-                        if symmetric_dir(&p) {
-                            return Err(format!("{name}: a draft both ways"));
-                        }
+                        // (both ways: SolidCraft drafts a symmetric extrude's halves from the start
+                        // plane, and a second side by `taper2`, the first side's angle unless given;
+                        // Fusion's decode gives the one angle, so both sides take it, and the build
+                        // check catches a part where they differ)
                         p["taper"] = json!(r6(TAPER_SIGN * a.to_degrees()));
                     }
                 }
                 c.push(json!({"command": "solid.extrude", "params": p}));
+                if merge {
+                    c.push(json!({"command": "solid.combine", "params": {"target": body, "tools": extra.clone(), "operation": "join", "name": format!("{name} (joins the bodies)")}}));
+                    extra.clear();
+                    extra_from = None;
+                    bodies = 1;
+                }
             }
             "revolve" => {
                 n += 1;
@@ -343,14 +661,21 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     return Err(format!("{name}: a {operation} with {bodies} bodies to choose from"));
                 }
                 let sname = format!("{name} profile");
-                let ids = sketch_cmds(&d, &mut c, sk, &curves, &sname, &name)?;
+                // (regions picked by points draw every curve round them; by curves, the merged set)
+                let pts = region_points(&d, v);
+                let drawn: Vec<String> = DRAWN.with(|x| x.borrow().clone());
+                let dr: Vec<&str> = drawn.iter().map(|s| s.as_str()).collect();
+                let ids = sketch_cmds(&d, &mut c, sk, if pts.is_some() && !dr.is_empty() { &dr } else { &curves }, &sname, &name)?;
                 // (Fusion turns the other way round its axis for a negative angle)
                 let (dir, deg) = if deg < 0.0 { ([-ad[0], -ad[1], -ad[2]], -deg) } else { (ad, deg) };
                 let mut p = json!({"sketch": sname, "axis": {"origin": [r6(ao[0]), r6(ao[1]), r6(ao[2])], "dir": [r6(dir[0]), r6(dir[1]), r6(dir[2])]}, "angle": r6(deg.min(360.0)), "operation": operation, "name": name});
                 if symmetric {
                     p["direction"] = json!("symmetric");
                 }
-                if let Some(pr) = profiles_param(&regions, &ids) {
+                // (each Fusion region by a point inside it; else by its curves)
+                if let Some(pts) = pts {
+                    p["profiles"] = json!(pts.iter().map(|q| json!({"point": q})).collect::<Vec<_>>());
+                } else if let Some(pr) = profiles_param(&regions, &ids) {
                     p["profiles"] = pr;
                 }
                 if operation == "new" {
@@ -474,8 +799,17 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                         if t["rule"]["kind"] != "explicit" && t["rule"]["value"] != "f3d:operand_group" {
                             return Err(format!("{name}: edges chosen by a {} rule", t["rule"]["kind"]));
                         }
+                        // (seeds chained by tangency: those cadmpeg gives a point for find the
+                        // chain, which SolidCraft's round follows as Fusion's does; the check
+                        // catches a chain that isn't the same)
+                        let chained = t["propagation"]["kind"] == "connected";
+                        let placed = t["seeds"].as_array().into_iter().flatten().any(|sd| v3(&sd["witness"]["point"]).is_some());
                         for sd in t["seeds"].as_array().into_iter().flatten() {
-                            let w = v3(&sd["witness"]["point"]).ok_or(format!("{name}: an edge without a point on it"))?;
+                            let w = match v3(&sd["witness"]["point"]) {
+                                Some(w) => w,
+                                None if chained && placed => continue,
+                                None => return Err(format!("{name}: an edge without a point on it")),
+                            };
                             edges.push(json!([r6(w[0]), r6(w[1]), r6(w[2])]));
                         }
                     }
@@ -499,6 +833,58 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     };
                     c.push(json!({"command": if fillet { "solid.fillet" } else { "solid.chamfer" }, "params": p}));
                 }
+            }
+            // a pattern's features turned round an axis
+            "pattern" if op["value"]["layout"]["kind"] == "circular" && op["value"]["seeds"]["kind"] == "features" => {
+                let v = &op["value"];
+                if bodies != 1 {
+                    return Err(format!("{name}: a pattern with {bodies} bodies"));
+                }
+                let mut seeds: Vec<String> = Vec::new();
+                for pk in v["seeds"]["features"]["picks"]["value"].as_array().into_iter().flatten() {
+                    let fname = pk["target"]["value"].as_str().and_then(|id| d.feats.get(id)).and_then(|f| f["name"].as_str()).ok_or(format!("{name}: a pattern of a feature not known"))?;
+                    if !c.iter().any(|x| x["params"]["name"] == fname) {
+                        return Err(format!("{name}: a pattern of {fname}, which the replay didn't make"));
+                    }
+                    seeds.push(fname.to_string());
+                }
+                if seeds.is_empty() {
+                    return Err(format!("{name}: a pattern of no features"));
+                }
+                let l = &v["layout"]["value"];
+                let ax = &l["axis"]["resolved"];
+                let (Some(ao), Some(ad)) = (v3(&ax["origin"]), v3(&ax["direction"])) else { return Err(format!("{name}: its axis isn't known")) };
+                let sp = &l["angular"]["spacing"];
+                if sp["kind"] != "span" || !(l["angular"]["sides"]["kind"].is_null() || l["angular"]["sides"]["kind"] == "one") {
+                    return Err(format!("{name}: a pattern spaced as {}", sp["kind"]));
+                }
+                let count = amount(&d, &sp["value"]["count"]).ok_or(format!("{name}: its count isn't known"))?.round();
+                let span = amount(&d, &sp["value"]["span"]).ok_or(format!("{name}: its angle isn't known"))?.to_degrees();
+                if count < 1.0 || span.abs() < 1e-6 {
+                    return Err(format!("{name}: no copies"));
+                }
+                let (dir, span) = if span < 0.0 { ([-ad[0], -ad[1], -ad[2]], -span) } else { (ad, span) };
+                n += 1;
+                c.push(json!({"command": "solid.pattern.circular", "params": {"features": seeds, "axis": {"origin": [r6(ao[0]), r6(ao[1]), r6(ao[2])], "dir": [r6(dir[0]), r6(dir[1]), r6(dir[2])]}, "count": count as i64, "angle": r6(span.min(360.0)), "name": name}}));
+            }
+            // a split into two pattern halves across a plane: the half shown in Fusion kept
+            "split" => {
+                let v = &op["value"];
+                let m = &v["mode"];
+                let keep = SPLIT_KEEP.with(|k| k.borrow().clone()).ok_or(format!("{name}: a split step the replay can't make yet"))?;
+                if bodies != 1 || m["kind"] != "by_tools" || m["tools"]["kind"] != "plane" || m["kept"]["kind"] != "all" {
+                    return Err(format!("{name}: a split the replay can't make yet"));
+                }
+                let (po, pn) = split_plane(&d, &m["tools"]).ok_or(format!("{name}: its plane isn't known"))?;
+                let bx = d.boxes.get(keep.as_str()).ok_or(format!("{name}: the half kept isn't known"))?;
+                let ctr = [(bx[0] + bx[3]) / 2.0, (bx[1] + bx[4]) / 2.0, (bx[2] + bx[5]) / 2.0];
+                let side = (ctr[0] - po[0]) * pn[0] + (ctr[1] - po[1]) * pn[1] + (ctr[2] - po[2]) * pn[2];
+                if side.abs() < 1e-6 {
+                    return Err(format!("{name}: the half kept straddles its plane"));
+                }
+                n += 1;
+                c.push(json!({"command": "solid.split_body", "params": {"body": body, "trim_planes": [{"origin": [r6(po[0]), r6(po[1]), r6(po[2])], "normal": [r6(pn[0]), r6(pn[1]), r6(pn[2])]}], "trim_piece": {"sides": [side > 0.0]}, "name": name}}));
+                kept_half = Some(keep);
             }
             "pattern" if op["value"]["layout"]["kind"] == "mirror" && op["value"]["seeds"]["kind"] == "bodies" => {
                 // (a pattern half: the body mirrored as a second body, not joined to it)
@@ -530,12 +916,20 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
             c.truncate(before);
             bodies = b0;
             n = n0;
+            extra = e0;
             stop = Some(e);
             break;
         }
         if halted {
             break;
         }
+    }
+    // (a body made beside the first that no join took in: the replay ends where it was started)
+    if let Some((at, n_at, step)) = extra_from.take().filter(|_| !extra.is_empty()) {
+        c.truncate(at);
+        n = n_at;
+        bodies = 1;
+        stop = Some(format!("{step}: a second body"));
     }
     if bodies == 0 || n == 0 {
         return Err(stop.unwrap_or_else(|| "no one solid made".into()));
@@ -667,11 +1061,18 @@ thread_local! {
     pub static THREADS: std::cell::RefCell<Vec<ThreadAllowance>> = const { std::cell::RefCell::new(Vec::new()) };
     /// Set while a pattern half is replayed alone: the timeline stops at its mirror.
     pub static HALF_ONLY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Set while one body of several is replayed: the n-th body the timeline starts, and the
+    /// finished solid it becomes. Steps on the other bodies are left out.
+    pub static ONE_OF: std::cell::RefCell<Option<(usize, String)>> = const { std::cell::RefCell::new(None) };
+    /// Set while a pattern half split from its other half is replayed: the finished half kept.
+    pub static SPLIT_KEEP: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// How many bodies the last script_upto made (1, or 2 for a pattern half and its mirror).
     pub static BODIES_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Which way Fusion's draft angle turns into SolidCraft's taper.
+/// Which way cadmpeg's Two Sides `start` length runs against SolidCraft's `distance2`.
+const TWO_SIDES_SIGN: f64 = 1.0;
 const TAPER_SIGN: f64 = -1.0;
 
 /// The second body a mirror makes.
@@ -690,8 +1091,9 @@ pub fn mirror_name(body: &str) -> String {
     format!("{body} (mirror)")
 }
 
-fn symmetric_dir(p: &Value) -> bool {
-    p["direction"] == "symmetric"
+thread_local! {
+    /// The curves round a feature's regions before rings and their fillings are merged.
+    static DRAWN: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// A feature's profiles: their sketch and the curves to draw (each region's outer loop and holes,
@@ -755,6 +1157,17 @@ fn profile_curves<'a>(d: &Design<'a>, v: &'a Value, name: &str) -> Result<(&'a s
         }
         regions.push((ids(&reg["outer"]), reg["holes"].as_array().into_iter().flatten().map(ids).collect()));
     }
+    // (every curve round the regions as Fusion gives them: drawn when the regions are picked
+    // by points, each region on its own)
+    let mut drawn: Vec<&str> = Vec::new();
+    for (o, hs) in &regions {
+        for eid in o.iter().chain(hs.iter().flatten()) {
+            if !drawn.contains(eid) {
+                drawn.push(eid);
+            }
+        }
+    }
+    DRAWN.with(|x| *x.borrow_mut() = drawn.iter().map(|s| s.to_string()).collect());
     // (a ring and the region filling its hole are one solid: the hole and the filling
     // region dropped, so that they extrude as one)
     loop {
@@ -821,13 +1234,431 @@ fn profiles_param(regions: &Option<Vec<(Vec<&str>, Vec<Vec<&str>>)>>, ids: &Hash
         out
     };
     let mut out = Vec::new();
+    let mut seen: Vec<Vec<String>> = Vec::new();
+    let mut twins = false;
     for (o, hs) in regions {
         let mut loops = vec![json!({"curves": names(o), "outer": true})];
+        let mut key: Vec<String> = names(o);
         for h in hs {
             loops.push(json!({"curves": names(h)}));
+            key.extend(names(h));
         }
+        key.sort();
+        key.dedup();
+        if seen.contains(&key) {
+            twins = true;
+        }
+        seen.push(key);
         out.push(json!({"loops": loops}));
+    }
+    // (two regions bounded by the same curves, told apart only by which piece of a curve they
+    // take: SolidCraft can't pick them by curves. The sketch holds only these regions' curves,
+    // so when every region is picked, extrude all of them; the check catches a wrong guess)
+    if twins {
+        return None;
     }
     Some(json!(out))
 }
 
+
+/// A split's plane: a principal plane or one cadmpeg resolves, as (a point on it, its normal).
+fn split_plane(d: &Design, tools: &Value) -> Option<(V3, V3)> {
+    let inp = tools["inputs"].as_array()?.first()?;
+    let pk = inp["reference"]["value"]["picks"]["value"].as_array()?.first()?;
+    if pk["target"]["kind"] == "principal" {
+        let n = match pk["target"]["value"]["entity"].as_str()? {
+            "xy_plane" => [0.0, 0.0, 1.0],
+            "xz_plane" => [0.0, 1.0, 0.0],
+            "yz_plane" => [1.0, 0.0, 0.0],
+            _ => return None,
+        };
+        return Some(([0.0; 3], n));
+    }
+    let r = &pk["resolved"][0]["value"];
+    let _ = d;
+    Some((v3(&r["origin"])?, v3(&r["normal"])?))
+}
+
+/// A design split into two pattern halves across a plane, kept as two bodies: the half Fusion
+/// shows (the one the steps after the split work on, else the one split), its finished id and
+/// box. None when the timeline has no such split.
+pub fn split_half(cadir: &Value) -> Option<(String, [f64; 6])> {
+    let d = read(cadir).ok()?;
+    let live: Vec<&Value> = d.order.iter().filter_map(|id| d.feats.get(*id).copied()).filter(|f| f["suppressed"]["value"] != true).collect();
+    let at = live.iter().position(|f| {
+        let op = &f["definition"]["operation"];
+        op["kind"] == "split" && op["value"]["mode"]["tools"]["kind"] == "plane" && op["value"]["mode"]["kept"]["kind"] == "all"
+    })?;
+    let split = &live[at]["definition"]["operation"]["value"];
+    let target = step_bodies(&d, &split["mode"]["targets"])?.first().copied()?;
+    let mut votes: HashMap<&str, usize> = HashMap::new();
+    for f in &live[at + 1..] {
+        if let Some(bs) = step_bodies(&d, &f["definition"]["operation"]["value"]) {
+            for b in bs {
+                *votes.entry(b).or_default() += 1;
+            }
+        }
+    }
+    let keep = votes.iter().max_by_key(|(_, n)| **n).map(|(b, _)| *b).unwrap_or(target);
+    Some((keep.to_string(), *d.boxes.get(keep)?))
+}
+
+// ---- region points: each Fusion sketch region picked by a point inside it ----
+//
+// Fusion names a region by the curve pieces round it: a curve split where other curves meet
+// it, each piece by its number along the curve (a line from its start, a circle or ellipse from
+// its own zero angle, counter-clockwise). SolidCraft names a region by its curves, which can't
+// tell apart two regions bounded by the same curves; a point inside the region can.
+
+type P2 = [f64; 2];
+
+/// A sketch curve as a polyline, and whether it closes on itself (None: a kind not sampled).
+fn polyline(e: &Value) -> Option<(Vec<P2>, bool)> {
+    if e["definition"]["kind"] != "free" {
+        return None;
+    }
+    let v = &e["definition"]["value"]["value"];
+    let tau = 2.0 * std::f64::consts::PI;
+    match e["definition"]["value"]["kind"].as_str()? {
+        "line" => Some((vec![uv(&v["start"])?, uv(&v["end"])?], false)),
+        "circle" => {
+            let (c, r) = (uv(&v["center"])?, v["radius"].as_f64()?);
+            let n = 1440;
+            Some(((0..n).map(|i| {
+                let t = tau * i as f64 / n as f64;
+                [c[0] + r * t.cos(), c[1] + r * t.sin()]
+            }).collect(), true))
+        }
+        "arc" => {
+            let (c, r) = (uv(&v["center"])?, v["radius"].as_f64()?);
+            let (t0, mut t1) = (v["start"].as_f64()?, v["end"].as_f64()?);
+            if t1 < t0 {
+                t1 += tau;
+            }
+            let n = (((t1 - t0) / tau * 1440.0).ceil() as usize).max(8);
+            Some(((0..=n).map(|i| {
+                let t = t0 + (t1 - t0) * i as f64 / n as f64;
+                [c[0] + r * t.cos(), c[1] + r * t.sin()]
+            }).collect(), false))
+        }
+        "ellipse" => {
+            let c = uv(&v["center"])?;
+            let m = v["major"].as_array()?;
+            let r = v["radii"].as_array()?;
+            let (mx, my, ra, rb) = (m[0].as_f64()?, m[1].as_f64()?, r[0].as_f64()?, r[1].as_f64()?);
+            let n = 1440;
+            Some(((0..n).map(|i| {
+                let t = tau * i as f64 / n as f64;
+                let (a, b) = (ra * t.cos(), rb * t.sin());
+                [c[0] + a * mx - b * my, c[1] + a * my + b * mx]
+            }).collect(), true))
+        }
+        "nurbs" => {
+            let deg = v["degree"].as_u64()? as usize;
+            let knots: Vec<f64> = v["knots"].as_array()?.iter().filter_map(|k| k.as_f64()).collect();
+            let poles = &v["poles"];
+            let raw = poles["points"].as_array()?;
+            let (pts, w): (Vec<P2>, Vec<f64>) = if poles["kind"] == "polynomial" {
+                (raw.iter().filter_map(uv).collect(), vec![1.0; raw.len()])
+            } else {
+                (raw.iter().filter_map(|q| uv(&q["point"])).collect(), raw.iter().filter_map(|q| q["weight"].as_f64()).collect())
+            };
+            if pts.len() != raw.len() || w.len() != pts.len() || knots.len() != pts.len() + deg + 1 || pts.len() <= deg {
+                return None;
+            }
+            let (lo, hi) = (knots[deg], knots[pts.len()]);
+            let at = |u: f64| -> P2 {
+                // (de Boor in homogeneous coordinates)
+                let mut k = deg;
+                while k + 1 < pts.len() && u >= knots[k + 1] {
+                    k += 1;
+                }
+                let mut dd: Vec<[f64; 3]> = (0..=deg).map(|j| {
+                    let i = k - deg + j;
+                    [pts[i][0] * w[i], pts[i][1] * w[i], w[i]]
+                }).collect();
+                for r in 1..=deg {
+                    for j in (r..=deg).rev() {
+                        let i = k - deg + j;
+                        let den = knots[i + deg + 1 - r] - knots[i];
+                        let a = if den.abs() < 1e-300 { 0.0 } else { (u - knots[i]) / den };
+                        for q in 0..3 {
+                            dd[j][q] = (1.0 - a) * dd[j - 1][q] + a * dd[j][q];
+                        }
+                    }
+                }
+                [dd[deg][0] / dd[deg][2], dd[deg][1] / dd[deg][2]]
+            };
+            let n = 64 * pts.len();
+            Some(((0..=n).map(|i| at(lo + (hi - lo) * i as f64 / n as f64)).collect(), false))
+        }
+        _ => None,
+    }
+}
+
+/// Where segment a0-a1 meets b0-b1, as the fraction along a (touching ends count).
+fn seg_hit(a0: P2, a1: P2, b0: P2, b1: P2, eps: f64) -> Vec<f64> {
+    let (dx, dy) = (a1[0] - a0[0], a1[1] - a0[1]);
+    let (ex, ey) = (b1[0] - b0[0], b1[1] - b0[1]);
+    let la = (dx * dx + dy * dy).sqrt();
+    if la < 1e-15 {
+        return vec![];
+    }
+    let den = dx * ey - dy * ex;
+    let mut out = Vec::new();
+    // (an end of b on a, or of a on b: a curve ending on another splits it)
+    let near = |p: P2| -> Option<f64> {
+        let t = ((p[0] - a0[0]) * dx + (p[1] - a0[1]) * dy) / (la * la);
+        if !(-1e-9..=1.0 + 1e-9).contains(&t) {
+            return None;
+        }
+        let q = [a0[0] + t * dx, a0[1] + t * dy];
+        (((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt() < eps).then_some(t.clamp(0.0, 1.0))
+    };
+    for p in [b0, b1] {
+        if let Some(t) = near(p) {
+            out.push(t);
+        }
+    }
+    if den.abs() > 1e-15 * la * (ex * ex + ey * ey).sqrt() {
+        let t = ((b0[0] - a0[0]) * ey - (b0[1] - a0[1]) * ex) / den;
+        let s = ((b0[0] - a0[0]) * dy - (b0[1] - a0[1]) * dx) / den;
+        if (0.0..=1.0).contains(&t) && (0.0..=1.0).contains(&s) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// A point inside each picked region of a feature's profile, in its sketch's plane; None when
+/// a pick isn't a region or a region's pieces can't be worked out (the curves are used then).
+fn region_points(d: &Design, v: &Value) -> Option<Vec<P2>> {
+    let picks = v["profile"]["picks"]["value"].as_array()?;
+    let mut sk: Option<&str> = None;
+    for pk in picks {
+        if pk["target"]["kind"] != "sketch_region" {
+            return None;
+        }
+        let s = pk["target"]["value"]["sketch"].as_str()?;
+        if sk.is_some_and(|x| x != s) {
+            return None;
+        }
+        sk = Some(s);
+    }
+    let sk = sk?;
+    // (every drawn curve of the sketch splits the others; construction lines don't)
+    let mut curves: Vec<(&str, Vec<P2>, bool)> = Vec::new();
+    let mut ids: Vec<&&str> = d.entities.keys().collect();
+    ids.sort();
+    for id in ids {
+        let e = d.entities[*id];
+        if e["sketch"].as_str() != Some(sk) || e["construction"] == true || e["definition"]["value"]["kind"] == "point" {
+            continue;
+        }
+        let Some((p, closed)) = polyline(e) else { if std::env::var("F3D_REGION_DEBUG").is_ok() { eprintln!("region: no polyline for {}", e["definition"]["value"]["kind"]); } return None };
+        curves.push((id, p, closed));
+    }
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for (_, p, _) in &curves {
+        for q in p {
+            for k in 0..2 {
+                lo[k] = lo[k].min(q[k]);
+                hi[k] = hi[k].max(q[k]);
+            }
+        }
+    }
+    let scale = (hi[0] - lo[0]).max(hi[1] - lo[1]).max(1e-3);
+    let eps = 1e-6 * scale.max(1.0);
+    // each curve's split places, as polyline parameters (segment index + fraction), sorted
+    let mut cache: HashMap<&str, Vec<f64>> = HashMap::new();
+    let mut splits = |i: usize| -> Vec<f64> {
+        if let Some(s) = cache.get(curves[i].0) {
+            return s.clone();
+        }
+        let (_, a, closed) = &curves[i];
+        let na = if *closed { a.len() } else { a.len() - 1 };
+        let mut ts: Vec<f64> = Vec::new();
+        for (j, (_, b, bc)) in curves.iter().enumerate() {
+            if j == i {
+                continue;
+            }
+            let nb = if *bc { b.len() } else { b.len() - 1 };
+            for sa in 0..na {
+                let (a0, a1) = (a[sa], a[(sa + 1) % a.len()]);
+                let (x0, x1) = (a0[0].min(a1[0]) - eps, a0[0].max(a1[0]) + eps);
+                let (y0, y1) = (a0[1].min(a1[1]) - eps, a0[1].max(a1[1]) + eps);
+                for sb in 0..nb {
+                    let (b0, b1) = (b[sb], b[(sb + 1) % b.len()]);
+                    if b0[0].max(b1[0]) < x0 || b0[0].min(b1[0]) > x1 || b0[1].max(b1[1]) < y0 || b0[1].min(b1[1]) > y1 {
+                        continue;
+                    }
+                    for t in seg_hit(a0, a1, b0, b1, eps) {
+                        ts.push(sa as f64 + t);
+                    }
+                }
+            }
+        }
+        ts.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        // (one place per meeting: hits closer than eps along the curve merged; an open
+        // curve's own ends aren't splits)
+        let len_at = |t: f64| -> P2 {
+            let s = (t.floor() as usize).min(na.saturating_sub(1));
+            let f = t - s as f64;
+            let (p0, p1) = (a[s], a[(s + 1) % a.len()]);
+            [p0[0] + f * (p1[0] - p0[0]), p0[1] + f * (p1[1] - p0[1])]
+        };
+        let dist = |x: P2, y: P2| ((x[0] - y[0]).powi(2) + (x[1] - y[1]).powi(2)).sqrt();
+        let mut out: Vec<f64> = Vec::new();
+        for t in ts {
+            let p = len_at(t);
+            if !*closed && (dist(p, a[0]) < 100.0 * eps || dist(p, a[a.len() - 1]) < 100.0 * eps) {
+                continue;
+            }
+            if out.last().is_some_and(|&u| dist(len_at(u), p) < 100.0 * eps) {
+                continue;
+            }
+            out.push(t);
+        }
+        if *closed && out.len() > 1 && dist(len_at(out[0]), len_at(*out.last().unwrap())) < 100.0 * eps {
+            out.pop();
+        }
+        cache.insert(curves[i].0, out.clone());
+        out
+    };
+    // a loop's boundary as segments, from its pieces
+    let mut loop_segs = |items: &Value| -> Option<Vec<(P2, P2)>> {
+        let mut segs = Vec::new();
+        for it in items.as_array()? {
+            let eid = it["entity"].as_str()?;
+            let i = curves.iter().position(|c| c.0 == eid)?;
+            let pts = curves[i].1.clone();
+            let closed = curves[i].2;
+            let n = if closed { pts.len() } else { pts.len() - 1 };
+            let at = |t: f64| -> P2 {
+                let s = (t.floor() as usize).min(n - 1);
+                let f = t - s as f64;
+                let (p0, p1) = (pts[s], pts[(s + 1) % pts.len()]);
+                [p0[0] + f * (p1[0] - p0[0]), p0[1] + f * (p1[1] - p0[1])]
+            };
+            let (t0, t1) = match it["fragment"].as_object() {
+                None => (0.0, n as f64),
+                Some(fr) => {
+                    let (k, cnt) = (fr.get("index")?.as_u64()? as usize, fr.get("count")?.as_u64()? as usize);
+                    let sp = splits(i);
+                    if closed {
+                        if sp.len() != cnt || k >= cnt {
+                            if std::env::var("F3D_REGION_DEBUG").is_ok() { eprintln!("region: closed {eid} {} splits, Fusion {cnt}", sp.len()); }
+                            return None;
+                        }
+                        let a = sp[k];
+                        let b = if k + 1 < cnt { sp[k + 1] } else { sp[0] + n as f64 };
+                        (a, b)
+                    } else {
+                        if sp.len() + 1 != cnt || k >= cnt {
+                            if std::env::var("F3D_REGION_DEBUG").is_ok() { eprintln!("region: open {eid} {} splits, Fusion {cnt}: {:?}", sp.len(), sp.iter().map(|&t| { let s = (t.floor() as usize).min(n - 1); let f = t - s as f64; [pts[s][0] + f * (pts[s + 1][0] - pts[s][0]), pts[s][1] + f * (pts[s + 1][1] - pts[s][1])] }).collect::<Vec<_>>()); }
+                            return None;
+                        }
+                        (if k == 0 { 0.0 } else { sp[k - 1] }, if k + 1 == cnt { n as f64 } else { sp[k] })
+                    }
+                }
+            };
+            let wrap = |t: f64| if closed && t >= n as f64 { t - n as f64 } else { t };
+            if std::env::var("F3D_REGION_DEBUG").is_ok() {
+                eprintln!("  piece {} {:?} t {t0:.3}-{t1:.3} of {n}: {:?} -> {:?}", &eid[eid.len().saturating_sub(10)..], it["fragment"], at(wrap(t0)), at(wrap(t1).min(n as f64)));
+            }
+            let mut prev = at(wrap(t0));
+            let mut s = t0.floor() + 1.0;
+            while s < t1 {
+                let q = at(wrap(s));
+                segs.push((prev, q));
+                prev = q;
+                s += 1.0;
+            }
+            let q = at(wrap(t1).min(n as f64));
+            segs.push((prev, if t1 >= n as f64 && closed { at(t1 - n as f64) } else { q }));
+        }
+        // (a loop must close: every piece end meets another)
+        let ends: Vec<P2> = segs.iter().flat_map(|s| [s.0, s.1]).collect();
+        let tol = 1e-4 * scale.max(1.0);
+        for (i, p) in ends.iter().enumerate() {
+            if !ends.iter().enumerate().any(|(j, q)| j / 2 != i / 2 && ((p[0] - q[0]).powi(2) + (p[1] - q[1]).powi(2)).sqrt() < tol) {
+                if std::env::var("F3D_REGION_DEBUG").is_ok() { eprintln!("region: loop open at {p:?}"); }
+                return None;
+            }
+        }
+        Some(segs)
+    };
+    let inside = |segs: &[(P2, P2)], p: P2| -> bool {
+        let mut odd = false;
+        for (a, b) in segs {
+            if (a[1] > p[1]) != (b[1] > p[1]) {
+                let x = a[0] + (p[1] - a[1]) / (b[1] - a[1]) * (b[0] - a[0]);
+                if x > p[0] {
+                    odd = !odd;
+                }
+            }
+        }
+        odd
+    };
+    let seg_dist = |a: P2, b: P2, p: P2| -> f64 {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let l2 = dx * dx + dy * dy;
+        let t = if l2 < 1e-30 { 0.0 } else { (((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / l2).clamp(0.0, 1.0) };
+        ((p[0] - a[0] - t * dx).powi(2) + (p[1] - a[1] - t * dy).powi(2)).sqrt()
+    };
+    let mut out = Vec::new();
+    for pk in picks {
+        let reg = &pk["target"]["value"]["region"];
+        let outer = loop_segs(&reg["outer"])?;
+        let holes: Vec<Vec<(P2, P2)>> = reg["holes"].as_array().into_iter().flatten().map(&mut loop_segs).collect::<Option<_>>()?;
+        let (mut a, mut b) = ([f64::MAX; 2], [f64::MIN; 2]);
+        for (p, q) in &outer {
+            for k in 0..2 {
+                a[k] = a[k].min(p[k]).min(q[k]);
+                b[k] = b[k].max(p[k]).max(q[k]);
+            }
+        }
+        // (the inside point farthest from the boundary, on a grid, then a finer grid round it)
+        let all: Vec<&(P2, P2)> = outer.iter().chain(holes.iter().flatten()).collect();
+        let clear = |p: P2| -> f64 {
+            if !inside(&outer, p) || holes.iter().any(|h| inside(h, p)) {
+                return -1.0;
+            }
+            all.iter().map(|(x, y)| seg_dist(*x, *y, p)).fold(f64::MAX, f64::min)
+        };
+        let mut best = (-1.0, [0.0; 2]);
+        let (mut c0, mut c1) = (a, b);
+        for _ in 0..3 {
+            let g = 48;
+            for i in 0..=g {
+                for j in 0..=g {
+                    // (off the grid's own lines by an odd fraction, so that no test point sits
+                    // level with a straight edge or a vertex, where the crossing count is unsure)
+                    let p = [c0[0] + (c1[0] - c0[0]) * (i as f64 + 0.3819) / (g + 1) as f64, c0[1] + (c1[1] - c0[1]) * (j as f64 + 0.4142) / (g + 1) as f64];
+                    if p[0] < a[0] || p[0] > b[0] || p[1] < a[1] || p[1] > b[1] {
+                        continue;
+                    }
+                    let cl = clear(p);
+                    if cl > best.0 {
+                        best = (cl, p);
+                    }
+                }
+            }
+            if best.0 <= 0.0 {
+                break;
+            }
+            let (hx, hy) = ((c1[0] - c0[0]) / 12.0, (c1[1] - c0[1]) / 12.0);
+            (c0, c1) = ([best.1[0] - hx, best.1[1] - hy], [best.1[0] + hx, best.1[1] + hy]);
+        }
+        // (clear of the boundary by more than the polyline's own error)
+        if best.0 < 1e-4 * scale.max(1.0) {
+            if std::env::var("F3D_REGION_DEBUG").is_ok() { eprintln!("region: no inside point (best {})", best.0); }
+            return None;
+        }
+        if std::env::var("F3D_REGION_DEBUG").is_ok() {
+            eprintln!("region: outer {} segs box {:?}-{:?}, {} holes, point {:?} clear {}", outer.len(), a, b, holes.len(), best.1, best.0);
+        }
+        out.push([r6(best.1[0]), r6(best.1[1])]);
+    }
+    Some(out)
+}

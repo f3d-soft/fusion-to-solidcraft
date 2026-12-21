@@ -459,7 +459,14 @@ fn rebuild_each(o: &Options, work: &Path, dir_prefix: &str, isc: &Path, bodies: 
                 let dir = work.join(format!("{dir_prefix}{i}"));
                 let bstep = dir.join("orig.step");
                 // the rebuilt body can't take the imported one's name: a removed body keeps it
+                // (a Fusion design's bodies: each one's own steps of the timeline tried first)
+                let full = work.join("full.cadir.json");
+                let replay = bodies.len() > 1 && full.exists() && std::env::var_os("F3DCONVERT_NO_REPLAY").is_none();
+                REPLAY_FROM.with(|r| *r.borrow_mut() = replay.then(|| full.clone()));
+                ONE_OF_MANY.with(|m| m.set(replay));
                 let res = if bstep.exists() { one_body(o, &dir, &bstep, &recognise::native_body_name(&bodies[i].0), &bodies[i].1, specs) } else { Err("not exported".into()) };
+                ONE_OF_MANY.with(|m| m.set(false));
+                REPLAY_FROM.with(|r| *r.borrow_mut() = None);
                 results.lock().unwrap()[i] = Some(res);
             });
         }
@@ -670,7 +677,12 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
     };
     let _ = std::fs::write(work.join("orig.bbox.json"), serde_json::to_vec(&json!(orig_m.bbox)).unwrap());
     // Fusion's own timeline first, replayed step by step, when it can be; checked as any rebuild
-    if let Some(cadir) = REPLAY_FROM.with(|r| r.borrow().clone()) {
+    if let Some(cadir) = REPLAY_FROM.with(|r| r.borrow().clone()).filter(|_| ONE_OF_MANY.with(|m| m.get())) {
+        // (one body of several: each way the timeline might make it, until one checks)
+        if let Some(cmds) = read_json(&cadir).and_then(|d| replay_one_of(o, work, &orig, orig_m, body, &d)) {
+            return Ok((cmds, 0, 0, 0));
+        }
+    } else if let Some(cadir) = REPLAY_FROM.with(|r| r.borrow().clone()) {
         match read_json(&cadir).ok_or_else(|| "no timeline".to_string()).and_then(|d| crate::replay::script(&d, body)) {
             Ok(cmds) => {
                 let script = json!({"commands": cmds});
@@ -690,6 +702,12 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
             Err(e) => {
                 if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
                     eprintln!("  replay of {body}: {e}");
+                }
+                // (a body the timeline made beside another, since joined, cut away or removed)
+                if e.contains("a second body") {
+                    if let Some(cmds) = read_json(&cadir).and_then(|d| replay_one_of(o, work, &orig, orig_m, body, &d)) {
+                        return Ok((cmds, 0, 0, 0));
+                    }
                 }
             }
         }
@@ -726,8 +744,46 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
 thread_local! {
     /// Set when a body was kept as Fusion's first steps plus fixed imported pieces: the note.
     static PARTIAL_REPLAY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+    /// Set while each body of a Fusion design of several is rebuilt: the replay picks out its steps.
+    static ONE_OF_MANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The design's full decode (cadmpeg), its timeline to replay, for a one-body Fusion design.
     static REPLAY_FROM: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// One body of a design the timeline makes several of: Fusion's steps on it alone, for each way
+/// the timeline might start it (the n-th body it starts, the finished solid that becomes), the
+/// first that checks against the body.
+fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::Measure, body: &str, d: &Value) -> Option<Vec<Value>> {
+    let mut tried: Vec<Vec<Value>> = Vec::new();
+    for cand in crate::replay::body_candidates(d) {
+        crate::replay::ONE_OF.with(|x| *x.borrow_mut() = Some(cand.clone()));
+        let made = crate::replay::script(d, body);
+        crate::replay::ONE_OF.with(|x| *x.borrow_mut() = None);
+        let cmds = match made {
+            Ok(c) if !tried.contains(&c) => c,
+            Ok(_) => continue,
+            Err(e) => {
+                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                    eprintln!("  replay of {body} as body {} ({}): {e}", cand.0 + 1, cand.1);
+                }
+                continue;
+            }
+        };
+        tried.push(cmds.clone());
+        let plan = replay_allowance(orig);
+        match build_check(o, work, orig, orig_m, &plan, &json!({"commands": cmds})) {
+            Ok(()) => {
+                eprintln!("  {body}: Fusion's timeline replayed ({} steps)", cmds.len());
+                return Some(cmds);
+            }
+            Err(e) => {
+                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                    eprintln!("  replay of {body} as body {} ({}): {}", cand.0 + 1, cand.1, e.lines().next().unwrap_or(""));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The check's allowance for the modelled threads the replay made cosmetic: the original's faces
@@ -961,6 +1017,45 @@ fn halves(o: &Options, work: &Path, isc: &Path, bodies: &[(String, verify::Measu
     Err(if why.is_empty() { "neither half could be rebuilt".into() } else { why })
 }
 
+/// A design split across a plane into two pattern halves kept as bodies (only one is printed; the
+/// other half is the first's counterpart): the half Fusion shows (`keep`: its finished id and
+/// box), rebuilt from the timeline up to the split, the split keeping that half, and the steps
+/// on it after, checked against it; the other half left out.
+#[allow(clippy::too_many_arguments)]
+fn split_halves(o: &Options, work: &Path, isc: &Path, bodies: &[(String, verify::Measure)], specs: &[(f64, String)], full: &Path, keep: (String, [f64; 6]), log: &dyn Fn(String)) -> Result<Native, String> {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let t = o.timeout;
+    // (which of the two is that half: the one whose box is the kept half's)
+    let gap = |b: &verify::Measure| (0..6).map(|k| (b.bbox[k] - keep.1[k]).abs()).fold(0.0, f64::max);
+    let i = if gap(&bodies[0].1) <= gap(&bodies[1].1) { 0 } else { 1 };
+    let (me, other) = (&bodies[i], &bodies[1 - i]);
+    let dir = work.join("split-half");
+    let _ = std::fs::create_dir_all(&dir);
+    let step = dir.join("orig.step");
+    let ex = work.join("export-split.json");
+    std::fs::write(&ex, serde_json::to_vec(&json!({"commands": [{"command": "file.export_step", "params": {"path": s(&step), "bodies": [me.0.clone()]}}]})).unwrap()).map_err(|e| e.to_string())?;
+    let r = tools::run(&o.sc_cli, &["run", &s(&ex), "--in", &s(isc), "--quiet"], work, t);
+    if !(r.ok || unmeasured_only(&r)) || !step.exists() {
+        return Err("SolidCraft could not export the half".into());
+    }
+    REPLAY_FROM.with(|r| *r.borrow_mut() = Some(full.to_path_buf()));
+    crate::replay::SPLIT_KEEP.with(|k| *k.borrow_mut() = Some(keep.0.clone()));
+    let made = one_body(o, &dir, &step, &me.0, &me.1, specs);
+    crate::replay::SPLIT_KEEP.with(|k| *k.borrow_mut() = None);
+    REPLAY_FROM.with(|r| *r.borrow_mut() = None);
+    let (cmds, ..) = made?;
+    let script_p = work.join("final.json");
+    std::fs::write(&script_p, serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
+    let sc = work.join("native.sc");
+    let r = tools::run(&o.sc_cli, &["run", &s(&script_p), "--save", &s(&sc), "--quiet", "--allow-errors"], work, t);
+    if !(r.ok || unmeasured_only(&r)) || !sc.exists() {
+        return Err("SolidCraft could not save the half".into());
+    }
+    let summary = format!("one of a pair of pattern halves: {} rebuilt as SolidCraft features and checked; {}, the other half, left out", me.0, other.0);
+    log(format!("  {summary}"));
+    Ok(Native { sc, rebuilt: 1, total: 1, summary })
+}
+
 /// A body Fusion's timeline can't be replayed to the end for: its steps as far as they go, as
 /// SolidCraft features, then what the rest of the timeline cut away and added, as fixed pieces
 /// imported from STEP (the original less the start, the start less the original), cut from and
@@ -1008,7 +1103,13 @@ fn partial_replay(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &ve
     let (mut with_orig, all) = loop {
         let mut w = pre.clone();
         w.push(ins(step, "Original"));
-        match names(&w) {
+        // (a start that leaves more than one body, as a pattern whose copies don't touch it,
+        // is cut back the same way)
+        let got = names(&w).and_then(|a| {
+            let one = a.iter().filter(|(n, _)| n.as_str() != body).count() == 1 && a.iter().any(|(n, _)| n == body);
+            if one { Ok(a) } else { Err(format!("the start and the original aren't one body each ({} bodies)", a.len())) }
+        });
+        match got {
             Ok(a) => break (w, a),
             Err(e) => {
                 let Some(k) = pre.iter().rposition(|c| c["command"].as_str().is_some_and(|x| x.starts_with("solid."))) else { return Err(e) };
@@ -1026,7 +1127,7 @@ fn partial_replay(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &ve
                     cut_at -= 1;
                 }
                 pre.truncate(cut_at);
-                why = format!("{failed}: SolidCraft can't build it");
+                why = if e.contains("aren't one body") { format!("{failed}: it leaves separate bodies") } else { format!("{failed}: SolidCraft can't build it") };
             }
         }
     };
@@ -1289,6 +1390,26 @@ fn native(o: &Options, work: &Path, src: &Path, step: &Path, isc: &Path, bodies:
                 Err(e) => {
                     if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
                         eprintln!("pattern half and its mirror: {e}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Two pattern halves split from one body across a plane: the half Fusion shows rebuilt from
+    // the timeline, the other left out.
+    if bodies.len() == 2 && body_count == 2 && std::env::var_os("F3DCONVERT_NO_REPLAY").is_none() {
+        let full = work.join("full.cadir.json");
+        let keep = read_json(&full).and_then(|d| crate::replay::split_half(&d));
+        if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+            eprintln!("split pattern halves: {}", keep.as_ref().map(|k| k.0.as_str()).unwrap_or("no split into halves"));
+        }
+        if let Some(keep) = keep {
+            match split_halves(o, work, isc, bodies, specs, &full, keep, log) {
+                Ok(n) => return Ok(n),
+                Err(e) => {
+                    if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                        eprintln!("split pattern halves: {e}");
                     }
                 }
             }

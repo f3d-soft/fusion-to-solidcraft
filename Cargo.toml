@@ -1,7 +1,7 @@
 [package]
 name = "f3dconvert"
 description = "Batch conversion of Autodesk Fusion .f3d/.f3z and STEP files to SolidCraft .sc designs"
-version = "2.6.0"
+version = "2.7.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -37,3 +37,11 @@ overflow-checks = true
 # cadmpeg decodes slowly unoptimized: optimize dependencies in debug builds too
 [profile.dev.package."*"]
 opt-level = 3
+
+# for test and regression builds: as release, but no LTO and incremental, so a change
+# rebuilds in a minute or two; installers and releases keep the release profile
+[profile.fast]
+inherits = "release"
+lto = false
+incremental = true
+codegen-units = 256
