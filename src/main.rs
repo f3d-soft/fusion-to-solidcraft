@@ -22,6 +22,7 @@ mod hull;
 mod ini;
 mod recognise;
 mod replay;
+mod text;
 mod tools;
 mod verify;
 mod view;
@@ -70,6 +71,7 @@ fn get_state() -> Value {
         "overwrite": flag(&ini, "overwrite", false),
         "ignore_breaks": flag(&ini, "ignore_breaks", true),
         "parts": flag(&ini, "parts", false),
+        "cosmetic_threads": flag(&ini, "cosmetic_threads", false),
         "recurse": flag(&ini, "recurse", true),
         "show_added": flag(&ini, "show_added", true),
         "check_updates": flag(&ini, "check_updates", true),
@@ -134,6 +136,8 @@ struct Job {
     ignore_breaks: bool,
     #[serde(default)]
     parts: bool,
+    #[serde(default)]
+    cosmetic_threads: bool,
     out_folder: Option<String>,
 }
 
@@ -158,6 +162,7 @@ fn options(j: &Job) -> convert::Options {
         breaks: if j.ignore_breaks { BREAKS_MM } else { 0.0 },
         at_origin: false,
         parts: j.parts,
+        cosmetic_threads: j.cosmetic_threads,
     }
 }
 
@@ -326,6 +331,7 @@ fn cli(args: &[String]) -> i32 {
     let mut breaks = BREAKS_MM;
     let mut at_origin = false;
     let mut parts = false;
+    let mut cosmetic_threads = false;
     let mut out_dir = None;
     let mut inputs = Vec::new();
     let mut it = args.iter();
@@ -336,6 +342,7 @@ fn cli(args: &[String]) -> i32 {
             "--keep-breaks" => breaks = 0.0,
             "--at-origin" => at_origin = true,
             "--parts" => parts = true,
+            "--cosmetic-threads" => cosmetic_threads = true,
             "-o" => out_dir = it.next().map(|d| std::path::absolute(d).unwrap_or_else(|_| PathBuf::from(d))),
             _ => inputs.push(PathBuf::from(a)),
         }
@@ -361,6 +368,7 @@ fn cli(args: &[String]) -> i32 {
         breaks,
         at_origin,
         parts,
+        cosmetic_threads,
     };
     let mut bad = 0;
     for f in &files {

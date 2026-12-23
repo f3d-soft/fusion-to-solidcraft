@@ -378,8 +378,8 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-asm"
-version = "0.7.4"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=d0e427b37af8f4ef1879f222bb6baca9fd31a31d#d0e427b37af8f4ef1879f222bb6baca9fd31a31d"
+version = "0.7.12"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
 dependencies = [
  "cadmpeg-core",
  "cadmpeg-derive",
@@ -389,20 +389,21 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-codec-alibre"
-version = "0.7.4"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=d0e427b37af8f4ef1879f222bb6baca9fd31a31d#d0e427b37af8f4ef1879f222bb6baca9fd31a31d"
+version = "0.7.12"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
 dependencies = [
  "cadmpeg-asm",
  "cadmpeg-container",
  "cadmpeg-core",
  "cadmpeg-ir",
+ "serde",
  "serde_json",
 ]
 
 [[package]]
 name = "cadmpeg-codec-f3d"
-version = "0.7.4"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=d0e427b37af8f4ef1879f222bb6baca9fd31a31d#d0e427b37af8f4ef1879f222bb6baca9fd31a31d"
+version = "0.7.12"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
 dependencies = [
  "cadmpeg-asm",
  "cadmpeg-container",
@@ -421,8 +422,8 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-codec-sat"
-version = "0.7.4"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=d0e427b37af8f4ef1879f222bb6baca9fd31a31d#d0e427b37af8f4ef1879f222bb6baca9fd31a31d"
+version = "0.7.12"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
 dependencies = [
  "cadmpeg-asm",
  "cadmpeg-core",
@@ -431,8 +432,8 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-codec-step"
-version = "0.7.4"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=d0e427b37af8f4ef1879f222bb6baca9fd31a31d#d0e427b37af8f4ef1879f222bb6baca9fd31a31d"
+version = "0.7.12"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
 dependencies = [
  "base64 0.23.1",
  "cadmpeg-container",
@@ -448,8 +449,8 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-container"
-version = "0.7.4"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=d0e427b37af8f4ef1879f222bb6baca9fd31a31d#d0e427b37af8f4ef1879f222bb6baca9fd31a31d"
+version = "0.7.12"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
 dependencies = [
  "cadmpeg-core",
  "crc32fast",
@@ -459,12 +460,13 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-core"
-version = "0.7.4"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=d0e427b37af8f4ef1879f222bb6baca9fd31a31d#d0e427b37af8f4ef1879f222bb6baca9fd31a31d"
+version = "0.7.12"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
 dependencies = [
  "cadmpeg-derive",
  "flate2",
  "memchr",
+ "rayon-core",
  "roxmltree",
  "ruzstd",
  "self_cell",
@@ -477,13 +479,13 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-derive"
-version = "0.7.4"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=d0e427b37af8f4ef1879f222bb6baca9fd31a31d#d0e427b37af8f4ef1879f222bb6baca9fd31a31d"
+version = "0.7.12"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
 
 [[package]]
 name = "cadmpeg-ir"
-version = "0.7.4"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=d0e427b37af8f4ef1879f222bb6baca9fd31a31d#d0e427b37af8f4ef1879f222bb6baca9fd31a31d"
+version = "0.7.12"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
 dependencies = [
  "base64 0.23.1",
  "cadmpeg-core",
@@ -498,8 +500,8 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-measure"
-version = "0.7.4"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=d0e427b37af8f4ef1879f222bb6baca9fd31a31d#d0e427b37af8f4ef1879f222bb6baca9fd31a31d"
+version = "0.7.12"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
 dependencies = [
  "cadmpeg-core",
  "cadmpeg-ir",
@@ -509,8 +511,8 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-protein"
-version = "0.7.4"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=d0e427b37af8f4ef1879f222bb6baca9fd31a31d#d0e427b37af8f4ef1879f222bb6baca9fd31a31d"
+version = "0.7.12"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
 dependencies = [
  "cadmpeg-container",
  "cadmpeg-core",
@@ -524,8 +526,8 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-registry"
-version = "0.7.4"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=d0e427b37af8f4ef1879f222bb6baca9fd31a31d#d0e427b37af8f4ef1879f222bb6baca9fd31a31d"
+version = "0.7.12"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
 dependencies = [
  "cadmpeg-codec-alibre",
  "cadmpeg-codec-f3d",
@@ -543,8 +545,8 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-tessellate"
-version = "0.7.4"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=d0e427b37af8f4ef1879f222bb6baca9fd31a31d#d0e427b37af8f4ef1879f222bb6baca9fd31a31d"
+version = "0.7.12"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
 dependencies = [
  "cadmpeg-core",
  "cadmpeg-ir",
@@ -818,6 +820,25 @@ name = "crossbeam-channel"
 version = "0.5.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-deque"
+version = "0.8.8"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "622f3fc73690be383c7214310406f28a90e6edeadc3cea882f9d71e495b9711a"
+dependencies = [
+ "crossbeam-epoch",
+ "crossbeam-utils",
+]
+
+[[package]]
+name = "crossbeam-epoch"
+version = "0.9.21"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dc74980687109a3b14c72fd458107bf0baa1da1a1a805e178d15501ba9b86d9d"
 dependencies = [
  "crossbeam-utils",
 ]
@@ -1242,7 +1263,7 @@ dependencies = [
 
 [[package]]
 name = "f3dconvert"
-version = "2.7.0"
+version = "2.8.0"
 dependencies = [
  "cadmpeg-container",
  "cadmpeg-core",
@@ -3149,6 +3170,16 @@ name = "raw-window-handle"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20675572f6f24e9e76ef639bc5552774ed45f1c30e2951e1e99c59888861c539"
+
+[[package]]
+name = "rayon-core"
+version = "1.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "22e18b0f0062d30d4230b2e85ff77fdfe4326feb054b9783a3460d8435c8ab91"
+dependencies = [
+ "crossbeam-deque",
+ "crossbeam-utils",
+]
 
 [[package]]
 name = "redox_syscall"

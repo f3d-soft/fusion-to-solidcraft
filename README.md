@@ -33,8 +33,8 @@ tapped and counterbored holes, pockets and slots.
   way or symmetric, drafted, or starting off the sketch plane; new body, cut, join or
   intersect, through all or two ways, picking each sketch region as Fusion did), revolves,
   fillets and chamfers on the same edges, shells, mirrors, circular patterns, joins of two
-  bodies and threads. The result is checked like any rebuild; a design with a step the
-  replay can't make yet (lofts, text and others), or whose replay doesn't check, is
+  bodies, threads and text. The result is checked like any rebuild; a design with a step the
+  replay can't make yet (lofts, offset faces and others), or whose replay doesn't check, is
   recognised from its shape as before. A part that would otherwise come in imported keeps Fusion's first
   steps as features: the rest of the shape is added as fixed pieces, or imported after them.
 - **Mirrored pairs come out as one half.** A Fusion part kept as a body and its mirror
@@ -54,7 +54,12 @@ tapped and counterbored holes, pockets and slots.
   bodies the others are still rebuilt.
 - **Understands threads.** Fusion's modelled threads are read as threads: a tapped hole is
   cut at its tap-drill size and named for the thread (`1/4-20 UNC tap drill`); a bolt's
-  shank is made at the thread's major diameter.
+  shank is made at the thread's major diameter. In a replayed design, a thread Fusion modelled
+  is cut as a real thread and a cosmetic one stays cosmetic; *Make modelled threads cosmetic*
+  (`--cosmetic-threads`) makes them all cosmetic. A thread SolidCraft can't cut is cosmetic too.
+- **Keeps text as text.** Fusion's engraved or raised sketch text comes across as editable
+  SolidCraft text, with its words, font, height and angle, where the letters match the
+  original's.
 - **Keeps assembly part names.** An `.f3z`'s linked parts get their Fusion names back.
 - **Makes standard fasteners** (second page of the window): metric ISO, inch ASME and BA
   (BS 93) screws, bolts, nuts and washers, as native SolidCraft parts.
@@ -99,7 +104,7 @@ Fusion's own file format. f3d2sc builds on it and adds what is needed to land th
 SolidCraft as an editable design.
 
 **What f3d2sc takes from cadmpeg.** Six of its library crates, built into the app (no
-separate cadmpeg program is run), pinned to one commit (0.7.4+, `d0e427b`):
+separate cadmpeg program is run), pinned to one commit (0.7.4+, `0bc96bf`):
 
 | Crate | Used for |
 |---|---|
@@ -287,7 +292,7 @@ fillets, chamfers, shells and mirrors only.
 
 cadmpeg (github.com/cadmpeg/cadmpeg, Apache-2.0) is linked in as six of its crates
 (`cadmpeg-registry` with only its `f3d`, `step`, `alibre` and `sat` codecs, `-core`, `-ir`, `-container`,
-`-measure`), pinned in `Cargo.toml` to one commit (0.7.4+, `d0e427b`); Cargo fetches them
+`-measure`), pinned in `Cargo.toml` to one commit (0.7.4+, `0bc96bf`); Cargo fetches them
 from GitHub on the first build. A newer cadmpeg reads more of Fusion's files; to take one,
 move the `rev` of all six in `Cargo.toml` and `CADMPEG_REV` in `build.rs` together, rebuild,
 and run the regression set. Until then nothing about cadmpeg changes.

@@ -110,7 +110,10 @@ pub struct Measure {
 /// a thread's major diameter stands for the thread's faces.
 /// `skip`: the original's faces the rebuild leaves out on purpose (a thread's own, edge
 /// breaks left off); `break_volume`: what those breaks took off, which the rebuild keeps.
-pub fn compare(orig: &Brep, skip: &[usize], patch_faces: &[usize], orig_m: &Measure, native: &Brep, native_m: &Measure, thread_volume: f64, thread_cyls: &[(V3, V3, f64)], break_volume: f64, break_size: f64) -> Result<(), String> {
+/// `text_boxes`: where text in SolidCraft's font stands for Fusion's (its faces and the
+/// original's left out there); `text_volume`: the letters' volume, which may differ either way.
+#[allow(clippy::too_many_arguments)]
+pub fn compare(orig: &Brep, skip: &[usize], patch_faces: &[usize], orig_m: &Measure, native: &Brep, native_m: &Measure, thread_volume: f64, thread_cyls: &[(V3, V3, f64)], break_volume: f64, break_size: f64, text_boxes: &[[f64; 6]], text_volume: f64) -> Result<(), String> {
     // (a modelled thread's helix doesn't fill the box its plain rebuild does, and its
     // free-form faces may be boxed loosely: up to 0.5 mm either way then)
     // (and a sharp corner left where a break was may stand out a little further, on a part
@@ -161,7 +164,8 @@ pub fn compare(orig: &Brep, skip: &[usize], patch_faces: &[usize], orig_m: &Meas
     let in_patch: Vec<usize> = (0..native.faces.len())
         .filter(|&j| {
             let f = &native.faces[j];
-            !matches!(f.surf, crate::brep::Surf::Plane { .. }) && patches.iter().any(|p| (0..3).all(|k| f.bbox[k] > p[k] - 0.05 && f.bbox[k + 3] < p[k + 3] + 0.05))
+            (!matches!(f.surf, crate::brep::Surf::Plane { .. }) && patches.iter().any(|p| (0..3).all(|k| f.bbox[k] > p[k] - 0.05 && f.bbox[k + 3] < p[k + 3] + 0.05)))
+                || text_boxes.iter().any(|p| (0..3).all(|k| f.bbox[k] >= p[k] - 1e-6 && f.bbox[k + 3] <= p[k + 3] + 1e-6))
         })
         .collect();
     let b = sigs(native, &in_patch);
@@ -207,6 +211,35 @@ pub fn compare(orig: &Brep, skip: &[usize], patch_faces: &[usize], orig_m: &Meas
         }
         return Err(why.join("; "));
     }
+    // How much flat there is at each level: a layer built inside out (raised letters for
+    // engraved ones) has the same planes, but the areas change places. (An edge break left
+    // sharp, a hole left out, move an area a little, never by half.)
+    let levels = |b: &Brep, leave: &[usize]| -> Vec<(V3, f64, f64)> {
+        let mut out: Vec<(V3, f64, f64)> = Vec::new();
+        for (i, f) in b.faces.iter().enumerate() {
+            let Some((o, n)) = f.plane_normal() else { continue };
+            if leave.contains(&i) {
+                continue;
+            }
+            let n = canon_dir(n);
+            let h = dot(o, n);
+            match out.iter_mut().find(|(m, k, _)| dot(*m, n) > 1.0 - 1e-8 && (k - h).abs() < 2e-3) {
+                Some(l) => l.2 += f.area,
+                None => out.push((n, h, f.area)),
+            }
+        }
+        out
+    };
+    let there = levels(native, &in_patch);
+    for (n, h, area) in levels(orig, skip) {
+        let Some((_, _, got)) = there.iter().find(|(m, k, _)| dot(*m, n) > 1.0 - 1e-8 && (k - h).abs() < 2e-3) else { continue };
+        // (edge breaks left sharp give a thin rim back the flat they took: no more than their
+        // own area, where they reach this level)
+        let broken: f64 = skip.iter().map(|&i| &orig.faces[i]).filter(|f| f.verts.iter().any(|p| (dot(*p, n) - h).abs() < 2e-3)).map(|f| f.area).sum();
+        if (area - got).abs() > (0.5 * area.max(*got)).max(5.0) + broken {
+            return Err(format!("the flat at {h:.3} along [{:.3}, {:.3}, {:.3}] has {got:.1} mm\u{b2} against {area:.1} mm\u{b2}", n[0], n[1], n[2]));
+        }
+    }
     // (an original nothing could measure the volume of, which the converter marks NaN: a
     // modelled thread's dense spline faces can defeat both cadmpeg and SolidCraft; its rebuild
     // is checked by its faces and size alone)
@@ -215,10 +248,11 @@ pub fn compare(orig: &Brep, skip: &[usize], patch_faces: &[usize], orig_m: &Meas
     }
     let diff = native_m.volume - orig_m.volume;
     let slack = (orig_m.volume * 5e-4).max(0.02);
-    let allow = slack + thread_volume * 1.5 + break_volume * 1.5;
+    let allow = slack + thread_volume * 1.5 + break_volume * 1.5 + text_volume * 0.5;
     // the rebuild has no thread grooves, so it may hold a little more material, never less
-    // (a break left off adds material; an inside round left off takes a little away)
-    if diff < -slack - break_volume * 1.5 || diff > allow {
+    // (a break left off adds material; an inside round left off takes a little away; letters
+    // in another font either)
+    if diff < -slack - break_volume * 1.5 - text_volume * 0.5 || diff > allow {
         return Err(format!("volume {:.1} mm\u{b3} against {:.1} mm\u{b3}", native_m.volume, orig_m.volume));
     }
     Ok(())

@@ -25,6 +25,8 @@ pub struct Options {
     pub at_origin: bool,
     /// Also write each part of an assembly as a design of its own, in "<name> parts".
     pub parts: bool,
+    /// Make Fusion's modelled threads cosmetic instead of cutting them.
+    pub cosmetic_threads: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -86,7 +88,8 @@ fn opened(r: &tools::Out, sc: &Path, json: &Path) -> bool {
 /// solidcraft-cli's measurement: total volume and the bodies' joint bounding box.
 fn measure_of(v: &Value) -> Option<(verify::Measure, usize)> {
     let m = if v.get("total").is_some() { v } else { v.get("measure")? };
-    let volume = m["total"]["volume_mm3"].as_f64()?;
+    // (an open body: SolidCraft 0.69 gives it a volume of -0, earlier ones none)
+    let volume = m["total"]["volume_mm3"].as_f64().filter(|v| v.abs() > 1e-9)?;
     let mut bb = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
     let bodies = m["bodies"].as_array()?;
     for b in bodies {
@@ -636,6 +639,12 @@ fn at_origin(o: &Options, work: &Path, src: &Path, bodies: &[(String, verify::Me
 fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::Measure, specs: &[(f64, String)]) -> Result<(Vec<Value>, usize, usize, usize), String> {
     let (cadir, tsv) = face_table(o, step, work)?;
     let orig = brep::load(&cadir, &tsv)?;
+    // (the replay places any text a step extrudes on the part's flat faces)
+    crate::replay::PLANAR.with(|p| *p.borrow_mut() = orig.faces.iter().filter_map(|f| f.plane_normal().map(|(po, n)| crate::text::PFace { o: po, n, tris: f.tris.clone(), area: f.area })).collect());
+    crate::replay::ROUNDS.with(|p| *p.borrow_mut() = orig.faces.iter().filter_map(|f| match f.surf { brep::Surf::Cyl { o, a, r } if !f.tris.is_empty() => Some((o, a, r, f.tris.clone())), _ => None }).collect());
+    crate::replay::WORK.with(|w| *w.borrow_mut() = Some(work.to_path_buf()));
+    SC_CLI.with(|c| *c.borrow_mut() = Some(o.sc_cli.clone()));
+    crate::text::MEASURE.with(|m| m.set(Some(measure_text)));
     // (a body nothing could measure gets its box from its faces' boxes)
     let boxed;
     let orig_m = if orig_m.bbox.iter().any(|v| !v.is_finite()) {
@@ -644,6 +653,11 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
         let mut bb = [f64::INFINITY, f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
         for f in &orig.faces {
             let mut fb = f.bbox;
+            // (a spline face's own box is its control points', which can stand well off the
+            // face: a modelled thread's reaches past the part's end; its mesh points lie on it)
+            if matches!(f.surf, brep::Surf::Other(_)) {
+                fb = [f64::NAN; 6];
+            }
             if fb.iter().any(|v| !v.is_finite()) {
                 let pts = samples.as_ref().and_then(|s| s[&f.id]["points"].as_array().cloned()).unwrap_or_default();
                 // (and failing those, its corners and its mesh)
@@ -686,11 +700,12 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
         match read_json(&cadir).ok_or_else(|| "no timeline".to_string()).and_then(|d| crate::replay::script(&d, body)) {
             Ok(cmds) => {
                 let script = json!({"commands": cmds});
+                let _ = std::fs::write(work.join("replay.json"), serde_json::to_vec_pretty(&script).unwrap_or_default());
                 let plan = replay_allowance(&orig);
                 match build_check(o, work, &orig, orig_m, &plan, &script) {
                     Ok(()) => {
                         eprintln!("  {body}: Fusion's timeline replayed ({} steps)", cmds.len());
-                        return Ok((cmds, 0, 0, 0));
+                        return Ok((model_threads(o, work, cmds, orig_m.volume), 0, 0, 0));
                     }
                     Err(e) => {
                         if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
@@ -741,7 +756,15 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
     Err(first_plan_err.unwrap_or_else(|| "no plan".into()))
 }
 
+/// How much the rebuild's letters must overlap the original's (SolidCraft's font is like
+/// Arial, not the same, and the place and height are read from the letters).
+const TEXT_OVERLAP: f64 = 0.7;
+/// The same, when the letters are as many and of the same area.
+const TEXT_ASIDE: f64 = 0.4;
+
 thread_local! {
+    /// The text the replay wrote: its boxes, whose faces the check leaves out, and its volume.
+    static TEXT_ALLOW: std::cell::RefCell<(Vec<[f64; 6]>, f64)> = const { std::cell::RefCell::new((Vec::new(), 0.0)) };
     /// Set when a body was kept as Fusion's first steps plus fixed imported pieces: the note.
     static PARTIAL_REPLAY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
     /// Set while each body of a Fusion design of several is rebuilt: the replay picks out its steps.
@@ -774,7 +797,7 @@ fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::M
         match build_check(o, work, orig, orig_m, &plan, &json!({"commands": cmds})) {
             Ok(()) => {
                 eprintln!("  {body}: Fusion's timeline replayed ({} steps)", cmds.len());
-                return Some(cmds);
+                return Some(model_threads(o, work, cmds, orig_m.volume));
             }
             Err(e) => {
                 if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
@@ -786,14 +809,114 @@ fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::M
     None
 }
 
+/// A replay that checked with its modelled threads made cosmetic, with them modelled again as
+/// Fusion had them (SolidCraft's groove at the middle of Fusion's class, its face sized to the
+/// thread as Fusion's is), unless cosmetic threads were asked for; as checked when SolidCraft
+/// can't cut them.
+fn model_threads(o: &Options, work: &Path, cmds: Vec<Value>, volume: f64) -> Vec<Value> {
+    let threads = crate::replay::THREADS.with(|t| t.borrow().clone());
+    if o.cosmetic_threads || threads.is_empty() {
+        return cmds;
+    }
+    let mut out = cmds.clone();
+    let mut n = 0;
+    for c in out.iter_mut().filter(|c| c["command"] == "solid.thread") {
+        let Some(th) = threads.iter().find(|t| !t.cosmetic && c["params"]["name"] == t.name.as_str()) else { continue };
+        c["params"]["modeled"] = json!(true);
+        if let Some(cl) = &th.class {
+            c["params"]["class"] = json!(cl);
+        }
+        n += 1;
+    }
+    if n == 0 {
+        return cmds;
+    }
+    let p = work.join("modelled.json");
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let _ = std::fs::write(&p, serde_json::to_vec_pretty(&json!({"commands": out})).unwrap_or_default());
+    let mj = work.join("modelled.measure.json");
+    let r = tools::run(&o.sc_cli, &["run", &s(&p), "--json-out", &s(&mj), "--quiet"], work, o.timeout);
+    // (with its grooves cut the part must hold what the original does: the check allowed for
+    // the plain faces)
+    let got = read_json(&mj).as_ref().and_then(measure_of).map(|(m, _)| m.volume);
+    let grooves: f64 = threads.iter().map(|t| std::f64::consts::PI * (t.major.max(t.r).powi(2) - t.minor.powi(2)).max(0.0) * (t.t1 - t.t0)).sum();
+    let off = got.filter(|_| !volume.is_nan()).map(|g| g - volume).filter(|d| d.abs() > (volume * 1e-3).max(0.02) + 0.1 * grooves);
+    if let (true, Some(d)) = (r.ok, off) {
+        eprintln!("  {n} thread(s) left cosmetic: cut by SolidCraft, the part is {d:.2} mm\u{b3} off the original");
+        return cmds;
+    }
+    if r.ok {
+        eprintln!("  {n} thread(s) modelled, as in Fusion");
+        out
+    } else {
+        eprintln!("  {n} thread(s) left cosmetic: SolidCraft couldn't cut them ({})", r.text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(160).collect::<String>());
+        cmds
+    }
+}
+
+thread_local! {
+    /// SolidCraft's command line, to measure a text in its font.
+    static SC_CLI: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A text written flat at [0, 0] by SolidCraft: how far its letters reach left, right, down
+/// and up.
+fn measure_text(l: &crate::text::Line, work: &Path, i: usize) -> Result<[f64; 4], String> {
+    let cli = SC_CLI.with(|c| c.borrow().clone()).ok_or("no SolidCraft to measure it")?;
+    let flat = l.flat();
+    let script = serde_json::json!({"commands": [
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "T"}},
+        {"command": "sketch.text", "params": flat.params()},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.extrude", "params": {"sketch": "T", "distance": 1.0, "operation": "new", "body_name": "T", "name": "T"}}
+    ]});
+    let p = work.join(format!("textfit{i}.json"));
+    let m = work.join(format!("textfit{i}.m.json"));
+    std::fs::write(&p, serde_json::to_vec(&script).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let r = crate::tools::run(&cli, &["run", &s(&p), "--json-out", &s(&m), "--quiet"], work, std::time::Duration::from_secs(120));
+    let font = l.font.as_deref().unwrap_or("its built-in font");
+    if !r.ok {
+        return Err(format!("SolidCraft can't write it in {font}"));
+    }
+    let v: serde_json::Value = std::fs::read(&m).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or("SolidCraft's measurement of it can't be read")?;
+    let mut r = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
+    for b in v["bodies"].as_array().into_iter().flatten() {
+        for (k, side, axis) in [(0, "min", 0), (1, "max", 0), (2, "min", 1), (3, "max", 1)] {
+            let x = b["bbox"][side][axis].as_f64().ok_or("SolidCraft's measurement of it has no box")?;
+            r[k] = if k % 2 == 0 { r[k].min(x) } else { r[k].max(x) };
+        }
+    }
+    if !(r.iter().all(|v| v.is_finite()) && r[3] > r[2] && r[1] > r[0]) {
+        return Err(format!("SolidCraft writes no letters for it in {font}"));
+    }
+    Ok(r)
+}
+
 /// The check's allowance for the modelled threads the replay made cosmetic: the original's faces
 /// round each thread (its helix, its crests) left out, the rebuild's plain cylinder at the
 /// thread's crests standing for them, and the grooves' material allowed for.
 fn replay_allowance(orig: &brep::Brep) -> recognise::Plan {
     let mut plan = recognise::empty_plan();
+    // (text written in SolidCraft's font: the original's letters, and the rebuild's, left out
+    // within the letters' box; their volume allowed for)
+    let texts = crate::replay::TEXTS.with(|t| t.borrow().clone());
+    let inside = |b: &[f64; 6], bb: &[f64; 6]| (0..3).all(|k| b[k] >= bb[k] - 1e-6 && b[k + 3] <= bb[k + 3] + 1e-6);
+    for t in &texts {
+        for (i, f) in orig.faces.iter().enumerate() {
+            if f.bbox.iter().all(|v| v.is_finite()) && inside(&f.bbox, &t.bbox) {
+                plan.thread_faces.push(i);
+            }
+        }
+    }
+    TEXT_ALLOW.with(|a| *a.borrow_mut() = (texts.iter().map(|t| t.bbox).collect(), texts.iter().map(|t| t.volume).sum()));
     for th in crate::replay::THREADS.with(|t| t.borrow().clone()) {
         let len = th.t1 - th.t0;
         plan.thread_volume += std::f64::consts::PI * (th.r * th.r - th.minor * th.minor) * len * 0.5;
+        // (Fusion's modelled thread sizes its face to the thread: a rod may stand out past the
+        // plain face, to its major diameter, a hole drawn wide close in to its minor one; the
+        // part is measured again with its thread cut)
+        plan.break_volume += std::f64::consts::PI * (th.major.max(th.r).powi(2) - th.minor.powi(2)).max(0.0) * len * 0.7;
         plan.thread_radii.push((th.ax, th.o, th.r));
         for (i, f) in orig.faces.iter().enumerate() {
             let c = f.centre();
@@ -803,6 +926,28 @@ fn replay_allowance(orig: &brep::Brep) -> recognise::Plan {
             let round = !matches!(f.surf, brep::Surf::Plane { .. });
             if round && rho < th.r * 1.6 + 1e-6 && t > th.t0 - 2.0 * th.r && t < th.t1 + 2.0 * th.r {
                 plan.thread_faces.push(i);
+                continue;
+            }
+            // (and the flat wall the groove stops at: across the axis, along the threaded face,
+            // wholly within the ring between the thread's root and its crests)
+            if let brep::Surf::Plane { n, .. } = f.surf {
+                let across = (n[0] * th.ax[0] + n[1] * th.ax[1] + n[2] * th.ax[2]).abs() > 0.999;
+                let pitch = (th.major.max(th.r) - th.minor).max(0.1) * 4.0;
+                // (anywhere along the threaded face: a thread shorter than its face stops part-way)
+                let near_end = t > th.t0 - pitch && t < th.t1 + pitch;
+                let in_ring = !f.verts.is_empty() && f.verts.iter().all(|p| {
+                    let v = [p[0] - th.o[0], p[1] - th.o[1], p[2] - th.o[2]];
+                    let t = v[0] * th.ax[0] + v[1] * th.ax[1] + v[2] * th.ax[2];
+                    let rho = ((v[0] - t * th.ax[0]).powi(2) + (v[1] - t * th.ax[1]).powi(2) + (v[2] - t * th.ax[2]).powi(2)).sqrt();
+                    rho > th.minor * 0.97 - 0.05 && rho < th.major.max(th.r) + 0.05
+                });
+                // (no bigger than that ring: an end face, a disc, has its edges on the rim too)
+                let outer = th.major.max(th.r);
+                let ring_area = std::f64::consts::PI * (outer * outer - (th.minor * 0.97).powi(2));
+                let small = f.area <= ring_area * 1.05;
+                if across && near_end && in_ring && small {
+                    plan.thread_faces.push(i);
+                }
             }
         }
     }
@@ -872,7 +1017,25 @@ fn build_check(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::Mea
     let (ncadir, ntsv) = face_table(o, &nstep, work).map_err(|_| "could not read the rebuild back".to_string())?;
     let nb = brep::load(&ncadir, &ntsv)?;
     let skip: Vec<usize> = plan.thread_faces.iter().chain(plan.ignored_faces.iter()).copied().collect();
-    verify::compare(orig, &skip, &plan.ignored_faces, orig_m, &nb, &nm, plan.thread_volume, &plan.thread_radii, plan.break_volume + recognise::g2_volume(orig, plan), plan.break_size).map_err(|e| format!("check failed: {e}"))
+    let (text_boxes, text_volume) = TEXT_ALLOW.with(|a| a.take());
+    verify::compare(orig, &skip, &plan.ignored_faces, orig_m, &nb, &nm, plan.thread_volume, &plan.thread_radii, plan.break_volume + recognise::g2_volume(orig, plan), plan.break_size, &text_boxes, text_volume).map_err(|e| format!("check failed: {e}"))?;
+    // (text: the rebuild's letters drawn over the original's must cover nearly the same)
+    if !text_boxes.is_empty() {
+        let flat = |b: &brep::Brep| -> Vec<crate::text::PFace> { b.faces.iter().filter_map(|f| f.plane_normal().map(|(po, n)| crate::text::PFace { o: po, n, tris: f.tris.clone(), area: f.area })).collect() };
+        let (of, nf) = (flat(orig), flat(&nb));
+        for t in crate::replay::TEXTS.with(|t| t.borrow().clone()) {
+            let ov = crate::text::overlap(&of, &nf, &t);
+            let words = t.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join(" / ");
+            if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                eprintln!("text \"{words}\": the letters overlap {:.0} %", ov * 100.0);
+            }
+            // (or the same letters, some a little aside)
+            if ov < TEXT_OVERLAP && !(ov >= TEXT_ASIDE && crate::text::same_letters(&of, &nf, &t)) {
+                return Err(format!("check failed: the text written as \"{words}\" covers {:.0} % of the original's letters", ov * 100.0));
+            }
+        }
+    }
+    Ok(())
 }
 
 pub struct Native {
@@ -985,7 +1148,7 @@ fn halves(o: &Options, work: &Path, isc: &Path, bodies: &[(String, verify::Measu
             continue;
         };
         let ov = other.1.volume;
-        let mv = mb["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+        let mv = mb["volume_mm3"].as_f64().filter(|v| v.abs() > 1e-9).unwrap_or(f64::NAN);
         let vol_ok = ov.is_nan() || (mv - ov).abs() <= 1e-3 * ov.abs().max(1.0);
         let bb = |k: &str| mb["bbox"][k].as_array().map(|a| a.iter().filter_map(|x| x.as_f64()).collect::<Vec<_>>()).unwrap_or_default();
         let (lo, hi) = (bb("min"), bb("max"));
@@ -1210,12 +1373,18 @@ fn part_name(step: &Path) -> Option<String> {
     let bytes = std::fs::read(step).ok()?;
     let text: String = bytes.iter().map(|&b| b as char).collect(); // latin-1
     let mut names: Vec<String> = Vec::new();
+    let mut products = 0;
     for line in text.lines() {
         let Some(rest) = line.split_once("= PRODUCT('").map(|(_, r)| r) else { continue };
         let Some((n, _)) = rest.split_once("',") else { continue };
+        products += 1;
         if !n.starts_with("f3d:") && !names.iter().any(|x| x == n) {
             names.push(n.to_string());
         }
+    }
+    // (a design whose only product is cadmpeg's own root: SolidCraft names its body as below)
+    if names.is_empty() && products == 1 {
+        return Some("cadmpeg_model".into());
     }
     (names.len() == 1 && !names[0].is_empty()).then(|| names.remove(0))
 }
@@ -1605,7 +1774,7 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
     let ij = work.join("import.measure.json");
     // (a part that rebuilds but that cadmpeg can't measure waits a minute at most for the
     // import's measurement; then it is checked by its faces and size alone)
-    let it = if unmeasured { t.min(std::time::Duration::from_secs(60)) } else { t };
+    let it = if unmeasured { t.min(std::time::Duration::from_secs(180)) } else { t };
     let r = tools::run(&o.sc_cli, &["run", "--in", &s(&step), "--save", &s(&isc), "--json-out", &s(&ij), "--quiet"], &work, it);
     let faces_only = if unmeasured && !opened(&r, &isc, &ij) {
         log("  SolidCraft's import failed: rebuilt and checked by its faces and size".into());
@@ -1641,7 +1810,7 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
     // can't read, has no volume: one body's comes from cadmpeg, the rebuild checked against it)
     if let Some(mut v) = read_json(&ij) {
         let m = if v.get("total").is_some() { &mut v } else { &mut v["measure"] };
-        let open = m["bodies"].as_array().is_some_and(|bs| bs.len() == 1 && bs[0]["volume_mm3"].is_null());
+        let open = m["bodies"].as_array().is_some_and(|bs| bs.len() == 1 && bs[0]["volume_mm3"].as_f64().is_none_or(|v| v.abs() <= 1e-9));
         if open {
             if let Some((vol, bb)) = cad::body_volume(&step, t) {
                 m["bodies"][0]["volume_mm3"] = json!(vol);

@@ -38,6 +38,8 @@ struct Design<'a> {
     order: Vec<&'a str>,
     sketches: HashMap<&'a str, Plane>,
     entities: HashMap<&'a str, &'a Value>,
+    /// Fusion's own text records, by the id a text entity's `native_ref` gives.
+    texts: HashMap<&'a str, &'a Value>,
     params: HashMap<&'a str, f64>,
     /// The finished model's geometry (`geometry`), for points on the faces a step picks.
     geom: &'a Value,
@@ -86,7 +88,8 @@ fn read(d: &Value) -> Result<Design<'_>, String> {
     }
     let body_of = body_map(&d["geometry"]);
     let boxes = body_boxes(&d["geometry"], &body_of);
-    Ok(Design { feats, order, sketches, entities, params, geom: &d["geometry"], body_of, boxes })
+    let texts = d["native"]["f3d"]["sketch_texts"].as_array().into_iter().flatten().filter_map(|t| Some((t["id"].as_str()?, t))).collect();
+    Ok(Design { feats, order, sketches, entities, texts, params, geom: &d["geometry"], body_of, boxes })
 }
 
 /// Each finished body's box, from the ends of its edges.
@@ -300,14 +303,201 @@ fn amount(d: &Design, a: &Value) -> Option<f64> {
     }
 }
 
+/// Whether the script's body was started from more than one region at once: spokes, say, that a
+/// later rim joins. SolidCraft 0.69 makes such an extrude a body for each piece, named alike
+/// but for a number; a step naming no target takes in every one it meets.
+fn started_in_pieces(c: &[Value]) -> bool {
+    c.iter().any(|x| x["params"]["operation"] == "new" && x["params"]["profiles"].as_array().is_some_and(|a| a.len() > 1))
+}
+
+/// The radius of the finished part's plain cylinder on the axis (o, ax) between t0 and t1, when
+/// that is all there is there: one cylinder between the thread's minor and major radii that goes
+/// right round over most of the length. A cut thread leaves only strips of one.
+fn plain_radius(o: V3, ax: V3, t0: f64, t1: f64, minor: f64, major: f64) -> Option<f64> {
+    let dot = |p: V3, q: V3| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let mut area: Vec<(f64, f64)> = Vec::new();
+    for (co, ca, r, tris) in ROUNDS.with(|x| x.borrow().clone()) {
+        let v = [co[0] - o[0], co[1] - o[1], co[2] - o[2]];
+        let h = dot(v, ax);
+        if dot(ca, ax).abs() < 1.0 - 1e-6 || (dot(v, v) - h * h).max(0.0).sqrt() > 1e-3 || r < minor - 0.02 || r > major + 0.02 {
+            continue;
+        }
+        for t in &tris {
+            let mid = [0, 1, 2].map(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0 - o[k]);
+            if dot(mid, ax) < t0 - 1e-3 || dot(mid, ax) > t1 + 1e-3 {
+                continue;
+            }
+            let (a, b) = ([0, 1, 2].map(|k| t[1][k] - t[0][k]), [0, 1, 2].map(|k| t[2][k] - t[0][k]));
+            let s = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+            let s = dot(s, s).sqrt() / 2.0;
+            match area.iter_mut().find(|q| (q.0 - r).abs() < 1e-4) {
+                Some(q) => q.1 += s,
+                None => area.push((r, s)),
+            }
+        }
+    }
+    match area.as_slice() {
+        [(r, s)] if *s > 0.8 * std::f64::consts::TAU * r * (t1 - t0) => Some(*r),
+        _ => None,
+    }
+}
+
+/// The circles drawn so far of radius `r` round the axis (o, ax), made radius `to`. False when
+/// there is none.
+fn resize_circle(c: &mut [Value], o: V3, ax: V3, r: f64, to: f64) -> bool {
+    let dot = |p: V3, q: V3| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let arr = |v: &Value| Some([v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?]);
+    let mut plane: Option<(V3, V3, V3)> = None;
+    let mut done = false;
+    for x in c.iter_mut() {
+        if x["command"] == "sketch.create" {
+            let p = &x["params"]["plane"];
+            plane = arr(&p["origin"]).zip(arr(&p["x_dir"])).zip(arr(&p["y_dir"])).map(|((o, x), y)| (o, x, y));
+        } else if x["command"] == "sketch.circle.center" {
+            let p = &x["params"];
+            let (Some((po, px, py)), Some(cr), Some(u), Some(v)) = (plane, p["radius"].as_f64(), p["center"][0].as_f64(), p["center"][1].as_f64()) else { continue };
+            let at = [0, 1, 2].map(|k| po[k] + px[k] * u + py[k] * v - o[k]);
+            let h = dot(at, ax);
+            if (cr - r).abs() < 1e-4 && dot(px, ax).abs() < 1e-6 && dot(py, ax).abs() < 1e-6 && (dot(at, at) - h * h).max(0.0).sqrt() < 1e-3 {
+                x["params"]["radius"] = json!(r6(to));
+                done = true;
+            }
+        }
+    }
+    done
+}
+
+/// As `resize_circle`, for a face turned from a sketch through the axis: its line at radius `r`,
+/// its middle between the face's ends, moved to `to`; each of its ends slides along the line it
+/// meets there (a tapered shoulder meets the wider face sooner). False, and nothing moved, where
+/// there is no such line or it doesn't meet another line at both ends.
+fn resize_turned(c: &mut [Value], o: V3, ax: V3, (t0, t1): (f64, f64), r: f64, to: f64) -> bool {
+    let dot = |p: V3, q: V3| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let arr = |v: &Value| Some([v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?]);
+    let near = |a: P2, b: P2| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-5;
+    // each sketch the axis lies in: its plane, and where its lines' points are in the script
+    let mut sketches: Vec<((V3, V3, V3), Vec<(usize, usize, P2, P2)>)> = Vec::new();
+    let mut open = false;
+    for (i, x) in c.iter().enumerate() {
+        let p = &x["params"];
+        if x["command"] == "sketch.create" {
+            let q = &p["plane"];
+            let plane = arr(&q["origin"]).zip(arr(&q["x_dir"])).zip(arr(&q["y_dir"])).map(|((o, x), y)| (o, x, y)).filter(|(po, px, py)| {
+                let n = [px[1] * py[2] - px[2] * py[1], px[2] * py[0] - px[0] * py[2], px[0] * py[1] - px[1] * py[0]];
+                dot(n, ax).abs() < 1e-6 && dot([0, 1, 2].map(|k| o[k] - po[k]), n).abs() < 1e-3
+            });
+            open = plane.is_some();
+            sketches.extend(plane.map(|q| (q, Vec::new())));
+        } else if open && x["command"] == "sketch.line" {
+            let pts: Vec<P2> = p["points"].as_array().into_iter().flatten().filter_map(|q| Some([q[0].as_f64()?, q[1].as_f64()?])).collect();
+            if let Some(s) = sketches.last_mut() {
+                s.1.extend(pts.windows(2).enumerate().map(|(k, w)| (i, k, w[0], w[1])));
+            }
+        }
+    }
+    let mut moves: Vec<(usize, usize, P2)> = Vec::new();
+    for ((po, px, py), lines) in &sketches {
+        let place = |q: P2| -> (f64, f64) {
+            let at = [0, 1, 2].map(|k| po[k] + px[k] * q[0] + py[k] * q[1] - o[k]);
+            let h = dot(at, ax);
+            (h, (dot(at, at) - h * h).max(0.0).sqrt())
+        };
+        for &(i, k, a, b) in lines {
+            let ((ha, ra), (hb, rb)) = (place(a), place(b));
+            let mid = (ha + hb) / 2.0;
+            if (ra - r).abs() > 1e-4 || (rb - r).abs() > 1e-4 || mid < t0 || mid > t1 {
+                continue;
+            }
+            for end in [a, b] {
+                // the line met there, and the point on it (or on past it) at the new radius
+                let Some(far) = lines.iter().filter(|l| (l.0, l.1) != (i, k)).find_map(|l| if near(l.2, end) { Some(l.3) } else if near(l.3, end) { Some(l.2) } else { None }) else { return false };
+                let rf = place(far).1;
+                if (rf - r).abs() < 1e-6 {
+                    return false;
+                }
+                let g = (to - r) / (rf - r);
+                let new = [r6(end[0] + (far[0] - end[0]) * g), r6(end[1] + (far[1] - end[1]) * g)];
+                for l in lines.iter() {
+                    if near(l.2, end) {
+                        moves.push((l.0, l.1, new));
+                    }
+                    if near(l.3, end) {
+                        moves.push((l.0, l.1 + 1, new));
+                    }
+                }
+            }
+        }
+    }
+    for (i, k, m) in &moves {
+        c[*i]["params"]["points"][*k] = json!(m);
+    }
+    !moves.is_empty()
+}
+
+/// The square edges the finished part's rounds of radius `r` were made on, each by its middle,
+/// but those `known` already: a quarter round's one edge, or a half round's two (a lug's top
+/// rounded right over).
+fn rounded_edges(r: f64, known: &[V3]) -> Vec<V3> {
+    let mut out: Vec<V3> = Vec::new();
+    for (o, a, _, tris) in ROUNDS.with(|x| x.borrow().clone()).iter().filter(|c| (c.2 - r).abs() < 1e-3) {
+        let cross = |p: V3, q: V3| [p[1] * q[2] - p[2] * q[1], p[2] * q[0] - p[0] * q[2], p[0] * q[1] - p[1] * q[0]];
+        let dot = |p: V3, q: V3| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+        let off = |p: &V3| [p[0] - o[0], p[1] - o[1], p[2] - o[2]];
+        let pts: Vec<V3> = tris.iter().flatten().map(off).collect();
+        // the face's middle direction, and how far it turns either side of it
+        let mut m = [0.0; 3];
+        for t in tris {
+            let c = [0, 1, 2].map(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0 - o[k]);
+            let h = dot(c, *a);
+            let s = cross([0, 1, 2].map(|k| t[1][k] - t[0][k]), [0, 1, 2].map(|k| t[2][k] - t[0][k]));
+            let w = dot(s, s).sqrt();
+            for k in 0..3 {
+                m[k] += (c[k] - h * a[k]) * w;
+            }
+        }
+        let len = dot(m, m).sqrt();
+        if len < 1e-9 {
+            continue;
+        }
+        let m = m.map(|v| v / len);
+        let side = cross(*a, m);
+        let turn = pts.iter().map(|p| dot(*p, side).atan2(dot(*p, m)).abs()).fold(0.0, f64::max).to_degrees();
+        let (t0, t1) = pts.iter().map(|p| dot(*p, *a)).fold((f64::INFINITY, f64::NEG_INFINITY), |b, t| (b.0.min(t), b.1.max(t)));
+        let at: &[f64] = if (turn - 45.0).abs() < 1.0 { &[0.0] } else if (turn - 90.0).abs() < 1.0 { &[-45.0, 45.0] } else { continue };
+        for g in at {
+            let (s, c) = g.to_radians().sin_cos();
+            let q = r * std::f64::consts::SQRT_2;
+            let p = [0, 1, 2].map(|k| o[k] + a[k] * (t0 + t1) / 2.0 + (m[k] * c + side[k] * s) * q);
+            // (one of the edges known: on this line, within the face's length)
+            let have = known.iter().chain(out.iter()).any(|w| {
+                let v = [w[0] - p[0], w[1] - p[1], w[2] - p[2]];
+                let h = dot(v, *a);
+                h.abs() <= (t1 - t0) / 2.0 + 0.01 && (dot(v, v) - h * h).max(0.0).sqrt() < 0.01
+            });
+            if !have {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// A sketch entity's curve ({kind, value}): its own where it is drawn, or, where it is made
+/// from something else (a face's edge projected into the sketch), as Fusion last solved it.
+/// Null for a text and the like.
+fn curve_of(e: &Value) -> &Value {
+    let def = &e["definition"];
+    if def["kind"] == "free" { &def["value"] } else { &def["value"]["solved"] }
+}
+
 /// One sketch curve as a SolidCraft sketch command, or why it can't be one.
 fn curve_cmd(e: &Value) -> Result<Value, String> {
-    let def = &e["definition"];
-    if def["kind"] != "free" {
-        return Err(format!("a sketch curve cadmpeg gives as {}", def["kind"]));
+    let def = curve_of(e);
+    if def.is_null() {
+        return Err(format!("a sketch curve cadmpeg gives as {}", e["definition"]["kind"]));
     }
-    let v = &def["value"]["value"];
-    match def["value"]["kind"].as_str().unwrap_or("") {
+    let v = &def["value"];
+    match def["kind"].as_str().unwrap_or("") {
         "line" => {
             let (a, b) = (uv(&v["start"]).ok_or("a line without ends")?, uv(&v["end"]).ok_or("a line without ends")?);
             Ok(json!({"command": "sketch.line", "params": {"points": [[r6(a[0]), r6(a[1])], [r6(b[0]), r6(b[1])]]}}))
@@ -375,6 +565,7 @@ pub fn script(cadir: &Value, body: &str) -> Result<Vec<Value>, String> {
 /// timeline). Err when not even its start makes one solid.
 pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Option<String>), String> {
     THREADS.with(|th| th.borrow_mut().clear());
+    TEXTS.with(|t| t.borrow_mut().clear());
     let d = read(cadir)?;
     let mut c: Vec<Value> = Vec::new();
     let mut bodies = 0usize;
@@ -463,7 +654,12 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
             "extrude" => {
                 n += 1;
                 let v = &op["value"];
-                let (sk, curves, regions) = profile_curves(&d, v, &name)?;
+                // (Fusion text: SolidCraft's own text written)
+                let text_sk = text_profile(&d, v);
+                let (sk, curves, regions) = match &text_sk {
+                    Some((s, _)) => (*s, Vec::new(), None),
+                    None => profile_curves(&d, v, &name)?,
+                };
                 let pl = d.sketches.get(sk).ok_or(format!("{name}: its sketch's plane isn't known"))?;
                 // how far, which way
                 // (a start on a plane parallel to the sketch's: its offset along the sketch's normal)
@@ -567,10 +763,30 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 // its own sketch, its regions' curves only
                 let sname = format!("{name} profile");
                 // (regions picked by points draw every curve round them; by curves, the merged set)
-                let pts = region_points(&d, v);
+                let pts = if text_sk.is_some() { None } else { region_points(&d, v) };
                 let drawn: Vec<String> = DRAWN.with(|x| x.borrow().clone());
                 let dr: Vec<&str> = drawn.iter().map(|s| s.as_str()).collect();
                 let ids = sketch_cmds(&d, &mut c, sk, if pts.is_some() && !dr.is_empty() { &dr } else { &curves }, &sname, &name)?;
+                if text_sk.is_some() {
+                    // (the letters' tops or floors lie at the extrude's far end)
+                    // (on the extrude's own side only: another text may lie on the other)
+                    let hs: Vec<f64> = match dir {
+                        "symmetric" => vec![dist / 2.0, -dist / 2.0],
+                        "negative" => vec![start_offset - dist],
+                        _ => vec![start_offset + dist],
+                    };
+                    let faces = PLANAR.with(|p| p.borrow().clone());
+                    let work = WORK.with(|w| w.borrow().clone()).ok_or(format!("{name}: text, and nowhere to read it"))?;
+                    let specs = text_specs(text_sk.as_ref().map_or(&[][..], |t| &t.1)).map_err(|e| format!("{name}: text: {e}"))?;
+                    let first = TEXTS.with(|t| t.borrow().iter().map(|r| r.lines.len()).sum());
+                    let read = crate::text::place(&specs, &faces, pl.o, pl.x, pl.y, &hs, &work, first).map_err(|e| if e == crate::text::WAITING { e } else { format!("{name}: text: {e}") })?;
+                    let fin = c.pop();
+                    for l in &read.lines {
+                        c.push(json!({"command": "sketch.text", "params": l.params()}));
+                    }
+                    c.extend(fin);
+                    TEXTS.with(|t| t.borrow_mut().push(read));
+                }
                 let mut p = json!({"sketch": sname, "distance": r6(dist), "direction": dir, "operation": operation, "name": name});
                 // (each Fusion region by a point inside it; else by its curves)
                 if let Some(pts) = pts {
@@ -591,7 +807,9 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 if operation == "new" {
                     p["body_name"] = json!(new_name);
                 }
-                if let Some(t) = targets {
+                // (a body started from several regions may be in pieces until this step meets
+                // them: named by its one name it would take in the first alone)
+                if let Some(t) = targets.filter(|_| merge || bodies != 1 || !started_in_pieces(&c)) {
                     p["targets"] = t;
                 }
                 // (a draft: Fusion's taper angle, its walls leaning from the start plane)
@@ -680,7 +898,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 }
                 if operation == "new" {
                     p["body_name"] = json!(body);
-                } else {
+                } else if !started_in_pieces(&c) {
                     p["targets"] = json!([body]);
                 }
                 c.push(json!({"command": "solid.revolve", "params": p}));
@@ -715,11 +933,20 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     let fid = pk["resolved"][0]["value"].as_str().unwrap_or("");
                     let (t0, t1) = face_span(&d, fid, o, ax).or_else(|| coaxial_span(&d, o, ax, r)).ok_or(format!("{name}: its face's ends aren't known"))?;
                     let t = (t0 + t1) / 2.0;
+                    let mi = minor.unwrap_or(r * 0.8).min(r);
+                    let major = sp["major_diameter"]["value"].as_f64().map(|d| d / 2.0).unwrap_or(r).max(r);
+                    // (Fusion's file may call a cosmetic thread modelled: the finished face tells.
+                    // Fusion sizes a cosmetic thread's face to the thread, so it is drawn at that)
+                    let plain = plain_radius(o, ax, t0, t1, mi, major);
+                    let sized = plain.filter(|q| (q - r).abs() < 1e-4 || resize_circle(&mut c, o, ax, r, *q) || resize_turned(&mut c, o, ax, (t0, t1), r, *q));
+                    let modeled = modeled && sized.is_none();
+                    let r = sized.unwrap_or(r);
                     let pt = [o[0] + ax[0] * t + rf[0] * r, o[1] + ax[1] * t + rf[1] * r, o[2] + ax[2] * t + rf[2] * r];
                     let mut p = json!({"face": [r6(pt[0]), r6(pt[1]), r6(pt[2])], "designation": designation, "modeled": false, "name": name});
                     if modeled {
-                        let mi = minor.unwrap_or(r * 0.8).min(r);
-                        THREADS.with(|th| th.borrow_mut().push(ThreadAllowance { o, ax, r, minor: mi, t0, t1 }));
+                        let cosmetic = plain.is_some();
+                        let class = sp["standard"]["class"].as_str().filter(|c| !c.trim().is_empty()).map(|c| c.trim().to_string());
+                        THREADS.with(|th| th.borrow_mut().push(ThreadAllowance { o, ax, r, minor: mi, major, name: name.to_string(), class, cosmetic, t0, t1 }));
                     }
                     if let Some(l) = length {
                         p["length"] = json!(r6(l.abs()));
@@ -792,6 +1019,16 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     if bare && !resolved.is_empty() {
                         for w in &resolved {
                             edges.push(json!([r6(w[0]), r6(w[1]), r6(w[2])]));
+                        }
+                        // (more picked than cadmpeg could place: the rest from the rounds of
+                        // this radius on the finished part, when exactly that many are left)
+                        let picked: usize = terms.iter().map(|t| t["seeds"].as_array().map_or(0, |s| s.len())).sum();
+                        let r = if fillet && set["section"]["size"]["kind"] == "radius" { amount(&d, &set["section"]["size"]["value"]) } else { None };
+                        if let (true, Some(r)) = (picked > resolved.len(), r) {
+                            let rest = rounded_edges(r.abs(), &resolved);
+                            if rest.len() == picked - resolved.len() {
+                                edges.extend(rest.iter().map(|w| json!([r6(w[0]), r6(w[1]), r6(w[2])])));
+                            }
                         }
                     }
                     for t in terms.iter().filter(|_| !(bare && !resolved.is_empty())) {
@@ -1052,8 +1289,118 @@ pub struct ThreadAllowance {
     pub ax: V3,
     pub r: f64,
     pub minor: f64,
+    /// Fusion's own crest radius: a modelled thread sizes its face to the thread's major diameter.
+    pub major: f64,
+    /// The thread step's name and Fusion's tolerance class (2A, 6g), to make it modelled again.
+    pub name: String,
+    pub class: Option<String>,
+    /// Cosmetic in Fusion after all (its finished face is plain), though its file says modelled.
+    pub cosmetic: bool,
     pub t0: f64,
     pub t1: f64,
+}
+
+thread_local! {
+    /// The original part's flat faces, for reading the text a step extrudes (set by the converter).
+    pub static PLANAR: std::cell::RefCell<Vec<crate::text::PFace>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// The original part's cylinders (origin, axis, radius, triangles), for the edges a round
+    /// was made on.
+    #[allow(clippy::type_complexity)]
+    pub static ROUNDS: std::cell::RefCell<Vec<(V3, V3, f64, Vec<[V3; 3]>)>> = const { std::cell::RefCell::new(Vec::new()) };
+    /// Where a text is measured.
+    pub static WORK: std::cell::RefCell<Option<std::path::PathBuf>> = const { std::cell::RefCell::new(None) };
+    /// The text the last script wrote: for the check's allowance.
+    pub static TEXTS: std::cell::RefCell<Vec<crate::text::Read>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A profile that is Fusion text alone: its sketch and the texts' records.
+fn text_profile<'a>(d: &Design<'a>, v: &'a Value) -> Option<(&'a str, Vec<&'a Value>)> {
+    let picks = v["profile"]["picks"]["value"].as_array()?;
+    let mut sk: Option<&str> = None;
+    let mut out: Vec<&Value> = Vec::new();
+    for pk in picks {
+        let (s, found): (&str, Vec<&Value>) = match pk["target"]["kind"].as_str()? {
+            "sketch_entity" => {
+                let e = d.entities.get(pk["target"]["value"].as_str()?)?;
+                let form = &e["definition"]["value"]["form"];
+                if e["definition"]["kind"] != "defined" || (form["kind"] != "text" && form["value"] != "f3d:text") {
+                    return None;
+                }
+                (e["sketch"].as_str()?, vec![*d.texts.get(e["native_ref"].as_str()?)?])
+            }
+            // (a region bounded by nothing drawn in the sketch, only by edges projected into
+            // it, in a sketch with text: the letters' own outlines, which cadmpeg can't name)
+            "sketch_region" => {
+                let r = &pk["target"]["value"];
+                let drawn = r["region"]["outer"].as_array()?.iter().any(|c| c["entity"].as_str().and_then(|c| d.entities.get(c)).is_none_or(|e| e["definition"]["kind"] == "free"));
+                if drawn {
+                    return None;
+                }
+                let s = r["sketch"].as_str()?;
+                (s, sketch_texts(d, s))
+            }
+            _ => return None,
+        };
+        if found.is_empty() || sk.is_some_and(|k| k != s) {
+            return None;
+        }
+        sk = Some(s);
+        for t in found {
+            if !out.iter().any(|o| o["id"] == t["id"]) {
+                out.push(t);
+            }
+        }
+    }
+    Some((sk?, out))
+}
+
+/// The text records a sketch owns ("...sketch#f3d%3A<stream>@<record>").
+fn sketch_texts<'a>(d: &Design<'a>, sketch: &str) -> Vec<&'a Value> {
+    let Some((stream, rec)) = sketch.rsplit_once('@') else { return Vec::new() };
+    let mut out: Vec<&Value> = d
+        .texts
+        .iter()
+        .filter(|(id, t)| t["owner_reference"].as_u64().is_some_and(|o| rec == o.to_string()) && id.strip_prefix("f3d:").and_then(|i| i.split_once(":sketch-text")).is_some_and(|(p, _)| stream.ends_with(p)))
+        .map(|(_, t)| *t)
+        .collect();
+    out.sort_by_key(|t| t["byte_offset"].as_u64());
+    out
+}
+
+/// The texts a profile picks, as Fusion states them.
+fn text_specs(texts: &[&Value]) -> Result<Vec<crate::text::Spec>, String> {
+    let mut out = Vec::new();
+    // (Fusion's own records: cadmpeg's neutral text leaves out one whose words are a parameter)
+    for t in texts {
+        let anchor = uv(&t["anchor"]).ok_or("it runs along a curve")?;
+        let text = t["text"].as_str().filter(|s| !s.trim().is_empty()).ok_or("a text without words")?.replace("\r\n", "\n");
+        let height = t["height"].as_f64().filter(|h| *h > 0.0);
+        let angle = t["rotation"].as_f64().unwrap_or(0.0);
+        // (about where its letters lie, to tell the texts of one step apart: from the anchor
+        // along the baseline, and down from it, or up, by its alignment)
+        let h = height.unwrap_or(1.0);
+        let wide = 0.7 * h * text.lines().map(|l| l.chars().count()).max().unwrap_or(1) as f64;
+        let tall = 1.6 * h * text.lines().count() as f64;
+        let (s, c) = angle.sin_cos();
+        let down = if t["vertical_alignment"] == 2 { 1.0 } else { -1.0 };
+        let along = if t["horizontal_alignment"] == 2 { -1.0 } else { 1.0 };
+        let at = |a: f64, b: f64| [anchor[0] + a * c - b * s, anchor[1] + a * s + b * c];
+        out.push(crate::text::Spec {
+            text,
+            font: t["font_family"].as_str().map(str::to_string),
+            // (Fusion's weights: 400 and 500 its normal, 700 and 750 its bold)
+            bold: t["font_weight"].as_i64().unwrap_or(400) > 600,
+            height,
+            angle: angle.to_degrees(),
+            align: match t["horizontal_alignment"].as_i64() {
+                Some(3) => "center",
+                Some(2) => "right",
+                _ => "left",
+            },
+            frame: vec![anchor, at(along * wide, 0.0), at(0.0, down * tall), at(along * wide, down * tall)],
+        });
+    }
+    Ok(out)
 }
 
 thread_local! {
@@ -1117,7 +1464,7 @@ fn profile_curves<'a>(d: &Design<'a>, v: &'a Value, name: &str) -> Result<(&'a s
             if sketch.is_some_and(|s| s != sk) {
                 return Err(format!("{name}: profiles from two sketches"));
             }
-            let k = e["definition"]["value"]["kind"].as_str().unwrap_or("");
+            let k = curve_of(e)["kind"].as_str().unwrap_or("");
             if !["circle", "ellipse", "nurbs"].contains(&k) {
                 return Err(format!("{name}: a profile given as a {k}"));
             }
@@ -1134,7 +1481,7 @@ fn profile_curves<'a>(d: &Design<'a>, v: &'a Value, name: &str) -> Result<(&'a s
                 return Err(format!("{name}: profiles from two sketches"));
             }
             sketch = Some(sk);
-            let mut all: Vec<&str> = d.entities.iter().filter(|(_, e)| e["sketch"].as_str() == Some(sk) && e["definition"]["value"]["kind"] != "point").map(|(id, _)| *id).collect();
+            let mut all: Vec<&str> = d.entities.iter().filter(|(_, e)| e["sketch"].as_str() == Some(sk) && curve_of(e)["kind"] != "point").map(|(id, _)| *id).collect();
             all.sort();
             regions.push((all, Vec::new()));
             every = true;
@@ -1314,12 +1661,10 @@ type P2 = [f64; 2];
 
 /// A sketch curve as a polyline, and whether it closes on itself (None: a kind not sampled).
 fn polyline(e: &Value) -> Option<(Vec<P2>, bool)> {
-    if e["definition"]["kind"] != "free" {
-        return None;
-    }
-    let v = &e["definition"]["value"]["value"];
+    let def = curve_of(e);
+    let v = &def["value"];
     let tau = 2.0 * std::f64::consts::PI;
-    match e["definition"]["value"]["kind"].as_str()? {
+    match def["kind"].as_str()? {
         "line" => Some((vec![uv(&v["start"])?, uv(&v["end"])?], false)),
         "circle" => {
             let (c, r) = (uv(&v["center"])?, v["radius"].as_f64()?);
@@ -1452,10 +1797,10 @@ fn region_points(d: &Design, v: &Value) -> Option<Vec<P2>> {
     ids.sort();
     for id in ids {
         let e = d.entities[*id];
-        if e["sketch"].as_str() != Some(sk) || e["construction"] == true || e["definition"]["value"]["kind"] == "point" {
+        if e["sketch"].as_str() != Some(sk) || e["construction"] == true || curve_of(e)["kind"] == "point" {
             continue;
         }
-        let Some((p, closed)) = polyline(e) else { if std::env::var("F3D_REGION_DEBUG").is_ok() { eprintln!("region: no polyline for {}", e["definition"]["value"]["kind"]); } return None };
+        let Some((p, closed)) = polyline(e) else { if std::env::var("F3D_REGION_DEBUG").is_ok() { eprintln!("region: no polyline for {}", curve_of(e)["kind"]); } return None };
         curves.push((id, p, closed));
     }
     let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);

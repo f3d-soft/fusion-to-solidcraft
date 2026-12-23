@@ -1,7 +1,7 @@
 [package]
 name = "f3dconvert"
 description = "Batch conversion of Autodesk Fusion .f3d/.f3z and STEP files to SolidCraft .sc designs"
-version = "2.7.0"
+version = "2.8.0"
 edition = "2021"
 license = "Apache-2.0"
 
@@ -21,12 +21,12 @@ serde_json = "1"
 zip = { version = "2", default-features = false, features = ["deflate", "zstd"] }
 # cadmpeg, linked in: only its Fusion and STEP codecs. Pinned to one commit; move the
 # rev (and CADMPEG_REV in build.rs) deliberately to take a newer cadmpeg.
-cadmpeg-registry = { git = "https://github.com/cadmpeg/cadmpeg", rev = "d0e427b37af8f4ef1879f222bb6baca9fd31a31d", default-features = false, features = ["f3d", "step", "alibre", "sat"] }
-cadmpeg-core = { git = "https://github.com/cadmpeg/cadmpeg", rev = "d0e427b37af8f4ef1879f222bb6baca9fd31a31d" }
-cadmpeg-ir = { git = "https://github.com/cadmpeg/cadmpeg", rev = "d0e427b37af8f4ef1879f222bb6baca9fd31a31d" }
-cadmpeg-container = { git = "https://github.com/cadmpeg/cadmpeg", rev = "d0e427b37af8f4ef1879f222bb6baca9fd31a31d" }
-cadmpeg-measure = { git = "https://github.com/cadmpeg/cadmpeg", rev = "d0e427b37af8f4ef1879f222bb6baca9fd31a31d" }
-cadmpeg-tessellate = { git = "https://github.com/cadmpeg/cadmpeg", rev = "d0e427b37af8f4ef1879f222bb6baca9fd31a31d" }
+cadmpeg-registry = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c", default-features = false, features = ["f3d", "step", "alibre", "sat"] }
+cadmpeg-core = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c" }
+cadmpeg-ir = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c" }
+cadmpeg-container = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c" }
+cadmpeg-measure = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c" }
+cadmpeg-tessellate = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c" }
 
 [profile.release]
 strip = true

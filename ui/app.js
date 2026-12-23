@@ -428,7 +428,7 @@ document.addEventListener("keydown", (e) => {
 }, true);
 
 // ----- options ----------------------------------------------------------------------
-const CHECKS = { native: "native", preview: "preview", timeline: "timeline", "save-step": "save_step", overwrite: "overwrite", recurse: "recurse", "ignore-breaks": "ignore_breaks", parts: "parts" };
+const CHECKS = { native: "native", preview: "preview", timeline: "timeline", "save-step": "save_step", overwrite: "overwrite", recurse: "recurse", "ignore-breaks": "ignore_breaks", parts: "parts", "cosmetic-threads": "cosmetic_threads" };
 for (const [id, key] of Object.entries(CHECKS)) {
   $("#" + id).onchange = (e) => invoke("set_pref", { key, value: e.target.checked ? "1" : "0" }).catch(fail);
 }
@@ -461,7 +461,7 @@ $("#browse-out").onclick = async () => {
 // ----- converting -------------------------------------------------------------------
 function setBusy(b) {
   busy = b;
-  for (const id of ["#add-files", "#add-folders", "#recurse", "#native", "#ignore-breaks", "#parts", "#preview", "#timeline", "#save-step", "#overwrite"]) $(id).disabled = b;
+  for (const id of ["#add-files", "#add-folders", "#recurse", "#native", "#ignore-breaks", "#cosmetic-threads", "#parts", "#preview", "#timeline", "#save-step", "#overwrite"]) $(id).disabled = b;
   for (const r of document.querySelectorAll("input[name=out]")) r.disabled = b;
   $("#stop").disabled = !b;
   outState();
@@ -513,6 +513,7 @@ $("#convert").onclick = async () => {
         save_step: $("#save-step").checked,
         ignore_breaks: $("#ignore-breaks").checked,
         parts: $("#parts").checked,
+        cosmetic_threads: $("#cosmetic-threads").checked,
         overwrite: $("#overwrite").checked,
         out_folder: outFolder,
       },
@@ -583,6 +584,7 @@ $("#check-updates").onchange = (e) => invoke("set_pref", { key: "check_updates",
     $("#save-step").checked = s.save_step;
     $("#ignore-breaks").checked = s.ignore_breaks !== false;
     $("#parts").checked = s.parts === true;
+    $("#cosmetic-threads").checked = s.cosmetic_threads === true;
     $("#overwrite").checked = s.overwrite;
     $("#recurse").checked = s.recurse;
     $("#show-added").checked = s.show_added !== false;
