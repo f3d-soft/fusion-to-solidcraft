@@ -578,6 +578,8 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
     // them was started: the commands then, the solid steps, its step's name)
     let mut extra: Vec<String> = Vec::new();
     let mut extra_from: Option<(usize, usize, String)> = None;
+    // (every body made so far by name, in order, joined in or not: Fusion numbers them so)
+    let mut made: Vec<String> = Vec::new();
     // (after a split into pattern halves: the finished half kept)
     let mut kept_half: Option<String> = None;
     for id in &d.order {
@@ -587,7 +589,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
         }
         let op = &f["definition"]["operation"];
         let name = f["name"].as_str().unwrap_or("Feature").to_string();
-        let (before, b0, n0, e0) = (c.len(), bodies, n, extra.clone());
+        let (before, b0, n0, e0, m0) = (c.len(), bodies, n, extra.clone(), made.clone());
         // (after a split: a step on the other half is left out)
         if let Some(keep) = kept_half.as_deref() {
             if let Some(bs) = step_bodies(&d, &op["value"]) {
@@ -737,11 +739,13 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                         // (a join that takes in every body made so far: into the first, then the
                         // others joined to it)
                         let all = o2 == "join" && bodies > 1 && out["boolean"]["targets"]["picks"]["value"].as_array().is_some_and(|ps| ps.len() == bodies);
-                        if bodies != 1 && !all {
+                        // (a step on one body of several, while they are apart: that one)
+                        let on = if bodies > 1 && !all { live_body(&out["boolean"]["targets"], &made, &extra, body) } else { None };
+                        if bodies != 1 && !all && on.is_none() {
                             return Err(format!("{name}: a {o2} with {bodies} bodies to choose from"));
                         }
                         merge = all;
-                        (o2, Some(json!([body])))
+                        (o2, Some(json!([on.unwrap_or_else(|| body.to_string())])))
                     }
                     other => return Err(format!("{name}: an extrude that {other}s")),
                 };
@@ -758,6 +762,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                         }
                         extra.push(new_name.clone());
                     }
+                    made.push(new_name.clone());
                     bodies += 1;
                 }
                 // its own sketch, its regions' curves only
@@ -874,6 +879,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                     if bodies >= 1 {
                         return Err(format!("{name}: a second body"));
                     }
+                    made.push(body.to_string());
                     bodies += 1;
                 } else if bodies != 1 {
                     return Err(format!("{name}: a {operation} with {bodies} bodies to choose from"));
@@ -955,6 +961,59 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                         p["hand"] = json!("left");
                     }
                     c.push(json!({"command": "solid.thread", "params": p}));
+                }
+                n += 1;
+            }
+            // bodies made apart, put together: a join of all there are, or a cut that uses up the
+            // others (the first body goes on; which of a join's bodies does makes no difference).
+            // Bodies that touch only along an edge are one in Fusion, and so kept one here
+            "combine" => {
+                let v = &op["value"];
+                let k = v["op"]["kind"].as_str().unwrap_or("");
+                if !matches!(k, "join" | "cut") || v["tools_after"] != "consumed" || !v["new_component"].is_null() {
+                    return Err(format!("{name}: a combine the replay can't make yet"));
+                }
+                let target = live_body(&v["target"], &made, &extra, body).ok_or(format!("{name}: its target isn't known"))?;
+                let picks = v["tools"]["picks"]["value"].as_array().ok_or(format!("{name}: its tools aren't known"))?;
+                let mut all = vec![target.clone()];
+                for pk in picks {
+                    let t = body_named(pk, &made, &extra, body).filter(|t| !all.contains(t)).ok_or(format!("{name}: a tool that isn't known"))?;
+                    all.push(t);
+                }
+                if all.len() != bodies || all.len() < 2 || (k == "cut" && target != body) {
+                    return Err(format!("{name}: a {k} of {} bodies of {bodies}", all.len()));
+                }
+                n += 1;
+                let tools: Vec<&String> = all.iter().filter(|b| *b != body).collect();
+                c.push(json!({"command": "solid.combine", "params": {"target": body, "tools": tools, "operation": k, "touching": "one_body", "name": name}}));
+                extra.clear();
+                extra_from = None;
+                bodies = 1;
+            }
+            // faces moved along their normals, each picked by a point where it lay before the step
+            "offset" => {
+                let v = &op["value"];
+                if bodies != 1 {
+                    return Err(format!("{name}: an offset with {bodies} bodies"));
+                }
+                if v["result"]["kind"] != "move" {
+                    return Err(format!("{name}: an offset that makes a {}", v["result"]["kind"]));
+                }
+                let sets = v["sets"].as_array().filter(|s| !s.is_empty()).ok_or(format!("{name}: no faces"))?;
+                for set in sets {
+                    let dist = amount(&d, &set["distance"]).ok_or(format!("{name}: its distance isn't known"))?;
+                    let mut faces: Vec<Value> = Vec::new();
+                    for pk in set["faces"]["picks"]["value"].as_array().into_iter().flatten() {
+                        let fid = pk["resolved"][0]["value"].as_str().filter(|_| pk["resolved"][0]["kind"] == "face").ok_or(format!("{name}: a face that isn't known"))?;
+                        let (q, m) = finished_face_point(&d, fid).ok_or(format!("{name}: a face the finished part doesn't have"))?;
+                        // (the finished part has it where this step and any after it left it)
+                        let back = moved_from(&d, id, fid).ok_or(format!("{name}: a later offset of its face isn't known"))?;
+                        faces.push(json!([0, 1, 2].map(|k| r6(q[k] - m[k] * back))));
+                    }
+                    if faces.is_empty() {
+                        return Err(format!("{name}: no faces"));
+                    }
+                    c.push(json!({"command": "solid.offset_face", "params": {"faces": faces, "distance": r6(dist), "body": body, "name": name}}));
                 }
                 n += 1;
             }
@@ -1154,6 +1213,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
             bodies = b0;
             n = n0;
             extra = e0;
+            made = m0;
             stop = Some(e);
             break;
         }
@@ -1173,6 +1233,105 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
     }
     BODIES_MADE.with(|b| b.set(bodies));
     Ok((c, n, stop))
+}
+
+/// The body a pick names, among those made so far (`made`, in order) and still apart. Fusion's
+/// bodies are numbered in the order they were started; the check catches a design where not.
+fn body_named(pick: &Value, made: &[String], extra: &[String], first: &str) -> Option<String> {
+    let rs = pick["resolved"].as_array().filter(|r| r.len() == 1 && r[0]["kind"] == "body")?;
+    let k: usize = rs[0]["value"].as_str()?.rsplit_once('#')?.1.parse().ok()?;
+    made.get(k.checked_sub(1)?).filter(|b| *b == first || extra.contains(b)).cloned()
+}
+
+/// The one body a step's selection names (`body_named`).
+fn live_body(sel: &Value, made: &[String], extra: &[String], first: &str) -> Option<String> {
+    match sel["picks"]["value"].as_array()?.as_slice() {
+        [one] => body_named(one, made, extra, first),
+        _ => None,
+    }
+}
+
+/// How far the face `fid` is moved by the offset step `from` and every one after it. None when
+/// one of them moves it by a distance that isn't known.
+fn moved_from(d: &Design, from: &str, fid: &str) -> Option<f64> {
+    let mut sum = 0.0;
+    for id in d.order.iter().skip_while(|id| **id != from) {
+        let Some(f) = d.feats.get(id).filter(|f| f["suppressed"]["value"] != true) else { continue };
+        let op = &f["definition"]["operation"];
+        if op["kind"] != "offset" {
+            continue;
+        }
+        for set in op["value"]["sets"].as_array().into_iter().flatten() {
+            if set["faces"]["picks"]["value"].as_array().into_iter().flatten().any(|p| p["resolved"][0]["value"] == fid) {
+                sum += amount(d, &set["distance"])?;
+            }
+        }
+    }
+    Some(sum)
+}
+
+/// A point well inside a face of the finished part, and the way out of the material there. For
+/// flat faces and cylinders: the middle of the largest triangle of the original's face (`PLANAR`,
+/// `ROUNDS`) that has all this one's corners.
+fn finished_face_point(d: &Design, fid: &str) -> Option<(V3, V3)> {
+    let g = d.geom;
+    let by_id = |k: &str, id: &str| g[k].as_array().and_then(|a| a.iter().find(|x| x["id"] == id));
+    let dot = |p: V3, q: V3| p[0] * q[0] + p[1] * q[1] + p[2] * q[2];
+    let sub = |p: V3, q: V3| [p[0] - q[0], p[1] - q[1], p[2] - q[2]];
+    let face = by_id("faces", fid)?;
+    let mut corners: Vec<V3> = Vec::new();
+    for lid in face["loops"]["loops"].as_array()? {
+        for ce in by_id("loops", lid.as_str()?)?["boundary"]["coedges"].as_array().into_iter().flatten() {
+            let e = by_id("edges", by_id("coedges", ce.as_str()?)?["edge"].as_str()?)?;
+            for end in ["start", "end"] {
+                let Some(v) = e["ends"][end].as_str() else { continue };
+                corners.push(v3(&by_id("points", by_id("vertices", v)?["point"].as_str()?)?["position"])?);
+            }
+        }
+    }
+    if corners.is_empty() {
+        return None;
+    }
+    let has = |tris: &[[V3; 3]]| corners.iter().all(|c| tris.iter().flatten().any(|p| { let v = sub(*p, *c); dot(v, v) < 1e-4 }));
+    let middle = |tris: &[[V3; 3]]| -> Option<V3> {
+        let area = |t: &[V3; 3]| {
+            let (a, b) = (sub(t[1], t[0]), sub(t[2], t[0]));
+            let s = [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+            dot(s, s)
+        };
+        let t = tris.iter().max_by(|a, b| area(a).total_cmp(&area(b)))?;
+        Some([0, 1, 2].map(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0))
+    };
+    let out = if face["sense"] == "reversed" { -1.0 } else { 1.0 };
+    let s = &by_id("surfaces", face["surface"].as_str()?)?["geometry"]["value"];
+    let o = v3(&s["origin"])?;
+    match s["kind"].as_str()? {
+        "plane" => {
+            let m = v3(&s["normal"])?.map(|x| x * out);
+            let q = PLANAR.with(|p| p.borrow().iter().filter(|f| dot(f.n, m) > 1.0 - 1e-6 && dot(sub(f.o, o), m).abs() < 1e-3 && has(&f.tris)).find_map(|f| middle(&f.tris)))?;
+            Some((q, m))
+        }
+        "cylinder" => {
+            let (ax, r) = (v3(&s["axis"])?, s["radius"].as_f64()?);
+            let q = ROUNDS.with(|x| {
+                let on = |co: V3, ca: V3, cr: f64| {
+                    let v = sub(co, o);
+                    let h = dot(v, ax);
+                    (cr - r).abs() < 1e-3 && dot(ca, ax).abs() > 1.0 - 1e-6 && (dot(v, v) - h * h).max(0.0).sqrt() < 1e-3
+                };
+                x.borrow().iter().filter(|c| on(c.0, c.1, c.2) && has(&c.3)).find_map(|c| middle(&c.3))
+            })?;
+            let h = dot(sub(q, o), ax);
+            let v = [0, 1, 2].map(|k| q[k] - o[k] - ax[k] * h);
+            let l = dot(v, v).sqrt();
+            if l < 1e-9 {
+                return None;
+            }
+            let u = v.map(|x| x / l);
+            Some(([0, 1, 2].map(|k| o[k] + ax[k] * h + u[k] * r), u.map(|x| x * out)))
+        }
+        _ => None,
+    }
 }
 
 /// The plane of a mirror that ends the timeline, making a pattern half's other half as a second

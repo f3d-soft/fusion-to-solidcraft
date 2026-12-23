@@ -32,9 +32,9 @@ tapped and counterbored holes, pockets and slots.
   built it, step by step from its own timeline: its sketches on their planes, extrudes (one
   way or symmetric, drafted, or starting off the sketch plane; new body, cut, join or
   intersect, through all or two ways, picking each sketch region as Fusion did), revolves,
-  fillets and chamfers on the same edges, shells, mirrors, circular patterns, joins of two
-  bodies, threads and text. The result is checked like any rebuild; a design with a step the
-  replay can't make yet (lofts, offset faces and others), or whose replay doesn't check, is
+  fillets and chamfers on the same edges, shells, offset faces, mirrors, circular patterns,
+  bodies combined, threads and text. The result is checked like any rebuild; a design with a step the
+  replay can't make yet (lofts, sweeps, deleted faces and others), or whose replay doesn't check, is
   recognised from its shape as before. A part that would otherwise come in imported keeps Fusion's first
   steps as features: the rest of the shape is added as fixed pieces, or imported after them.
 - **Mirrored pairs come out as one half.** A Fusion part kept as a body and its mirror
@@ -52,6 +52,12 @@ tapped and counterbored holes, pockets and slots.
   surfaces in Alibre parts). A body missing faces has holes and may be the wrong size, so
   it is never rebuilt, and the result starts with **INCOMPLETE**; in a design of several
   bodies the others are still rebuilt.
+- **Says when a part's shape is in doubt.** A part that comes in through SolidCraft's own
+  import is measured by cadmpeg as well. Where the two volumes differ by more than 0.5 %, the
+  result starts with **CHECK THIS PART** and gives both: one of them misread a face, so compare
+  the part with the original in Fusion. (SolidCraft 0.69.1 and earlier can leave the ball end
+  off a handle; use 0.70.0 or later.) Parts of an assembly that SolidCraft opens as surfaces,
+  not solids, are named in the result.
 - **Understands threads.** Fusion's modelled threads are read as threads: a tapped hole is
   cut at its tap-drill size and named for the thread (`1/4-20 UNC tap drill`); a bolt's
   shank is made at the thread's major diameter. In a replayed design, a thread Fusion modelled
@@ -128,8 +134,8 @@ separate cadmpeg program is run), pinned to one commit (0.7.4+, `0bc96bf`):
 - The fastener maker and the drawing tools, which don't use cadmpeg at all.
 
 **What neither does yet.** Only part of Fusion's history is replayed (sketches, extrudes,
-revolves, fillets, chamfers, shells and mirrors, one-body designs); the rest is rebuilt from the finished
-shape. A newer cadmpeg that
+revolves, fillets, chamfers, shells, offset faces, mirrors, circular patterns, combines, threads
+and text); a design with any other step is rebuilt from the finished shape. A newer cadmpeg that
 reads more of Fusion's files can be taken by moving the pinned commit (see
 [cadmpeg](#cadmpeg) below).
 
@@ -267,10 +273,11 @@ What native mode doesn't do yet: cross-head recesses in a turned part, sockets w
 point runs into their corners, swept and lofted shapes, inside rounded edges of a block's
 pockets other than their upright corners, holes whose drill point breaks into a cavity, a threaded length with two
 diameters, free-form surfaces, pockets at an angle to the stock or with floors at several
-depths, threads as cut grooves, patterns (each hole is its own feature) and named
-parameters for the dimensions. Rebuilt bodies of an assembly sit at the design's top level, not in their
-components. The timeline replay covers one-body designs and sketches, extrudes, revolves,
-fillets, chamfers, shells and mirrors only.
+depths, and named parameters for the dimensions. A part recognised from its shape, rather than
+replayed, also has no threads cut as grooves and no patterns (each hole is its own feature). Rebuilt bodies of an assembly sit at the design's top level, not in their
+components. The timeline replay covers sketches, extrudes, revolves, fillets, chamfers,
+shells, offsets of flat and cylindrical faces, mirrors, circular patterns, combines that join
+every body or cut with all the others, threads and text only.
 
 ## Files
 
@@ -280,6 +287,8 @@ fillets, chamfers, shells and mirrors only.
   JSON, measuring faces (each on its own thread, with a time limit)
 - `src/brep.rs` - a solid's faces, from cadmpeg's CADIR JSON and face measurements
 - `src/recognise.rs` - native rebuild: stock, holes, threads, pockets -> a solidcraft-cli script
+- `src/replay.rs` - Fusion's timeline, replayed step by step -> a solidcraft-cli script
+- `src/text.rs` - Fusion's sketch text, placed on the original's letters
 - `src/verify.rs` - the comparison of rebuild and original
 - `src/tools.rs` - running solidcraft-cli (no console window, time limit)
 - `src/fasteners.rs`, `src/fastener_data.json` - the fastener maker and its tables (`tools/make_fastener_data.py`)
@@ -292,7 +301,7 @@ fillets, chamfers, shells and mirrors only.
 
 cadmpeg (github.com/cadmpeg/cadmpeg, Apache-2.0) is linked in as six of its crates
 (`cadmpeg-registry` with only its `f3d`, `step`, `alibre` and `sat` codecs, `-core`, `-ir`, `-container`,
-`-measure`), pinned in `Cargo.toml` to one commit (0.7.4+, `0bc96bf`); Cargo fetches them
+`-measure`, `-tessellate`), pinned in `Cargo.toml` to one commit (0.7.4+, `0bc96bf`); Cargo fetches them
 from GitHub on the first build. A newer cadmpeg reads more of Fusion's files; to take one,
 move the `rev` of all six in `Cargo.toml` and `CADMPEG_REV` in `build.rs` together, rebuild,
 and run the regression set. Until then nothing about cadmpeg changes.

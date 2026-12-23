@@ -53,8 +53,83 @@ pub fn load(path: &Path, depth: DecodeDemand) -> Result<Doc, String> {
             Some(bytes) => load_from(path, depth, Some(bytes)).map_err(|e2| format!("{e} (and without the stray preview: {e2})")),
             None => Err(e),
         },
+        // An assembly saved with a linked design named only by its version URN, where cadmpeg
+        // looks for the design's GUID first. Read a copy that has one there.
+        Err(e) if e.contains("version-context asset GUID") => match bare_urn_copy(path) {
+            Some(bytes) => load_from(path, depth, Some(bytes)).map_err(|e2| format!("{e} (and with the linked designs' names completed: {e2})")),
+            None => Err(e),
+        },
         r => r,
     }
+}
+
+/// The Fusion file's bytes with each linked design that its MetaStream names by URN alone given
+/// the "GUID_urn:..." form cadmpeg reads, at the same length, so that nothing after it moves: a
+/// GUID of zeros, then as much of the URN as fits. cadmpeg only steps over these names. None
+/// when the file has no such name.
+fn bare_urn_copy(path: &Path) -> Option<Vec<u8>> {
+    use std::io::{Read, Write};
+    let mut z = zip::ZipArchive::new(File::open(path).ok()?).ok()?;
+    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let stored = || zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let mut mended = 0;
+    for i in 0..z.len() {
+        let mut f = z.by_index(i).ok()?;
+        let name = f.name().to_string();
+        if f.is_dir() {
+            out.add_directory(name, zip::write::SimpleFileOptions::default()).ok()?;
+            continue;
+        }
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf).ok()?;
+        if name.ends_with("/MetaStream.dat") {
+            mended += complete_bare_urns(&mut buf);
+        }
+        out.start_file(name, stored()).ok()?;
+        out.write_all(&buf).ok()?;
+    }
+    (mended > 0).then_some(())?;
+    Some(out.finish().ok()?.into_inner())
+}
+
+/// Give each bare URN that stands where a linked design's GUID belongs a GUID of zeros; how many.
+/// A linked design is written: an 8-byte token, its GUID (here missing: the URN), a revision
+/// GUID, the revision's URN, another GUID. The strings are UTF-16 after a count of characters.
+fn complete_bare_urns(b: &mut [u8]) -> usize {
+    // (the string at `at`, and where it ends)
+    fn text(b: &[u8], at: usize) -> Option<(String, usize)> {
+        let n = u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize;
+        if !(1..=1100).contains(&n) {
+            return None;
+        }
+        let end = at + 4 + 2 * n;
+        let s = b.get(at + 4..end)?.chunks_exact(2).map(|c| (c[1] == 0 && c[0].is_ascii_graphic()).then_some(c[0] as char)).collect::<Option<String>>()?;
+        Some((s, end))
+    }
+    let guid = |s: &str| s.len() == 36 && s.bytes().enumerate().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == b'-' } else { c.is_ascii_hexdigit() });
+    let urn = |s: &str| s.len() > 4 && s[..4].eq_ignore_ascii_case("urn:");
+    let mut n = 0;
+    let mut at = 0;
+    while at + 4 < b.len() {
+        let hit = (|| {
+            let (name, a) = text(b, at).filter(|(s, _)| urn(s) && s.len() >= 42)?;
+            let (_, c) = text(b, a).filter(|(s, _)| guid(s))?;
+            let (_, e) = text(b, c).filter(|(s, _)| urn(s))?;
+            text(b, e).filter(|(s, _)| guid(s))?;
+            Some((name, a))
+        })();
+        let Some((name, end)) = hit else {
+            at += 1;
+            continue;
+        };
+        let full = format!("00000000-0000-0000-0000-000000000000_{name}");
+        for (k, c) in full.bytes().take(name.len()).enumerate() {
+            b[at + 4 + 2 * k] = c;
+        }
+        n += 1;
+        at = end;
+    }
+    n
 }
 
 /// The Fusion file's bytes without entries under "X[Active]/" where "X/" also exists, when every
@@ -194,6 +269,15 @@ impl Doc {
 /// their loops' winding agrees. None for several bodies or no reading.
 /// (and its box, min then max, when cadmpeg measures a tight one)
 pub fn body_volume(step: &Path, timeout: std::time::Duration) -> Option<(f64, Option<[f64; 6]>)> {
+    match body_volumes(step, timeout)?.as_slice() {
+        [one] => *one,
+        _ => None,
+    }
+}
+
+/// `body_volume` of each body of a file; None for one that has no agreed reading.
+#[allow(clippy::type_complexity)]
+pub fn body_volumes(step: &Path, timeout: std::time::Duration) -> Option<Vec<Option<(f64, Option<[f64; 6]>)>>> {
     let step = step.to_path_buf();
     guarded(timeout, move || {
         use cadmpeg_measure::{MeasureInput, MeasureOptions, Measurer, Selection, WorkProfile};
@@ -206,30 +290,31 @@ pub fn body_volume(step: &Path, timeout: std::time::Duration) -> Option<(f64, Op
         let _ = ctx.finish_session();
         let report = measured.map_err(|e| format!("{e:?}"))?;
         let v = serde_json::to_value(&report).map_err(|e| e.to_string())?;
-        let bodies = v["bodies"].as_array().cloned().unwrap_or_default();
-        if bodies.len() != 1 {
-            return Err("not one body".into());
-        }
-        let bb = &bodies[0]["bbox"];
-        let pt = |p: &serde_json::Value| Some([p["x"].as_f64()?, p["y"].as_f64()?, p["z"].as_f64()?]);
-        let bbox = (bb["status"] == "measured" && bb["kind"] == "tight")
-            .then(|| Some({
-                let (a, c) = (pt(&bb["min"])?, pt(&bb["max"])?);
-                [a[0], a[1], a[2], c[0], c[1], c[2]]
-            }))
-            .flatten();
-        let vol = &bodies[0]["volume"];
-        if let Some(x) = vol["value"].as_f64().filter(|_| vol["status"] == "measured") {
-            return Ok((x.abs(), bbox));
-        }
-        let cands = vol["candidates"].as_array().cloned().unwrap_or_default();
-        let get = |r: &str| cands.iter().find(|c| c["reading"] == r).and_then(|c| c["value"].as_f64());
-        match (get("face_sense"), get("loop_winding")) {
-            (Some(a), Some(b)) if (a - b).abs() <= 1e-6 * a.abs().max(1.0) && a.abs() > 0.0 => Ok((a.abs(), bbox)),
-            _ => Err("no agreed reading".into()),
-        }
+        Ok(v["bodies"].as_array().into_iter().flatten().map(body_reading).collect())
     })
     .ok()
+}
+
+/// One body's volume and tight box in cadmpeg's measurement report.
+fn body_reading(body: &serde_json::Value) -> Option<(f64, Option<[f64; 6]>)> {
+    let bb = &body["bbox"];
+    let pt = |p: &serde_json::Value| Some([p["x"].as_f64()?, p["y"].as_f64()?, p["z"].as_f64()?]);
+    let bbox = (bb["status"] == "measured" && bb["kind"] == "tight")
+        .then(|| {
+            let (a, c) = (pt(&bb["min"])?, pt(&bb["max"])?);
+            Some([a[0], a[1], a[2], c[0], c[1], c[2]])
+        })
+        .flatten();
+    let vol = &body["volume"];
+    if let Some(x) = vol["value"].as_f64().filter(|_| vol["status"] == "measured") {
+        return Some((x.abs(), bbox));
+    }
+    let cands = vol["candidates"].as_array()?;
+    let get = |r: &str| cands.iter().find(|c| c["reading"] == r).and_then(|c| c["value"].as_f64());
+    match (get("face_sense"), get("loop_winding")) {
+        (Some(a), Some(b)) if (a - b).abs() <= 1e-6 * a.abs().max(1.0) && a.abs() > 0.0 => Some((a.abs(), bbox)),
+        _ => None,
+    }
 }
 
 /// Run one cadmpeg job on its own thread (a large stack, as deep models need; a panic
@@ -528,5 +613,32 @@ impl Doc {
             out.insert(f.id.to_string(), serde_json::json!({"points": pts, "normals": nrm, "area": area, "tri_pts": tri_pts, "tris": tris}));
         }
         serde_json::Value::Object(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::complete_bare_urns;
+
+    fn text(s: &str) -> Vec<u8> {
+        let mut b = (s.len() as u32).to_le_bytes().to_vec();
+        b.extend(s.bytes().flat_map(|c| [c, 0]));
+        b
+    }
+
+    #[test]
+    fn a_linked_design_named_by_urn_alone_gets_a_guid() {
+        let guid = "8af7b03a-d3d5-4c6d-93ea-0325d1d5e54a";
+        let urn = "urn:adsk.wipprod:fs.file:vf.AAAAAAAAAAAAAAAAAAAAAA?version=1";
+        let design = |name: &str| [vec![7u8; 8], text(name), text(guid), text(urn), text(guid), vec![0; 4]].concat();
+        let whole = design(&format!("{guid}_{urn}"));
+        let mut b = [whole.clone(), design(urn), whole.clone()].concat();
+        let n = b.len();
+        assert_eq!(complete_bare_urns(&mut b), 1);
+        assert_eq!(b.len(), n);
+        // (the designs named in full are left as they were, and a second pass finds nothing)
+        assert_eq!(b[..whole.len()], whole[..]);
+        assert_eq!(b[n - whole.len()..], whole[..]);
+        assert_eq!(complete_bare_urns(&mut b), 0);
     }
 }

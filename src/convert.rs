@@ -1398,6 +1398,49 @@ fn part_name(step: &Path) -> Option<String> {
 /// The reason rebuild_solids gives when `need_volume` is set and cadmpeg can't measure a body.
 const UNMEASURED: &str = "cadmpeg can't measure a body; SolidCraft's import measures it";
 
+/// Where SolidCraft's import of a STEP isn't the shape cadmpeg reads in it, said in a line: each
+/// solid cadmpeg can measure must be among the imported ones, by its volume. SolidCraft up to
+/// 0.69 leaves the ball off a handle, say, and a rebuild checked against that import agrees with
+/// it. It doesn't say which is wrong: cadmpeg misreads a face now and then too. Volumes only:
+/// an import has its bodies where an assembly puts them, cadmpeg measures them at their own
+/// origins, once for all the copies. None where they agree or nothing can be compared, or where
+/// no more are missing than the `open` ones that came in without a volume.
+fn import_differs(read: &[Option<(f64, Option<[f64; 6]>)>], import: &[(String, verify::Measure)], open: usize) -> Option<String> {
+    let got: Vec<f64> = import.iter().map(|(_, m)| m.volume.abs()).collect();
+    let near = |v: f64| got.iter().copied().min_by(|a, b| (a - v).abs().total_cmp(&(b - v).abs()));
+    let odd: Vec<(f64, f64)> = read
+        .iter()
+        .flatten()
+        .filter_map(|r| Some((r.0, near(r.0)?)))
+        .filter(|(v, g)| (v - g).abs() > 0.005 * v.max(*g) + 1e-3)
+        .collect();
+    let (v, g) = odd.first().filter(|_| odd.len() > open)?;
+    Some(if got.len() == 1 {
+        format!("{v:.3} mm3 as cadmpeg reads it, {g:.3} mm3 as SolidCraft does")
+    } else {
+        let more = if odd.len() > 1 { format!(", nor {} more", odd.len() - 1) } else { String::new() };
+        format!("cadmpeg reads a body of {v:.3} mm3 that isn't among SolidCraft's{more}")
+    })
+}
+
+/// The imported bodies that are open surfaces, not solids (SolidCraft couldn't close them), each
+/// part's name once: an assembly's copies are named "part (assembly:1/...)".
+fn open_bodies(v: &Value) -> Vec<String> {
+    let m = if v.get("total").is_some() { v } else { &v["measure"] };
+    let mut out: Vec<String> = Vec::new();
+    for b in m["bodies"].as_array().into_iter().flatten() {
+        if b["volume_mm3"].as_f64().is_some_and(|v| v.abs() > 1e-9) {
+            continue;
+        }
+        let n = b["name"].as_str().unwrap_or("a body");
+        let n = n.split('/').next().and_then(|a| if n.contains('/') { a.rsplit_once(" (").map(|x| x.0) } else { None }).unwrap_or(n).to_string();
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
 fn rebuild_solids(o: &Options, work: &Path, step: &Path, specs: &[(f64, String)], first: &str, need_volume: bool, log: &dyn Fn(String)) -> Result<(Native, Option<f64>), String> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let t = o.timeout;
@@ -1763,6 +1806,8 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
         None
     };
     let mut chosen;
+    let mut doubt: Option<String> = None;
+    let mut open: Vec<String> = Vec::new();
     out.result = "imported".into();
     let made: Option<Result<Native, String>> = if let Some((n, vol)) = first_try {
         out.volume = vol;
@@ -1826,6 +1871,14 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
     let im = read_json(&ij).as_ref().and_then(measure_of);
     if let Some((m, _)) = &im {
         out.volume = Some(m.volume);
+    }
+    // (what follows is checked against this import, so the import is checked first)
+    let read = cad::body_volumes(&step, std::time::Duration::from_secs(120).min(t)).unwrap_or_default();
+    let iv = read_json(&ij).unwrap_or_default();
+    open = open_bodies(&iv);
+    doubt = import_differs(&read, &bodies_of(&iv), open.len());
+    if let Some(d) = &doubt {
+        log(format!("  warning: the original was read in two ways that differ: {d}"));
     }
 
     // 5. Native rebuild from the import
@@ -1910,6 +1963,16 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
             chosen = named;
             out.note = out.note.replace("cadmpeg_model", &name);
         }
+    }
+    // (a lone open body has its own note, INCOMPLETE)
+    if !open.is_empty() && !out.note.starts_with("INCOMPLETE") {
+        let more = if open.len() > 4 { format!(" and {} more", open.len() - 4) } else { String::new() };
+        let t = format!("{} part(s) came into SolidCraft as open surfaces, not solids: {}{more}", open.len(), open.iter().take(4).cloned().collect::<Vec<_>>().join(", "));
+        log(format!("  warning: {t}"));
+        out.note = format!("{}; {t}", out.note);
+    }
+    if let Some(d) = doubt {
+        out.note = format!("CHECK THIS PART: the original was read in two ways that differ ({d}), so its shape may be wrong; {}", out.note.replace(" and checked", ", checked against SolidCraft's reading only"));
     }
     if let Err(e) = std::fs::copy(&chosen, &dest) {
         out.result = "failed".into();
@@ -2009,4 +2072,27 @@ fn linked_designs(src: &Path) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{import_differs, open_bodies, verify::Measure};
+
+    #[test]
+    fn an_import_that_lost_a_ball_is_noticed() {
+        let got = |v: f64| ("Body".to_string(), Measure { volume: v, bbox: [0.0; 6] });
+        // (the handle that SolidCraft 0.69.1 read without its ball, and bodies that aren't solids)
+        assert!(import_differs(&[Some((11779.26, None)), None], &[got(8159.47)], 0).is_some());
+        assert!(import_differs(&[Some((11779.26, None)), None], &[got(11779.26)], 0).is_none());
+        // (one small body of many, in any order, some of them twice)
+        let read = [Some((34.39, None)), None, Some((500.0, None))];
+        assert!(import_differs(&read, &[got(500.0), got(7.23), got(500.0)], 0).is_some());
+        assert!(import_differs(&read, &[got(500.0), got(34.39), got(500.0), got(90.0)], 0).is_none());
+        assert!(import_differs(&[], &[got(100.0)], 0).is_none());
+        assert!(import_differs(&read, &[], 0).is_none());
+        // (a body that came in as open surfaces has no volume to compare)
+        assert!(import_differs(&read, &[got(500.0)], 1).is_none());
+        let v = serde_json::json!({"total": {}, "bodies": [{"name": "bolt (2) (engine:1/x-1)", "volume_mm3": null}, {"name": "bolt (2) (engine:1/x-2)"}, {"name": "block", "volume_mm3": 5.0}, {"name": "cap (a)", "volume_mm3": -0.0}]});
+        assert_eq!(open_bodies(&v), ["bolt (2)", "cap (a)"]);
+    }
 }

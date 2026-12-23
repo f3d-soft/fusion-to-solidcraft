@@ -250,6 +250,8 @@
             <ul>
               <li><b>"SolidCraft's command-line tool isn't at ..."</b>: install SolidCraft, or set the path to solidcraft-cli.exe as <code>solidcraft_cli</code> in the settings file (below).</li>
               <li><b>A part is imported, not native</b>: the note says why: its stock or a feature isn't one the converter recognises, or the rebuild didn't match the original closely enough. The imported part is still correct.</li>
+              <li><b>CHECK THIS PART</b>: the original was read in two ways, by SolidCraft and by cadmpeg, and they don't agree, so the shape may be wrong. Compare it with the original in Fusion. SolidCraft 0.69.1 and earlier can leave a ball end off a part: update SolidCraft and convert it again.</li>
+              <li><b>Parts came in as open surfaces</b>: SolidCraft couldn't close them into solids. They show in the design but have no volume; the rest of the assembly isn't affected.</li>
               <li><b>An assembly gives nothing</b>: its parts may be linked from other Fusion designs rather than stored in the file. Export it from Fusion as an .f3z (which carries the linked designs), or convert the part designs.</li>
               <li><b>A big assembly takes minutes</b>: that is normal; each body is rebuilt and checked in turn. <b>Stop</b> stops after the file being converted.</li>
             </ul>

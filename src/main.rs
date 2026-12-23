@@ -412,6 +412,14 @@ fn main() {
             }
         }
     }
+    // (each body's volume and box as cadmpeg measures a STEP, one file a line: for testing the
+    // check of SolidCraft's import on kept work folders)
+    if args.first().map(|a| a == "--body-volumes").unwrap_or(false) && args.len() > 1 {
+        for p in &args[1..] {
+            println!("{}", json!({"file": p, "bodies": cad::body_volumes(Path::new(p), Duration::from_secs(120))}));
+        }
+        return;
+    }
     if args.first().map(|a| a == "--plan").unwrap_or(false) && args.len() > 1 {
         // re-plan from a kept work folder (F3DCONVERT_KEEP=1): orig.cadir.json, orig.faces.tsv, import.measure.json
         let w = PathBuf::from(&args[1]);
