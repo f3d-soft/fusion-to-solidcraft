@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
+#[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub struct Out {
@@ -31,6 +32,9 @@ pub fn run(exe: &Path, args: &[&str], work: &Path, timeout: Duration) -> Out {
     cmd.args(args).current_dir(work).stdin(Stdio::null()).stdout(Stdio::from(file)).stderr(Stdio::from(err));
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
+    // (a process group of its own, so that a time-out can stop all of it)
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => return Out { ok: false, text: format!("can't start {}: {e}", exe.display()) },
@@ -45,6 +49,20 @@ pub fn run(exe: &Path, args: &[&str], work: &Path, timeout: Duration) -> Out {
                 #[cfg(windows)]
                 {
                     let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &child.id().to_string()]).creation_flags(CREATE_NO_WINDOW).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                }
+                // (asked first: killed outright, the AppImage would leave its mount behind)
+                #[cfg(unix)]
+                {
+                    let group = format!("-{}", child.id());
+                    let signal = |s: &str| {
+                        let _ = Command::new("kill").args([s, "--", &group]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+                    };
+                    signal("-TERM");
+                    let asked = Instant::now();
+                    while asked.elapsed() < Duration::from_secs(3) && matches!(child.try_wait(), Ok(None)) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    signal("-KILL");
                 }
                 let _ = child.kill();
                 let _ = child.wait();
@@ -70,4 +88,22 @@ pub fn work_dir() -> PathBuf {
     let _ = std::fs::remove_dir_all(&d);
     let _ = std::fs::create_dir_all(&d);
     d
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_timeout_stops_the_whole_tree() {
+        let w = work_dir();
+        // (the child's own child notes its pid; both would run for a minute)
+        let o = run(Path::new("/bin/sh"), &["-c", "sh -c 'echo $$ > pid; exec sleep 60' & sleep 60"], &w, Duration::from_secs(1));
+        assert!(!o.ok && o.text.starts_with("timed out"), "{}", o.text);
+        let pid = std::fs::read_to_string(w.join("pid")).unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        let alive = Command::new("kill").args(["-0", pid.trim()]).stderr(Stdio::null()).status().unwrap().success();
+        let _ = std::fs::remove_dir_all(&w);
+        assert!(!alive, "the grandchild {} outlived the time-out", pid.trim());
+    }
 }

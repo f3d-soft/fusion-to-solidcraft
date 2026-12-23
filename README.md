@@ -141,11 +141,13 @@ reads more of Fusion's files can be taken by moving the pinned commit (see
 
 ## Needs
 
-- Windows 10 or 11 (x64).
+- Windows 10 or 11 (x64), or Linux (x64; built from source, see [Build](#build)).
 - SolidCraft with its command-line tool
-  (`C:\Program Files\SolidCraft\solidcraft-cli.exe`, or set the path in the app).
+  (`C:\Program Files\SolidCraft\solidcraft-cli.exe`; on Linux `solidcraft-cli` on the `PATH` or in
+  `~/.local/bin`, where SolidCraft's AppImage puts it; or set the path in the app).
 - To build: Rust (stable), the Tauri 2 prerequisites (WebView2, MSVC build tools), and
-  Node.js for the installer (`npx` fetches the Tauri command-line tool).
+  Node.js for the installer (`npx` fetches the Tauri command-line tool). On Linux: Rust and
+  [Tauri's Linux prerequisites](https://v2.tauri.app/start/prerequisites/#linux) (WebKitGTK 4.1).
   Cargo fetches cadmpeg from GitHub on the first build.
 - For the drawing tools: Python 3.
 
@@ -306,7 +308,7 @@ from GitHub on the first build. A newer cadmpeg reads more of Fusion's files; to
 move the `rev` of all six in `Cargo.toml` and `CADMPEG_REV` in `build.rs` together, rebuild,
 and run the regression set. Until then nothing about cadmpeg changes.
 
-Settings: `%APPDATA%\Fusion to SolidCraft\config.ini`.
+Settings: `%APPDATA%\Fusion to SolidCraft\config.ini` (Linux: `~/.config/Fusion to SolidCraft/config.ini`).
 
 New versions: the window's title shows the version, and at start the app asks GitHub's API
 for the latest release of f3d-soft/fusion-to-solidcraft (the only time it goes online; nothing
@@ -321,6 +323,11 @@ opens the release page. Help › About has the setting to turn the check off
 makes `installer\Fusion to SolidCraft_<version>_x64-setup.exe`, a per-machine installer that
 puts the app in `C:\Program Files\Fusion to SolidCraft`. The version is in both `Cargo.toml`
 and `tauri.conf.json`.
+
+On Linux there is no installer; this makes the program, `target/release/f3dconvert`, which runs
+from anywhere:
+
+    cargo build --release --locked --features tauri/custom-protocol
 
 Without the window (a debug build prints to its console):
 
