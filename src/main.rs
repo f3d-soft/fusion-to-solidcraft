@@ -7,7 +7,8 @@
 //!   SolidCraft features (recognise.rs) and checked against the original (verify.rs); a
 //!   part that can't be, or doesn't check out, is saved as the plain import instead.
 //!
-//! Settings: %APPDATA%\Fusion to SolidCraft\config.ini.
+//! Settings: %APPDATA%\Fusion to SolidCraft\config.ini
+//! (Linux: ~/.config/Fusion to SolidCraft/config.ini, or under $XDG_CONFIG_HOME).
 //! `f3dconvert --cli [--no-native] [--keep-breaks] [--at-origin] [-o DIR] [--overwrite] FILE|FOLDER...` runs without the
 //! window (for tests; a debug build prints to its console).
 
@@ -36,11 +37,22 @@ use serde_json::{json, Value};
 use tauri::{AppHandle, Emitter, Manager};
 
 const PREFS: &str = "Preferences";
+#[cfg(windows)]
 const DEFAULT_SC_CLI: &str = r"C:\Program Files\SolidCraft\solidcraft-cli.exe";
 static CANCEL: AtomicBool = AtomicBool::new(false);
 
+#[cfg(windows)]
+fn config_base() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(PathBuf::from)
+}
+#[cfg(not(windows))]
+fn config_base() -> Option<PathBuf> {
+    // (the XDG spec: a relative $XDG_CONFIG_HOME is ignored)
+    std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).filter(|p| p.is_absolute()).or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+}
+
 fn data_dir() -> PathBuf {
-    let base = std::env::var_os("APPDATA").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
+    let base = config_base().unwrap_or_else(std::env::temp_dir);
     let d = base.join("Fusion to SolidCraft");
     let _ = std::fs::create_dir_all(&d);
     d
@@ -49,8 +61,21 @@ fn ini_path() -> PathBuf {
     data_dir().join("config.ini")
 }
 
+#[cfg(windows)]
+fn default_sc_cli() -> PathBuf {
+    PathBuf::from(DEFAULT_SC_CLI)
+}
+/// solidcraft-cli on the PATH, or where SolidCraft's AppImage writes it: ~/.local/bin, which
+/// an app started from the desktop menu may not have on its PATH.
+#[cfg(not(windows))]
+fn default_sc_cli() -> PathBuf {
+    let local = std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/bin")).unwrap_or_else(|| PathBuf::from("/usr/local/bin"));
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).filter(|d| d.is_absolute()).chain([local.clone()]).map(|d| d.join("solidcraft-cli")).find(|p| p.is_file()).unwrap_or_else(|| local.join("solidcraft-cli"))
+}
+
 fn sc_cli_path(ini: &Ini) -> PathBuf {
-    ini.get(PREFS, "solidcraft_cli").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from(DEFAULT_SC_CLI))
+    ini.get(PREFS, "solidcraft_cli").filter(|s| !s.is_empty()).map(PathBuf::from).unwrap_or_else(default_sc_cli)
 }
 
 fn flag(ini: &Ini, key: &str, default: bool) -> bool {
@@ -302,6 +327,7 @@ fn cancel() {
     CANCEL.store(true, Ordering::SeqCst);
 }
 
+#[cfg(windows)]
 #[tauri::command]
 fn open_path(path: String) -> Result<(), String> {
     let p = Path::new(&path);
@@ -313,6 +339,24 @@ fn open_path(path: String) -> Result<(), String> {
     }
     cmd.spawn().map(|_| ()).map_err(|e| e.to_string())
 }
+/// (a file: its folder is opened)
+#[cfg(not(windows))]
+#[tauri::command]
+fn open_path(path: String) -> Result<(), String> {
+    let p = Path::new(&path);
+    if !p.is_absolute() || !p.exists() {
+        return Err(format!("{path} isn't there"));
+    }
+    xdg_open(if p.is_file() { p.parent().unwrap_or(p) } else { p }.as_os_str())
+}
+
+#[cfg(not(windows))]
+fn xdg_open(what: &std::ffi::OsStr) -> Result<(), String> {
+    let mut child = std::process::Command::new("xdg-open").arg(what).spawn().map_err(|e| format!("xdg-open: {e}"))?;
+    // (waited for, or it stays a zombie until the app closes)
+    std::thread::spawn(move || child.wait());
+    Ok(())
+}
 
 /// The project's page on GitHub (a new release): opened in the default browser. Only that
 /// site's pages, so the window can't be made to open anything else.
@@ -322,7 +366,10 @@ fn open_url(url: String) -> Result<(), String> {
     if !(url == SITE || url.starts_with(&format!("{SITE}/"))) || url.chars().any(|c| c == '"' || c.is_whitespace()) {
         return Err("not the project's page".into());
     }
-    std::process::Command::new("explorer.exe").arg(&url).spawn().map(|_| ()).map_err(|e| e.to_string())
+    #[cfg(windows)]
+    return std::process::Command::new("explorer.exe").arg(&url).spawn().map(|_| ()).map_err(|e| e.to_string());
+    #[cfg(not(windows))]
+    xdg_open(url.as_ref())
 }
 
 fn cli(args: &[String]) -> i32 {
@@ -380,6 +427,19 @@ fn cli(args: &[String]) -> i32 {
         }
     }
     bad
+}
+
+/// WebKitGTK on X11 with NVIDIA's driver can't make its GBM buffers ("Failed to create GBM
+/// buffer") and the window stays blank: its other way of drawing is chosen there, unless the
+/// user has set the variable. Wayland draws as it is.
+#[cfg(target_os = "linux")]
+fn avoid_blank_window() {
+    const VAR: &str = "WEBKIT_DISABLE_DMABUF_RENDERER";
+    let set = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
+    let x11 = set("GDK_BACKEND").map(|b| b.starts_with("x11")).unwrap_or(false) || set("WAYLAND_DISPLAY").is_none();
+    if x11 && std::env::var_os(VAR).is_none() && Path::new("/sys/module/nvidia").exists() {
+        std::env::set_var(VAR, "1");
+    }
 }
 
 fn main() {
@@ -484,6 +544,8 @@ fn main() {
     if args.first().map(|a| a == "--cli").unwrap_or(false) {
         std::process::exit(cli(&args[1..]));
     }
+    #[cfg(target_os = "linux")]
+    avoid_blank_window();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_single_instance::init(|app, _, _| {
