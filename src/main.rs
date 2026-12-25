@@ -21,9 +21,11 @@ mod fasteners;
 mod hull;
 mod ini;
 mod recognise;
+mod regions;
 mod replay;
 mod text;
 mod tools;
+mod urn;
 mod verify;
 mod view;
 

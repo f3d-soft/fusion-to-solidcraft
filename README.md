@@ -30,16 +30,22 @@ tapped and counterbored holes, pockets and slots.
   and builds the body again from those.
 - **Replays Fusion's timeline.** A one-body Fusion design is first rebuilt the way Fusion
   built it, step by step from its own timeline: its sketches on their planes, extrudes (one
-  way or symmetric, drafted, or starting off the sketch plane; new body, cut, join or
+  way or symmetric, drafted, or starting or ending on another face; new body, cut, join or
   intersect, through all or two ways, picking each sketch region as Fusion did), revolves,
   fillets and chamfers on the same edges, shells, offset faces, mirrors, circular patterns,
-  bodies combined, threads and text. The result is checked like any rebuild; a design with a step the
-  replay can't make yet (lofts, sweeps, deleted faces and others), or whose replay doesn't check, is
+  bodies combined, scaled or split by a plane, deleted faces, threads and text. The result is checked like any rebuild; a design with a step the
+  replay can't make yet (lofts, sweeps and others), or whose replay doesn't check, is
   recognised from its shape as before. A part that would otherwise come in imported keeps Fusion's first
   steps as features: the rest of the shape is added as fixed pieces, or imported after them.
 - **Mirrored pairs come out as one half.** A Fusion part kept as a body and its mirror
   image (casting-pattern halves, left- and right-hand print pairs) is converted as the one
-  half; bodies take Fusion's own names.
+  half, and so are two halves of the same size split across a plane. Pieces that differ in size
+  are both kept. Bodies take Fusion's own names.
+- **Recognises meshes.** A mesh (an STL, say) converted to a solid in Fusion has no features to
+  find: it is brought in as a solid body straight away, and the result says so. A mesh Fusion
+  hasn't converted to a solid can't be read.
+- **Stops trying after a while.** A part that isn't rebuilt within about 20 minutes (longer for
+  several bodies) comes in as a solid body.
 - **Splits assemblies into parts** (option). Each distinct part of an assembly is written as
   its own design in a "<name> parts" folder beside it, rebuilt natively where it can be.
 - **Checks every rebuilt body.** Each rebuild is compared face by face with the original:
@@ -134,8 +140,8 @@ separate cadmpeg program is run), pinned to one commit (0.7.4+, `0bc96bf`):
 - The fastener maker and the drawing tools, which don't use cadmpeg at all.
 
 **What neither does yet.** Only part of Fusion's history is replayed (sketches, extrudes,
-revolves, fillets, chamfers, shells, offset faces, mirrors, circular patterns, combines, threads
-and text); a design with any other step is rebuilt from the finished shape. A newer cadmpeg that
+revolves, fillets, chamfers, shells, offset faces, mirrors, circular patterns, combines, scales,
+plane splits, deleted faces, threads and text); a design with any other step is rebuilt from the finished shape. A newer cadmpeg that
 reads more of Fusion's files can be taken by moving the pinned commit (see
 [cadmpeg](#cadmpeg) below).
 
@@ -277,7 +283,8 @@ depths, and named parameters for the dimensions. A part recognised from its shap
 replayed, also has no threads cut as grooves and no patterns (each hole is its own feature). Rebuilt bodies of an assembly sit at the design's top level, not in their
 components. The timeline replay covers sketches, extrudes, revolves, fillets, chamfers,
 shells, offsets of flat and cylindrical faces, mirrors, circular patterns, combines that join
-every body or cut with all the others, threads and text only.
+every body or cut with all the others, scaled bodies, splits by a plane, deleted faces, threads and
+text only.
 
 ## Files
 
@@ -288,7 +295,9 @@ every body or cut with all the others, threads and text only.
 - `src/brep.rs` - a solid's faces, from cadmpeg's CADIR JSON and face measurements
 - `src/recognise.rs` - native rebuild: stock, holes, threads, pockets -> a solidcraft-cli script
 - `src/replay.rs` - Fusion's timeline, replayed step by step -> a solidcraft-cli script
+- `src/regions.rs` - which areas of a sketch a step used, told from the finished part
 - `src/text.rs` - Fusion's sketch text, placed on the original's letters
+- `src/urn.rs` - linked designs a Fusion file names by URN alone, completed for cadmpeg
 - `src/verify.rs` - the comparison of rebuild and original
 - `src/tools.rs` - running solidcraft-cli (no console window, time limit)
 - `src/fasteners.rs`, `src/fastener_data.json` - the fastener maker and its tables (`tools/make_fastener_data.py`)

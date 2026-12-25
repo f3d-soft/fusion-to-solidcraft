@@ -65,8 +65,9 @@ fn picture_in<R: Read + std::io::Seek>(z: &mut zip::ZipArchive<R>) -> Option<Vec
 }
 
 /// Each body with the world transform of every place it is shown: walked down the
-/// product structure from the definitions nothing places.
-fn placements(ir: &CadIr) -> Vec<(BodyId, M)> {
+/// product structure from the definitions nothing places. `hidden`: the components the design
+/// hides too.
+fn placements(ir: &CadIr, hidden: bool) -> Vec<(BodyId, M)> {
     let defs: HashMap<&ProductDefinitionId, &cadmpeg_ir::products::ProductDefinition> = ir.model.product_definitions.iter().map(|d| (&d.id, d)).collect();
     let occs: HashMap<_, _> = ir.model.occurrences.iter().map(|o| (&o.id, o)).collect();
     let placed: HashSet<&ProductDefinitionId> = ir.model.occurrences.iter().map(|o| &o.prototype).collect();
@@ -75,6 +76,7 @@ fn placements(ir: &CadIr) -> Vec<(BodyId, M)> {
         d: &cadmpeg_ir::products::ProductDefinition,
         t: M,
         depth: usize,
+        hidden: bool,
         defs: &HashMap<&ProductDefinitionId, &'a cadmpeg_ir::products::ProductDefinition>,
         occs: &HashMap<&cadmpeg_ir::ids::OccurrenceId, &'a cadmpeg_ir::products::Occurrence>,
         out: &mut Vec<(BodyId, M)>,
@@ -87,17 +89,17 @@ fn placements(ir: &CadIr) -> Vec<(BodyId, M)> {
         }
         for oid in &d.occurrences {
             let Some(o) = occs.get(oid) else { continue };
-            if o.suppressed == Some(true) || o.visible == Some(false) {
+            if o.suppressed == Some(true) || (!hidden && o.visible == Some(false)) {
                 continue;
             }
             let Some(p) = defs.get(&o.prototype) else { continue };
             let ot = o.transform.map(|x| x.affine_rows()).unwrap_or(ID);
-            walk(p, mul(&t, &ot), depth + 1, defs, occs, out);
+            walk(p, mul(&t, &ot), depth + 1, hidden, defs, occs, out);
         }
     }
     for d in &ir.model.product_definitions {
         if !placed.contains(&d.id) {
-            walk(d, ID, 0, &defs, &occs, &mut out);
+            walk(d, ID, 0, hidden, &defs, &occs, &mut out);
         }
     }
     // bodies no definition owns are shown where they are
@@ -201,7 +203,7 @@ pub fn mesh(ir: &CadIr) -> Value {
             faces_of.entry((*b).clone()).or_default().push(&f.id);
         }
     }
-    let places = placements(ir);
+    let places = placements(ir, false);
     // a rough pass for the size, then the display pass at a chord of 1/2000 of the
     // diagonal; coarser again if that is more than the card should draw
     let rough = build(ir, &places, &faces_of, Options { chord: 2.0, angle: 0.9, pcurve_tolerance: None, max_vertices: 2_000 });
@@ -255,13 +257,38 @@ pub fn transforms(path: &Path, timeout: Duration) -> Result<Vec<[[f64; 4]; 3]>, 
     crate::cad::guarded_pub(timeout, move || {
         let doc = crate::cad::load(&src, crate::cad::depth_for(Format::Step))?;
         let mut out: Vec<M> = Vec::new();
-        for (_, m) in placements(&doc.ir) {
+        for (_, m) in placements(&doc.ir, false) {
             if !out.iter().any(|x| (0..3).all(|i| (0..4).all(|j| (x[i][j] - m[i][j]).abs() < 1e-9))) {
                 out.push(m);
             }
         }
         Ok(out)
     })
+}
+
+/// Where the design puts the one body of the component called `name`, one it hides included (a
+/// STEP of the design still holds it). None when it is placed more than once.
+pub fn place_of(path: &Path, name: &str, timeout: Duration) -> Option<[[f64; 4]; 3]> {
+    let (src, name) = (path.to_path_buf(), name.to_string());
+    crate::cad::guarded_pub(timeout, move || {
+        let doc = crate::cad::load(&src, crate::cad::depth_for(Format::Step))?;
+        let solids: HashSet<&BodyId> = doc.ir.geometry.bodies.iter().filter(|b| b.kind == cadmpeg_ir::topology::BodyKind::Solid).map(|b| &b.id).collect();
+        let bodies: HashSet<&BodyId> = doc
+            .ir
+            .model
+            .product_definitions
+            .iter()
+            .filter(|p| p.label.as_deref() == Some(&name) || p.source_name.as_deref() == Some(&name))
+            .flat_map(|p| p.bodies.iter())
+            .filter(|b| solids.contains(b))
+            .collect();
+        let at: Vec<M> = placements(&doc.ir, true).into_iter().filter(|(b, _)| bodies.contains(b)).map(|(_, m)| m).collect();
+        match at.as_slice() {
+            [one] => Ok(*one),
+            _ => Err("not placed once".into()),
+        }
+    })
+    .ok()
 }
 
 /// A transform applied to a point.

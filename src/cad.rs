@@ -55,81 +55,12 @@ pub fn load(path: &Path, depth: DecodeDemand) -> Result<Doc, String> {
         },
         // An assembly saved with a linked design named only by its version URN, where cadmpeg
         // looks for the design's GUID first. Read a copy that has one there.
-        Err(e) if e.contains("version-context asset GUID") => match bare_urn_copy(path) {
+        Err(e) if e.contains("version-context asset GUID") => match std::fs::read(path).ok().and_then(|b| crate::urn::bare_urn_copy(&b, |_| None)) {
             Some(bytes) => load_from(path, depth, Some(bytes)).map_err(|e2| format!("{e} (and with the linked designs' names completed: {e2})")),
             None => Err(e),
         },
         r => r,
     }
-}
-
-/// The Fusion file's bytes with each linked design that its MetaStream names by URN alone given
-/// the "GUID_urn:..." form cadmpeg reads, at the same length, so that nothing after it moves: a
-/// GUID of zeros, then as much of the URN as fits. cadmpeg only steps over these names. None
-/// when the file has no such name.
-fn bare_urn_copy(path: &Path) -> Option<Vec<u8>> {
-    use std::io::{Read, Write};
-    let mut z = zip::ZipArchive::new(File::open(path).ok()?).ok()?;
-    let mut out = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-    let stored = || zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
-    let mut mended = 0;
-    for i in 0..z.len() {
-        let mut f = z.by_index(i).ok()?;
-        let name = f.name().to_string();
-        if f.is_dir() {
-            out.add_directory(name, zip::write::SimpleFileOptions::default()).ok()?;
-            continue;
-        }
-        let mut buf = Vec::new();
-        f.read_to_end(&mut buf).ok()?;
-        if name.ends_with("/MetaStream.dat") {
-            mended += complete_bare_urns(&mut buf);
-        }
-        out.start_file(name, stored()).ok()?;
-        out.write_all(&buf).ok()?;
-    }
-    (mended > 0).then_some(())?;
-    Some(out.finish().ok()?.into_inner())
-}
-
-/// Give each bare URN that stands where a linked design's GUID belongs a GUID of zeros; how many.
-/// A linked design is written: an 8-byte token, its GUID (here missing: the URN), a revision
-/// GUID, the revision's URN, another GUID. The strings are UTF-16 after a count of characters.
-fn complete_bare_urns(b: &mut [u8]) -> usize {
-    // (the string at `at`, and where it ends)
-    fn text(b: &[u8], at: usize) -> Option<(String, usize)> {
-        let n = u32::from_le_bytes(b.get(at..at + 4)?.try_into().ok()?) as usize;
-        if !(1..=1100).contains(&n) {
-            return None;
-        }
-        let end = at + 4 + 2 * n;
-        let s = b.get(at + 4..end)?.chunks_exact(2).map(|c| (c[1] == 0 && c[0].is_ascii_graphic()).then_some(c[0] as char)).collect::<Option<String>>()?;
-        Some((s, end))
-    }
-    let guid = |s: &str| s.len() == 36 && s.bytes().enumerate().all(|(i, c)| if [8, 13, 18, 23].contains(&i) { c == b'-' } else { c.is_ascii_hexdigit() });
-    let urn = |s: &str| s.len() > 4 && s[..4].eq_ignore_ascii_case("urn:");
-    let mut n = 0;
-    let mut at = 0;
-    while at + 4 < b.len() {
-        let hit = (|| {
-            let (name, a) = text(b, at).filter(|(s, _)| urn(s) && s.len() >= 42)?;
-            let (_, c) = text(b, a).filter(|(s, _)| guid(s))?;
-            let (_, e) = text(b, c).filter(|(s, _)| urn(s))?;
-            text(b, e).filter(|(s, _)| guid(s))?;
-            Some((name, a))
-        })();
-        let Some((name, end)) = hit else {
-            at += 1;
-            continue;
-        };
-        let full = format!("00000000-0000-0000-0000-000000000000_{name}");
-        for (k, c) in full.bytes().take(name.len()).enumerate() {
-            b[at + 4 + 2 * k] = c;
-        }
-        n += 1;
-        at = end;
-    }
-    n
 }
 
 /// The Fusion file's bytes without entries under "X[Active]/" where "X/" also exists, when every
@@ -332,6 +263,7 @@ fn guarded<T: Send + 'static>(timeout: std::time::Duration, f: impl FnOnce() -> 
     if let Err(e) = spawned {
         return Err(format!("can't start cadmpeg: {e}"));
     }
+    let timeout = crate::tools::within_budget(timeout);
     match rx.recv_timeout(timeout) {
         Ok(r) => r,
         Err(_) => Err(format!("cadmpeg took longer than {} s", timeout.as_secs())),
@@ -351,9 +283,23 @@ pub fn to_step(src: &Path, out: &Path, timeout: std::time::Duration) -> Result<(
         d.drop_hidden();
         UNREAD.store(d.count_unread(), std::sync::atomic::Ordering::Relaxed);
         SOLIDS.store(d.solid_count(), std::sync::atomic::Ordering::Relaxed);
+        FACETS.store(d.mesh_facets(), std::sync::atomic::Ordering::Relaxed);
         d.write(Format::Step, &out, true)?;
         alibre_units(&src, &out)
     })
+}
+
+/// The facets of the last file `to_step` read when all its solids are meshes turned into
+/// solids (an STL brought into Fusion and converted); 0 when any is a modelled part.
+pub fn mesh_facets() -> usize {
+    FACETS.load(std::sync::atomic::Ordering::Relaxed)
+}
+static FACETS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a body of `faces` faces, `flat` of them flat and `corners3` of those three-cornered,
+/// is a mesh turned into a solid: hundreds of faces, nearly all of them flat triangles.
+pub fn is_mesh(faces: usize, flat: usize, corners3: usize) -> bool {
+    faces >= 300 && flat * 100 >= faces * 95 && corners3 * 100 >= faces * 70
 }
 
 /// An Alibre part whose body is in a unit other than centimetres (its header's): the STEP's
@@ -389,6 +335,37 @@ impl Doc {
         use cadmpeg_ir::geometry::{SolvedSurfaceGeometry, SurfaceGeometry};
         let unknown: std::collections::HashSet<_> = self.ir.geometry.surfaces.iter().filter(|s| matches!(s.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Unknown { .. }))).map(|s| s.id.clone()).collect();
         self.ir.geometry.faces.iter().filter(|f| unknown.contains(&f.surface)).count()
+    }
+
+    /// The facets of the solids when every one is a mesh turned into a solid (`is_mesh`), else 0.
+    pub fn mesh_facets(&self) -> usize {
+        use cadmpeg_ir::geometry::{SolvedSurfaceGeometry, SurfaceGeometry};
+        use cadmpeg_ir::topology::BodyKind;
+        use std::collections::{HashMap, HashSet};
+        let g = &self.ir.geometry;
+        let solids: HashSet<_> = g.bodies.iter().filter(|b| b.kind == BodyKind::Solid).map(|b| &b.id).collect();
+        let regions: HashMap<_, _> = g.regions.iter().filter(|r| solids.contains(&r.body)).map(|r| (&r.id, &r.body)).collect();
+        let shells: HashMap<_, _> = g.shells.iter().filter_map(|s| Some((&s.id, *regions.get(&s.region)?))).collect();
+        let planes: HashSet<_> = g.surfaces.iter().filter(|s| matches!(s.geometry, SurfaceGeometry::Solved(SolvedSurfaceGeometry::Plane { .. }))).map(|s| &s.id).collect();
+        let mut corners: HashMap<_, usize> = HashMap::new();
+        for c in &g.coedges {
+            *corners.entry(&c.owner_loop).or_default() += 1;
+        }
+        let mut of: HashMap<_, [usize; 3]> = HashMap::new();
+        for f in &g.faces {
+            let Some(b) = shells.get(&f.shell) else { continue };
+            let n = of.entry(*b).or_default();
+            n[0] += 1;
+            if planes.contains(&f.surface) {
+                n[1] += 1;
+                let loops: Vec<_> = f.loops.stated().collect();
+                n[2] += (loops.len() == 1 && corners.get(loops[0]) == Some(&3)) as usize;
+            }
+        }
+        if solids.is_empty() || of.len() != solids.len() || !of.values().all(|n| is_mesh(n[0], n[1], n[2])) {
+            return 0;
+        }
+        of.values().map(|n| n[0]).sum()
     }
 
     /// The solid bodies.
@@ -446,6 +423,7 @@ pub fn to_step_at_origin(src: &Path, out: &Path, timeout: std::time::Duration) -
         d.drop_hidden();
         UNREAD.store(d.count_unread(), std::sync::atomic::Ordering::Relaxed);
         SOLIDS.store(d.solid_count(), std::sync::atomic::Ordering::Relaxed);
+        FACETS.store(d.mesh_facets(), std::sync::atomic::Ordering::Relaxed);
         let mut seen = std::collections::HashSet::new();
         let mut drop = std::collections::HashSet::new();
         for o in d.ir.model.occurrences.iter_mut() {
@@ -563,6 +541,34 @@ pub fn split_solids(step: &Path, dir: &Path, timeout: std::time::Duration) -> Re
     })
 }
 
+/// One part of an assembly's STEP, by the name SolidCraft gives its body, written to a STEP of
+/// its own at its own origin. An error unless exactly one solid body goes by that name.
+pub fn part_at_origin(step: &Path, name: &str, out: &Path, timeout: std::time::Duration) -> Result<(), String> {
+    use cadmpeg_ir::topology::BodyKind;
+    let (step, name, out) = (step.to_path_buf(), name.to_string(), out.to_path_buf());
+    guarded(timeout, move || {
+        let mut d = load(&step, depth_for(Format::Step))?;
+        let solids: std::collections::HashSet<_> = d.ir.geometry.bodies.iter().filter(|b| b.kind == BodyKind::Solid).map(|b| b.id.clone()).collect();
+        let mut of = d.ir.model.product_definitions.iter().filter(|p| p.label.as_deref() == Some(&name) || p.source_name.as_deref() == Some(&name)).filter(|p| p.bodies.iter().any(|b| solids.contains(b)));
+        let (Some(p), None) = (of.next(), of.next()) else { return Err("not one part of that name".into()) };
+        if p.bodies.len() != 1 {
+            return Err("a part of several bodies".into());
+        }
+        let mut prod = p.clone();
+        prod.occurrences.clear();
+        let id = prod.bodies[0].clone();
+        d.ir.geometry.bodies.retain(|b| b.id == id);
+        d.ir.geometry.regions.retain(|r| r.body == id);
+        let regions: std::collections::HashSet<_> = d.ir.geometry.regions.iter().map(|r| r.id.clone()).collect();
+        d.ir.geometry.shells.retain(|s| regions.contains(&s.region));
+        let shells: std::collections::HashSet<_> = d.ir.geometry.shells.iter().map(|s| s.id.clone()).collect();
+        d.ir.geometry.faces.retain(|f| shells.contains(&f.shell));
+        d.ir.model.occurrences.clear();
+        d.ir.model.product_definitions = vec![prod];
+        d.write(Format::Step, &out, true)
+    })
+}
+
 /// `cadmpeg convert src -o out.cadir.json --full-decode`: the design history too.
 pub fn to_cadir_full(src: &Path, out: &Path, timeout: std::time::Duration) -> Result<(), String> {
     let (src, out) = (src.to_path_buf(), out.to_path_buf());
@@ -618,27 +624,14 @@ impl Doc {
 
 #[cfg(test)]
 mod tests {
-    use super::complete_bare_urns;
-
-    fn text(s: &str) -> Vec<u8> {
-        let mut b = (s.len() as u32).to_le_bytes().to_vec();
-        b.extend(s.bytes().flat_map(|c| [c, 0]));
-        b
-    }
+    use super::is_mesh;
 
     #[test]
-    fn a_linked_design_named_by_urn_alone_gets_a_guid() {
-        let guid = "8af7b03a-d3d5-4c6d-93ea-0325d1d5e54a";
-        let urn = "urn:adsk.wipprod:fs.file:vf.AAAAAAAAAAAAAAAAAAAAAA?version=1";
-        let design = |name: &str| [vec![7u8; 8], text(name), text(guid), text(urn), text(guid), vec![0; 4]].concat();
-        let whole = design(&format!("{guid}_{urn}"));
-        let mut b = [whole.clone(), design(urn), whole.clone()].concat();
-        let n = b.len();
-        assert_eq!(complete_bare_urns(&mut b), 1);
-        assert_eq!(b.len(), n);
-        // (the designs named in full are left as they were, and a second pass finds nothing)
-        assert_eq!(b[..whole.len()], whole[..]);
-        assert_eq!(b[n - whole.len()..], whole[..]);
-        assert_eq!(complete_bare_urns(&mut b), 0);
+    fn a_mesh_is_told_from_a_modelled_part() {
+        assert!(is_mesh(23560, 23560, 23560));
+        // few faces, curved ones, or flats that aren't triangles (a perforated plate)
+        assert!(!is_mesh(46, 46, 46));
+        assert!(!is_mesh(1000, 600, 600));
+        assert!(!is_mesh(1000, 990, 40));
     }
 }

@@ -9,7 +9,8 @@ use crate::brep::*;
 #[derive(Debug, Clone, Copy)]
 enum Sig {
     Cyl { d: V3, f: V3, r: f64 },
-    Plane { n: V3, h: f64 },
+    /// normal, height along it, the face's own middle and how far the face reaches from there
+    Plane { n: V3, h: f64, q: V3, reach: f64 },
     /// apex, axis, half angle
     Cone { p: V3, d: V3, half: f64 },
     Torus { c: V3, d: V3, major: f64, minor: f64 },
@@ -23,7 +24,13 @@ fn same(a: &Sig, b: &Sig) -> bool {
         (Sig::Cyl { d, f, r }, Sig::Cyl { d: d2, f: f2, r: r2 }) => {
             (r - r2).abs() < 0.002 && norm(sub(*d, *d2)) < 1e-3 && dist(*f, *f2) < 0.01
         }
-        (Sig::Plane { n, h }, Sig::Plane { n: n2, h: h2 }) => norm(sub(*n, *n2)) < 1e-3 && (h - h2).abs() < 0.002,
+        (Sig::Plane { n, h, q, reach }, Sig::Plane { n: n2, h: h2, q: q2, reach: r2 }) => {
+            let tilt = norm(sub(*n, *n2));
+            // (or, on a part drawn far from the origin, where a hair of tilt makes a great
+            // difference to the height there: each face on the other's plane where it lies)
+            let v = sub(*q2, *q);
+            tilt < 1e-3 && ((h - h2).abs() < 0.002 || (dot(v, *n).abs() < 0.002 && dot(v, *n2).abs() < 0.002 && tilt * reach.max(*r2) < 0.004))
+        }
         (Sig::Cone { p, d, half }, Sig::Cone { p: p2, d: d2, half: h2 }) => {
             // (the surfaces within 0.01 of each other: a shallow cone's apex lies far off, and
             // moves a long way along the axis for a small change in its radius)
@@ -48,7 +55,7 @@ fn describe(s: &Sig) -> String {
             "cylinder r {:.3} along [{:.3}, {:.3}, {:.3}] through [{:.3}, {:.3}, {:.3}]",
             r, d[0], d[1], d[2], f[0], f[1], f[2]
         ),
-        Sig::Plane { n, h } => format!("flat face normal [{:.3}, {:.3}, {:.3}] at {:.3}", n[0], n[1], n[2], h),
+        Sig::Plane { n, h, .. } => format!("flat face normal [{:.3}, {:.3}, {:.3}] at {:.3}", n[0], n[1], n[2], h),
         Sig::Cone { p, half, .. } => format!("cone {:.1} deg, apex [{:.3}, {:.3}, {:.3}]", half.to_degrees() * 2.0, p[0], p[1], p[2]),
         Sig::Torus { c, major, minor, .. } => format!("rounded edge r {:.3} on {:.3} at [{:.3}, {:.3}, {:.3}]", minor, major, c[0], c[1], c[2]),
         Sig::Sphere { c, r } => format!("sphere r {:.3} at [{:.3}, {:.3}, {:.3}]", r, c[0], c[1], c[2]),
@@ -81,7 +88,12 @@ fn sigs(b: &Brep, skip: &[usize]) -> Vec<Sig> {
             }
             Surf::Plane { o, n } => {
                 let n = canon_dir(n);
-                Sig::Plane { n, h: dot(o, n) }
+                let k = f.verts.len().max(1) as f64;
+                let q = if f.verts.is_empty() { o } else { f.verts.iter().fold([0.0; 3], |s, v| [s[0] + v[0] / k, s[1] + v[1] / k, s[2] + v[2] / k]) };
+                let reach = if f.verts.is_empty() { long } else { f.verts.iter().map(|v| dist(*v, q)).fold(0.0, f64::max) };
+                // (each kept, not only the first of a level: the nearest is the one to compare)
+                out.push(Sig::Plane { n, h: dot(o, n), q, reach });
+                continue;
             }
             Surf::Cone { o, a, r, half } => {
                 // the apex, and the axis pointing away from it

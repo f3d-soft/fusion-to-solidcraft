@@ -606,7 +606,7 @@ fn at_origin(o: &Options, work: &Path, src: &Path, bodies: &[(String, verify::Me
     std::fs::write(&script_p, serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
     let sc = work.join("native.sc");
     let fj = work.join("final.measure.json");
-    let r = tools::run(&o.sc_cli, &["run", &s(&script_p), "--in", &s(&isc), "--save", &s(&sc), "--json-out", &s(&fj), "--quiet"], work, t);
+    let r = tools::run_last(&o.sc_cli, &["run", &s(&script_p), "--in", &s(&isc), "--save", &s(&sc), "--json-out", &s(&fj), "--quiet"], work, t);
     if !(r.ok || unmeasured_only(&r)) || !sc.exists() {
         let last = r.text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
         return Err(format!("the moved parts could not be put into the design: {}", last.chars().take(200).collect::<String>()));
@@ -638,7 +638,8 @@ fn at_origin(o: &Options, work: &Path, src: &Path, bodies: &[(String, verify::Me
 
 fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::Measure, specs: &[(f64, String)]) -> Result<(Vec<Value>, usize, usize, usize), String> {
     let (cadir, tsv) = face_table(o, step, work)?;
-    let orig = brep::load(&cadir, &tsv)?;
+    let orig = std::rc::Rc::new(brep::load(&cadir, &tsv)?);
+    crate::replay::SHAPE.with(|x| *x.borrow_mut() = Some(orig.clone()));
     // (the replay places any text a step extrudes on the part's flat faces)
     crate::replay::PLANAR.with(|p| *p.borrow_mut() = orig.faces.iter().filter_map(|f| f.plane_normal().map(|(po, n)| crate::text::PFace { o: po, n, tris: f.tris.clone(), area: f.area })).collect());
     crate::replay::ROUNDS.with(|p| *p.borrow_mut() = orig.faces.iter().filter_map(|f| match f.surf { brep::Surf::Cyl { o, a, r } if !f.tris.is_empty() => Some((o, a, r, f.tris.clone())), _ => None }).collect());
@@ -697,31 +698,120 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
             return Ok((cmds, 0, 0, 0));
         }
     } else if let Some(cadir) = REPLAY_FROM.with(|r| r.borrow().clone()) {
-        match read_json(&cadir).ok_or_else(|| "no timeline".to_string()).and_then(|d| crate::replay::script(&d, body)) {
-            Ok(cmds) => {
-                let script = json!({"commands": cmds});
-                let _ = std::fs::write(work.join("replay.json"), serde_json::to_vec_pretty(&script).unwrap_or_default());
-                let plan = replay_allowance(&orig);
-                match build_check(o, work, &orig, orig_m, &plan, &script) {
-                    Ok(()) => {
-                        eprintln!("  {body}: Fusion's timeline replayed ({} steps)", cmds.len());
-                        return Ok((model_threads(o, work, cmds, orig_m.volume), 0, 0, 0));
+        // (a text whose letters don't match in SolidCraft's font: again with its outlines drawn)
+        for outlined in [false, true] {
+            if outlined && !crate::replay::HAS_TEXT.with(|t| t.get()) {
+                break;
+            }
+            crate::replay::OUTLINES.with(|x| x.set(outlined));
+            let made = read_json(&cadir).ok_or_else(|| "no timeline".to_string()).and_then(|d| crate::replay::script(&d, body));
+            crate::replay::OUTLINES.with(|x| x.set(false));
+            match made {
+                Ok(cmds) => {
+                    let script = json!({"commands": cmds});
+                    let _ = std::fs::write(work.join("replay.json"), serde_json::to_vec_pretty(&script).unwrap_or_default());
+                    let plan = replay_allowance(&orig);
+                    let mut cmds = cmds;
+                    let began = std::time::Instant::now();
+                    let mut made = build_check(o, work, &orig, orig_m, &plan, &script);
+                    // (a step whose sketch regions Fusion doesn't name: those the part bears out)
+                    let mut ways = vec![cmds.clone()];
+                    // (rounding the sketches can also part what Fusion has touching: again without)
+                    if made.is_err() && began.elapsed() < Duration::from_secs(60) {
+                        crate::replay::OUTLINES.with(|x| x.set(outlined));
+                        crate::replay::FINE.with(|x| x.set(true));
+                        let fine = read_json(&cadir).and_then(|d| crate::replay::script(&d, body).ok());
+                        crate::replay::FINE.with(|x| x.set(false));
+                        crate::replay::OUTLINES.with(|x| x.set(false));
+                        if let Some(fine) = fine.filter(|f| *f != cmds) {
+                            if build_check(o, work, &orig, orig_m, &plan, &json!({"commands": fine})).is_ok() {
+                                made = Ok(());
+                                cmds = fine;
+                            }
+                        }
                     }
-                    Err(e) => {
-                        if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
-                            eprintln!("  replay of {body}: {}", e.lines().next().unwrap_or(""));
+                    // (not for a part slow to build: it needs its time for the other way of rebuilding)
+                    if made.is_err() && began.elapsed() < Duration::from_secs(60) {
+                        let mut alts: Vec<Vec<Value>> = Vec::new();
+                        for most in [0.97, 0.9] {
+                            // (all but whole first: a slot a join would fill is only a little of it)
+                            if let Some(alt) = crate::regions::choose(&cmds, &orig, most) {
+                                if !alts.contains(&alt) {
+                                    alts.push(alt);
+                                }
+                            }
+                        }
+                        // (and a bend beside a flat that was moved, moved along)
+                        if let Some(bent) = crate::regions::bends_follow(alts.first().unwrap_or(&cmds), &orig) {
+                            alts.insert(0, bent);
+                        }
+                        for (k, alt) in alts.into_iter().enumerate() {
+                            made = build_check(o, work, &orig, orig_m, &plan, &json!({"commands": alt}));
+                            if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                                let _ = std::fs::write(work.join(format!("replay.alt{k}.json")), serde_json::to_vec_pretty(&json!({"commands": alt})).unwrap_or_default());
+                                eprintln!("  told by the finished part ({k}): {}", made.as_ref().err().map_or("built and checked", |e| e.as_str()));
+                            }
+                            cmds = alt.clone();
+                            ways.insert(k, alt);
+                            if made.is_ok() || began.elapsed() > Duration::from_secs(120) {
+                                break;
+                            }
+                        }
+                    }
+                    if made.as_ref().is_err_and(|e| at_a_round(e)) {
+                        let chosen = ways.len() > 1;
+                        let t0 = std::time::Instant::now();
+                        let mut seen: Vec<Vec<Value>> = ways.clone();
+                        'ways: for first in ways {
+                            for way in 0..4 {
+                                let mended = mend_rounds(o, work, first.clone(), way);
+                                if seen.contains(&mended) {
+                                    continue;
+                                }
+                                seen.push(mended.clone());
+                                made = build_check(o, work, &orig, orig_m, &plan, &json!({"commands": mended}));
+                                cmds = mended;
+                                if made.is_ok() {
+                                    break 'ways;
+                                }
+                                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                                    eprintln!("  mended ({way}): {}", made.as_ref().err().map_or("", |e| e.as_str()));
+                                    let ms = t0.elapsed().as_millis();
+                                    for f in ["native.json", "native.step", "native.faces.tsv"] {
+                                        let _ = std::fs::copy(work.join(f), work.join(format!("mended.{ms}.{f}")));
+                                    }
+                                }
+                                // (with nothing else to choose, one that still doesn't build won't another way)
+                                if !chosen && made.as_ref().is_err_and(|e| !e.starts_with("check failed")) {
+                                    break;
+                                }
+                                if t0.elapsed() > Duration::from_secs(120) {
+                                    break 'ways;
+                                }
+                            }
+                        }
+                    }
+                    match made {
+                        Ok(()) => {
+                            eprintln!("  {body}: Fusion's timeline replayed ({} steps){}", cmds.len(), if outlined { ", its text drawn as outlines" } else { "" });
+                            return Ok((model_threads(o, work, cmds, orig_m.volume), 0, 0, 0));
+                        }
+                        Err(e) => {
+                            if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                                eprintln!("  replay of {body}: {}", e.lines().next().unwrap_or(""));
+                            }
                         }
                     }
                 }
-            }
-            Err(e) => {
-                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
-                    eprintln!("  replay of {body}: {e}");
-                }
-                // (a body the timeline made beside another, since joined, cut away or removed)
-                if e.contains("a second body") {
-                    if let Some(cmds) = read_json(&cadir).and_then(|d| replay_one_of(o, work, &orig, orig_m, body, &d)) {
-                        return Ok((cmds, 0, 0, 0));
+                Err(e) => {
+                    if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                        eprintln!("  replay of {body}: {e}");
+                    }
+                    // (a body the timeline made beside another, since joined, cut away or removed)
+                    if e.contains("a second body") {
+                        if let Some(cmds) = read_json(&cadir).and_then(|d| replay_one_of(o, work, &orig, orig_m, body, &d)) {
+                            return Ok((cmds, 0, 0, 0));
+                        }
                     }
                 }
             }
@@ -794,7 +884,16 @@ fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::M
         };
         tried.push(cmds.clone());
         let plan = replay_allowance(orig);
-        match build_check(o, work, orig, orig_m, &plan, &json!({"commands": cmds})) {
+        let mut cmds = cmds;
+        let mut checked = build_check(o, work, orig, orig_m, &plan, &json!({"commands": cmds}));
+        // (several bodies made by one extrude, a region each: this one's regions alone)
+        if checked.is_err() {
+            if let Some(own) = crate::regions::only_its_own(&cmds, orig) {
+                checked = build_check(o, work, orig, orig_m, &plan, &json!({"commands": own}));
+                cmds = own;
+            }
+        }
+        match checked {
             Ok(()) => {
                 eprintln!("  {body}: Fusion's timeline replayed ({} steps)", cmds.len());
                 return Some(model_threads(o, work, cmds, orig_m.volume));
@@ -1038,6 +1137,331 @@ fn build_check(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::Mea
     Ok(())
 }
 
+/// A replay's rounds and chamfers SolidCraft refuses, put another way: an edge an earlier round's
+/// chain already took (its pick now lies between that round's two edges) or that is smooth is left
+/// out; a round of just the most the faces allow (a full round over a rib) is made the hair
+/// smaller SolidCraft asks for; and a round that would run into a hole or a boss made since is
+/// made before it, or after the next step. The check decides whether the part still matches; when
+/// it doesn't, another `way` is tried: 1 to 3, the round made as cuts first, each cut otherwise.
+fn mend_rounds(o: &Options, work: &Path, mut cmds: Vec<Value>, way: usize) -> Vec<Value> {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let t0 = std::time::Instant::now();
+    let limit = Duration::from_secs(120);
+    let sp = work.join("mend.json");
+    let run = |c: &[Value]| -> Option<String> {
+        if std::fs::write(&sp, serde_json::to_vec(&json!({"commands": c})).unwrap_or_default()).is_err() {
+            return Some(String::new());
+        }
+        let r = tools::run(&o.sc_cli, &["run", &s(&sp), "--quiet"], work, limit.saturating_sub(t0.elapsed()).max(Duration::from_secs(5)));
+        (!r.ok).then(|| r.text.lines().find(|l| l.contains("error")).unwrap_or("").to_string())
+    };
+    let is_solid = |c: &Value| c["command"].as_str().is_some_and(|x| x.starts_with("solid."));
+    let is_sketch = |c: &Value| c["command"].as_str().is_some_and(|x| x.starts_with("sketch."));
+    let nums = |t: &str| -> Vec<f64> { t.split(|c: char| !(c.is_ascii_digit() || c == '-' || c == '.')).filter_map(|x| x.trim_end_matches('.').parse().ok()).collect() };
+    let mut err = run(&cmds);
+    while let Some(e) = err {
+        // ("step 15 (solid.fillet)", counted from one)
+        let k = e.split("step ").nth(1).and_then(|x| x.split(' ').next()).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
+        if k == 0 || k > cmds.len() || t0.elapsed() > limit || !matches!(cmds[k - 1]["command"].as_str(), Some("solid.fillet" | "solid.chamfer")) {
+            break;
+        }
+        let k = k - 1;
+        let c = cmds[k].clone();
+        let name = c["params"]["name"].as_str().unwrap_or("a round").to_string();
+        let said = |how: &str| {
+            if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                eprintln!("  {name}: {how}");
+            }
+        };
+        // an edge that isn't there any more, or has nothing to round
+        let body_of = e.split("): ").skip(1).collect::<Vec<_>>().join("): ");
+        let gone = ["is smooth", "no edge at", "equally near"].iter().any(|w| body_of.contains(w));
+        if gone {
+            let at = body_of.find("edge at [").map(|i| i + 9).or(body_of.find("edge at (").map(|i| i + 9)).or(body_of.find('[').map(|i| i + 1));
+            let p = at.map(|i| nums(body_of[i..].split([']', ')']).next().unwrap_or(""))).unwrap_or_default();
+            let edges = c["params"]["edges"].as_array().cloned().unwrap_or_default();
+            if p.len() < 3 || edges.is_empty() {
+                break;
+            }
+            let far = |v: &Value| (0..3).map(|i| (v[i].as_f64().unwrap_or(1e9) - p[i]).powi(2)).sum::<f64>();
+            let drop = (0..edges.len()).min_by(|a, b| far(&edges[*a]).total_cmp(&far(&edges[*b]))).unwrap_or(0);
+            said("an edge already rounded, or with nothing to round, left out");
+            if edges.len() == 1 {
+                cmds.remove(k);
+            } else {
+                cmds[k]["params"]["edges"].as_array_mut().unwrap().remove(drop);
+            }
+            err = run(&cmds);
+            continue;
+        }
+        let mut tries: Vec<(String, Vec<Value>, usize)> = Vec::new();
+        let field = if c["command"] == "solid.fillet" { "radius" } else { "distance" };
+        if let (Some(r), Some(m)) = (c["params"][field].as_f64(), e.split(" radius of ").nth(1).or(e.split("limits the radius to ").nth(1)).and_then(|x| nums(x).first().copied())) {
+            if m < r && r - m < (r * 0.002).max(0.0015) {
+                let mut c2 = c.clone();
+                c2["params"][field] = json!(m);
+                let mut v = cmds[..k].to_vec();
+                v.push(c2);
+                tries.push((format!("made {m} mm, the most its faces allow"), v, k + 1));
+            }
+        }
+        let mut j = k;
+        for _ in 0..5 {
+            if j == 0 {
+                break;
+            }
+            j -= 1;
+            while j > 0 && is_sketch(&cmds[j - 1]) {
+                j -= 1;
+            }
+            if !cmds[..j].iter().any(is_solid) {
+                break;
+            }
+            let mut v = cmds[..j].to_vec();
+            v.push(c.clone());
+            v.extend_from_slice(&cmds[j..k]);
+            tries.push(("made before the steps it runs into".into(), v, k + 1));
+        }
+        if let Some(n) = cmds[k + 1..].iter().position(is_solid).map(|i| k + 2 + i) {
+            let mut v = cmds[..k].to_vec();
+            v.extend_from_slice(&cmds[k + 1..n]);
+            v.push(c.clone());
+            tries.push(("made after the next step".into(), v, n));
+        }
+        let mut c2 = c.clone();
+        c2["params"]["tangent_chain"] = json!(false);
+        let mut v = cmds[..k].to_vec();
+        v.push(c2);
+        tries.push(("made without following its edges on".into(), v, k + 1));
+        // (last, as cuts of the round's own shape)
+        if c["command"] == "solid.fillet" {
+            let shape = crate::replay::SHAPE.with(|x| x.borrow().clone());
+            let mut some = false;
+            let mut cutters = vec![(0.3, 0.0), (0.0, 0.0), (0.3, 0.3)];
+            if way > 0 {
+                cutters.rotate_left(3 - way);
+            }
+            let before = tries.len();
+            for (past, ends) in cutters {
+                let Some(cuts) = shape.as_ref().and_then(|b| round_as_cuts(&c, b, past, ends)) else { break };
+                some = true;
+                // (the straight ones first and the turned ones after, if the order they come in won't do)
+                let blocks: Vec<&[Value]> = cuts.split_inclusive(|c| c["command"].as_str().is_some_and(|x| x.starts_with("solid."))).collect();
+                let turned = |b: &&[Value]| b.last().is_some_and(|c| c["command"] == "solid.revolve");
+                let (last, first): (Vec<&[Value]>, Vec<&[Value]>) = blocks.iter().copied().partition(turned);
+                let other: Vec<Value> = first.into_iter().chain(last).flatten().cloned().collect();
+                for cuts in if other == cuts { vec![cuts] } else { vec![cuts.clone(), other] } {
+                    let mut v = cmds[..k].to_vec();
+                    v.extend(cuts);
+                    tries.push(("made as cuts of its own shape".into(), v, k + 1));
+                }
+            }
+            if !some {
+                said("no such round on the finished part");
+            }
+            if way > 0 {
+                tries.rotate_left(before);
+            }
+        }
+        let mut last = String::new();
+        let Some((how, v, n)) = tries.into_iter().find(|(_, v, _)| t0.elapsed() < limit && run(v).map(|e| last = e).is_none()) else {
+            said(&format!("no other way built; the last: {last}"));
+            break;
+        };
+        said(&how);
+        let rest = cmds[n..].to_vec();
+        cmds = v;
+        cmds.extend(rest);
+        err = run(&cmds);
+    }
+    cmds
+}
+
+/// A round SolidCraft can't roll, made as Fusion left it on the finished part: for each rounded
+/// face of its radius at the picked edges (and those it runs on into), what lies between the edge
+/// and the round's arc, cut away (or filled, inside a corner) along the edge or turned round its
+/// axis. The arc is the face's own, from end to end: a round larger than the face beside it stops
+/// at that face's far edge. `past`: how far the tool runs on past the part's faces (surfaces that
+/// nearly coincide stop SolidCraft's booleans), `ends`: and past a straight round's ends. The check
+/// has the last word.
+fn round_as_cuts(c: &Value, b: &brep::Brep, past: f64, ends: f64) -> Option<Vec<Value>> {
+    use brep::Surf;
+    type V = [f64; 3];
+    let dot = |a: V, b: V| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let add = |a: V, b: V, k: f64| [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
+    let sub = |a: V, b: V| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let cross = |a: V, b: V| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let norm = |a: V| dot(a, a).sqrt();
+    let unit = |a: V| { let n = norm(a); [a[0] / n, a[1] / n, a[2] / n] };
+    let r6 = |x: f64| (x * 1e9).round() / 1e9 + 0.0;
+    let v6 = |a: V| json!([r6(a[0]), r6(a[1]), r6(a[2])]);
+    let r = c["params"]["radius"].as_f64()?;
+    let body = c["params"]["body"].as_str()?;
+    let name = c["params"]["name"].as_str().unwrap_or("Round");
+    // each round: its section's frame (a middle way out of the tube, and the way square to it),
+    // and the arc's two ends as angles from the middle way
+    struct Sec {
+        x: V,
+        y: V,
+        a0: f64,
+        a1: f64,
+        pts: Vec<V>,
+    }
+    let sec = |i: usize| -> Option<Sec> {
+        let f = &b.faces[i];
+        // (the mesh is rounded to a thousandth or so: its points at the face's corners are the corners)
+        let close = |p: &V| f.verts.iter().copied().map(|v| (norm(sub(v, *p)), v)).filter(|x| x.0 < 2e-3).min_by(|x, y| x.0.total_cmp(&y.0)).map_or(*p, |x| x.1);
+        let pts: Vec<V> = f.tris.iter().flatten().map(close).chain(f.verts.iter().copied()).collect();
+        if pts.len() < 3 {
+            return None;
+        }
+        // (a point as across and along: on a ring, out from its axis less its radius, and along it)
+        let (x, y, flat): (V, V, Vec<[f64; 2]>) = match f.surf {
+            Surf::Cyl { o, a, r: x } if (x - r).abs() < 2e-3 => {
+                let w = pts.iter().fold([0.0; 3], |s, p| { let v = sub(*p, o); add(s, add(v, a, -dot(v, a)), 1.0) });
+                if norm(w) < 1e-9 { return None; }
+                let x = unit(w);
+                let y = cross(a, x);
+                (x, y, pts.iter().map(|p| { let v = sub(*p, o); [dot(v, x), dot(v, y)] }).collect())
+            }
+            Surf::Torus { c, a, major, minor } if (minor - r).abs() < 2e-3 => {
+                let h = if a[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+                (unit(sub(h, a.map(|k| k * dot(h, a)))), a, pts.iter().map(|p| { let v = sub(*p, c); let t = dot(v, a); [norm(add(v, a, -t)) - major, t] }).collect())
+            }
+            _ => return None,
+        };
+        let m = flat.iter().fold([0.0; 2], |s, q| [s[0] + q[0], s[1] + q[1]]);
+        let mid = m[1].atan2(m[0]);
+        let turn = |q: &[f64; 2]| (q[1].atan2(q[0]) - mid + 3.0 * std::f64::consts::PI).rem_euclid(2.0 * std::f64::consts::PI) - std::f64::consts::PI;
+        let (a0, a1) = flat.iter().map(turn).fold((f64::INFINITY, f64::NEG_INFINITY), |z, t| (z.0.min(t), z.1.max(t)));
+        (a1 - a0 > 0.05 && a1 - a0 < 3.0).then_some(Sec { x, y, a0: a0 + mid, a1: a1 + mid, pts })
+    };
+    // a point in a round's section
+    let at = |i: usize, z: &Sec, p: V| -> [f64; 2] {
+        match b.faces[i].surf {
+            Surf::Torus { c, a, major, .. } => { let v = sub(p, c); let t = dot(v, a); [norm(add(v, a, -t)) - major, t] }
+            Surf::Cyl { o, .. } => { let v = sub(p, o); [dot(v, z.x), dot(v, z.y)] }
+            _ => [0.0; 2],
+        }
+    };
+    let secs: Vec<Option<Sec>> = (0..b.faces.len()).map(sec).collect();
+    let mut faces: Vec<(usize, Option<[f64; 2]>)> = Vec::new();
+    for e in c["params"]["edges"].as_array()? {
+        let p = [e[0].as_f64()?, e[1].as_f64()?, e[2].as_f64()?];
+        let hit = (0..b.faces.len()).filter_map(|i| {
+            let z = secs[i].as_ref()?;
+            let bb = b.faces[i].bbox;
+            if !(0..3).all(|k| p[k] > bb[k] - r - 0.01 && p[k] < bb[k + 3] + r + 0.01) {
+                return None;
+            }
+            let q = at(i, z, p);
+            let d = q[0].hypot(q[1]);
+            let t = (q[1].atan2(q[0]) - (z.a0 + z.a1) / 2.0 + 3.0 * std::f64::consts::PI).rem_euclid(2.0 * std::f64::consts::PI) - std::f64::consts::PI;
+            (d > r * 1.005 && d < r * 3.0 && t.abs() < (z.a1 - z.a0) / 2.0).then_some((d, i, q))
+        }).min_by(|x, y| x.0.total_cmp(&y.0));
+        let (_, i, q) = hit?;
+        if !faces.iter().any(|f| f.0 == i) {
+            faces.push((i, Some(q)));
+        }
+    }
+    let mut k = 0;
+    while k < faces.len() {
+        let i = faces[k].0;
+        for &j in &b.faces[i].neighbours {
+            if secs[j].is_some() && b.faces[j].reversed == b.faces[i].reversed && !faces.iter().any(|f| f.0 == j) {
+                faces.push((j, None));
+            }
+        }
+        k += 1;
+    }
+    // (one round stored as several faces along a line, parted by a hole or a slot made since: one)
+    let same_line = |i: usize, j: usize| match (&b.faces[i].surf, &b.faces[j].surf) {
+        (Surf::Cyl { o, a, .. }, Surf::Cyl { o: o2, a: a2, .. }) => {
+            let v = sub(*o2, *o);
+            secs[j].is_some() && b.faces[i].reversed == b.faces[j].reversed && dot(*a, *a2).abs() > 1.0 - 1e-6 && norm(add(v, *a, -dot(v, *a))) < 0.01
+                && secs[i].as_ref().zip(secs[j].as_ref()).is_some_and(|(y, z)| dot(y.x, z.x) > 0.5)
+        }
+        _ => false,
+    };
+    let mut lone: Vec<(usize, Option<[f64; 2]>)> = Vec::new();
+    for f in &faces {
+        if !lone.iter().any(|g| same_line(g.0, f.0)) {
+            lone.push(*f);
+        }
+    }
+    let faces = lone;
+    let mut out: Vec<Value> = Vec::new();
+    for (n, &(i, q)) in faces.iter().enumerate() {
+        let f = &b.faces[i];
+        let z = secs[i].as_ref()?;
+        let on = |t: f64, d: f64| [d * t.cos(), d * t.sin()];
+        let am = (z.a0 + z.a1) / 2.0;
+        let (p0, pm, p1) = (on(z.a0, r), on(am, r), on(z.a1, r));
+        // (a face it runs on into has no pick: its edge is where the round's two tangents meet)
+        let q = q.unwrap_or_else(|| on(am, r / ((z.a1 - z.a0) / 2.0).cos()));
+        let nm = if faces.len() == 1 { name.to_string() } else { format!("{name} {}", n + 1) };
+        let op = if f.reversed { "join" } else { "cut" };
+        // (out past each side, leaning a little toward the edge)
+        let lean = |p: [f64; 2]| {
+            let (ux, uy) = (q[0] - p[0], q[1] - p[1]);
+            let l = ux.hypot(uy).max(1e-9);
+            let (ux, uy) = (ux / l, uy / l);
+            let (mut nx, mut ny) = (-uy, ux);
+            if nx * p[0] + ny * p[1] < 0.0 {
+                (nx, ny) = (-nx, -ny);
+            }
+            [p[0] + (nx + 0.3 * ux) * past, p[1] + (ny + 0.3 * uy) * past]
+        };
+        let mut lp: Vec<[f64; 2]> = vec![p1];
+        if past > 0.0 {
+            let l = q[0].hypot(q[1]);
+            lp.extend([lean(p1), [q[0] * (1.0 + 1.5 * past / l), q[1] * (1.0 + 1.5 * past / l)], lean(p0)]);
+        } else {
+            lp.push(q);
+        }
+        lp.push(p0);
+        let (org, x, y, step) = match f.surf {
+            Surf::Cyl { o, a, .. } => {
+                let line = (0..b.faces.len()).filter(|&j| j == i || same_line(i, j)).filter_map(|j| secs[j].as_ref()).flat_map(|z| z.pts.iter());
+                let (t0, t1) = line.map(|p| dot(sub(*p, o), a)).fold((f64::INFINITY, f64::NEG_INFINITY), |z, t| (z.0.min(t), z.1.max(t)));
+                (add(o, a, t0 - ends), z.x, z.y, json!({"command": "solid.extrude", "params": {"direction": "positive", "distance": r6(t1 - t0 + 2.0 * ends), "operation": op, "targets": [body], "sketch": format!("{nm} profile"), "name": nm}}))
+            }
+            Surf::Torus { c, a, major, .. } => {
+                // (not past the axis)
+                for q in lp.iter_mut() {
+                    q[0] = q[0].max(-major);
+                }
+                // (how far round it goes: all but the widest gap between its points)
+                let w = cross(a, z.x);
+                let tau = 2.0 * std::f64::consts::PI;
+                let mut an: Vec<f64> = z.pts.iter().map(|p| { let v = sub(*p, c); dot(v, w).atan2(dot(v, z.x)).rem_euclid(tau) }).collect();
+                an.sort_by(|x, y| x.total_cmp(y));
+                let (gap, k) = (0..an.len()).map(|k| if k + 1 < an.len() { (an[k + 1] - an[k], k + 1) } else { (an[0] + tau - an[k], 0) }).max_by(|x, y| x.0.total_cmp(&y.0))?;
+                // (from its far end: SolidCraft turns a profile the way its sketch faces, whichever way
+                // the axis points, and this one faces back)
+                let (t, turn) = if gap > 0.6 { (an[k] + tau - gap, (tau - gap).to_degrees()) } else { (0.0, 360.0) };
+                let u = add(z.x.map(|k| k * t.cos()), w, t.sin());
+                (add(c, u, major), u, a, json!({"command": "solid.revolve", "params": {"axis": {"origin": v6(c), "dir": v6(a)}, "angle": r6(turn), "operation": op, "targets": [body], "sketch": format!("{nm} profile"), "name": nm}}))
+            }
+            _ => return None,
+        };
+        let j2 = |q: [f64; 2]| json!([r6(q[0]), r6(q[1])]);
+        out.push(json!({"command": "sketch.create", "params": {"name": format!("{nm} profile"), "plane": {"origin": v6(org), "x_dir": v6(x), "y_dir": v6(y)}}}));
+        for w in lp.windows(2) {
+            out.push(json!({"command": "sketch.line", "params": {"points": [j2(w[0]), j2(w[1])]}}));
+        }
+        out.push(json!({"command": "sketch.arc.three_point", "params": {"start": j2(p0), "through": j2(pm), "end": j2(p1)}}));
+        out.push(json!({"command": "sketch.finish", "params": {}}));
+        out.push(step);
+    }
+    (!out.is_empty() && out.len() < 600).then_some(out)
+}
+
+/// Whether a build stopped at a round or a chamfer.
+fn at_a_round(e: &str) -> bool {
+    e.contains("(solid.fillet)") || e.contains("(solid.chamfer)")
+}
+
 pub struct Native {
     pub sc: PathBuf,
     pub rebuilt: usize,
@@ -1162,7 +1586,7 @@ fn halves(o: &Options, work: &Path, isc: &Path, bodies: &[(String, verify::Measu
         let script_p = work.join("final.json");
         std::fs::write(&script_p, serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
         let sc = work.join("native.sc");
-        let r = tools::run(&o.sc_cli, &["run", &s(&script_p), "--save", &s(&sc), "--quiet", "--allow-errors"], work, t);
+        let r = tools::run_last(&o.sc_cli, &["run", &s(&script_p), "--save", &s(&sc), "--quiet", "--allow-errors"], work, t);
         if !(r.ok || unmeasured_only(&r)) || !sc.exists() {
             why = "SolidCraft could not save the half".into();
             continue;
@@ -1183,7 +1607,7 @@ fn halves(o: &Options, work: &Path, isc: &Path, bodies: &[(String, verify::Measu
 /// A design split across a plane into two pattern halves kept as bodies (only one is printed; the
 /// other half is the first's counterpart): the half Fusion shows (`keep`: its finished id and
 /// box), rebuilt from the timeline up to the split, the split keeping that half, and the steps
-/// on it after, checked against it; the other half left out.
+/// on it after, checked against it; the other half left out, but only when it's the same size.
 #[allow(clippy::too_many_arguments)]
 fn split_halves(o: &Options, work: &Path, isc: &Path, bodies: &[(String, verify::Measure)], specs: &[(f64, String)], full: &Path, keep: (String, [f64; 6]), log: &dyn Fn(String)) -> Result<Native, String> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
@@ -1192,6 +1616,11 @@ fn split_halves(o: &Options, work: &Path, isc: &Path, bodies: &[(String, verify:
     let gap = |b: &verify::Measure| (0..6).map(|k| (b.bbox[k] - keep.1[k]).abs()).fold(0.0, f64::max);
     let i = if gap(&bodies[0].1) <= gap(&bodies[1].1) { 0 } else { 1 };
     let (me, other) = (&bodies[i], &bodies[1 - i]);
+    // (only a true counterpart may be left out: a box split from its lid, or halves with pins in
+    // one and holes in the other, are two different pieces, and both are wanted)
+    if (me.1.volume - other.1.volume).abs() > 1e-3 * me.1.volume.abs().max(other.1.volume.abs()) {
+        return Err(format!("the pieces differ ({:.1} and {:.1} mm3): both are kept", me.1.volume, other.1.volume));
+    }
     let dir = work.join("split-half");
     let _ = std::fs::create_dir_all(&dir);
     let step = dir.join("orig.step");
@@ -1210,7 +1639,7 @@ fn split_halves(o: &Options, work: &Path, isc: &Path, bodies: &[(String, verify:
     let script_p = work.join("final.json");
     std::fs::write(&script_p, serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
     let sc = work.join("native.sc");
-    let r = tools::run(&o.sc_cli, &["run", &s(&script_p), "--save", &s(&sc), "--quiet", "--allow-errors"], work, t);
+    let r = tools::run_last(&o.sc_cli, &["run", &s(&script_p), "--save", &s(&sc), "--quiet", "--allow-errors"], work, t);
     if !(r.ok || unmeasured_only(&r)) || !sc.exists() {
         return Err("SolidCraft could not save the half".into());
     }
@@ -1263,6 +1692,9 @@ fn partial_replay(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &ve
     let mut pre = pre;
     let mut n = n;
     let mut why = why;
+    let mut mended = false;
+    // (Fusion's own steps: a round made as cuts adds more, and those aren't counted)
+    let own: Vec<String> = pre.iter().filter(|c| matches!(c["command"].as_str(), Some("solid.extrude" | "solid.revolve"))).filter_map(|c| c["params"]["name"].as_str().map(String::from)).collect();
     let (mut with_orig, all) = loop {
         let mut w = pre.clone();
         w.push(ins(step, "Original"));
@@ -1275,13 +1707,21 @@ fn partial_replay(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &ve
         match got {
             Ok(a) => break (w, a),
             Err(e) => {
+                if !mended && at_a_round(&e) {
+                    mended = true;
+                    let m = mend_rounds(o, work, pre.clone(), 0);
+                    if m != pre {
+                        pre = m;
+                        continue;
+                    }
+                }
                 let Some(k) = pre.iter().rposition(|c| c["command"].as_str().is_some_and(|x| x.starts_with("solid."))) else { return Err(e) };
                 let makes = |c: &Value| matches!(c["command"].as_str(), Some("solid.extrude" | "solid.revolve"));
                 if !pre[..k].iter().any(makes) {
                     return Err(e);
                 }
-                if makes(&pre[k]) {
-                    n -= 1;
+                if makes(&pre[k]) && pre[k]["params"]["name"].as_str().is_none_or(|x| own.iter().any(|y| y == x)) {
+                    n = n.saturating_sub(1);
                 }
                 let failed = pre[k]["params"]["name"].as_str().unwrap_or("a step").to_string();
                 // (the sketch drawn for it goes with it)
@@ -1360,7 +1800,7 @@ fn save_lone(o: &Options, work: &Path, cmds: Vec<Value>, np: usize, nh: usize, n
     let script_p = work.join("final.json");
     std::fs::write(&script_p, serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
     let sc = work.join("native.sc");
-    let r = tools::run(&o.sc_cli, &["run", &s(&script_p), "--save", &s(&sc), "--quiet"], work, o.timeout);
+    let r = tools::run_last(&o.sc_cli, &["run", &s(&script_p), "--save", &s(&sc), "--quiet"], work, o.timeout);
     if !r.ok || !sc.exists() {
         return Err("SolidCraft could not save the rebuild".into());
     }
@@ -1515,7 +1955,7 @@ fn rebuild_solids(o: &Options, work: &Path, step: &Path, specs: &[(f64, String)]
     std::fs::write(&script_p, serde_json::to_vec_pretty(&json!({"commands": all})).unwrap()).map_err(|e| e.to_string())?;
     let sc = work.join("native.sc");
     let fj = work.join("final.measure.json");
-    let r = tools::run(&o.sc_cli, &["run", &s(&script_p), "--save", &s(&sc), "--json-out", &s(&fj), "--quiet"], work, t);
+    let r = tools::run_last(&o.sc_cli, &["run", &s(&script_p), "--save", &s(&sc), "--json-out", &s(&fj), "--quiet"], work, t);
     if !r.ok || !sc.exists() {
         return Err("SolidCraft could not build the rebuilt bodies together".into());
     }
@@ -1524,6 +1964,91 @@ fn rebuild_solids(o: &Options, work: &Path, step: &Path, specs: &[(f64, String)]
         return Err(format!("the finished design has {k} bodies, not {n}"));
     }
     Ok((Native { sc, rebuilt: n, total: n, summary: String::new() }, volume))
+}
+
+/// The parts of an assembly that SolidCraft opened as open surfaces (it left out a face it
+/// can't read), rebuilt from cadmpeg's reading and put in `sc` in place of the surfaces. Each is
+/// built at its own origin, checked against cadmpeg's volume and faces, and moved to where the
+/// import has it. Returns the design and the parts rebuilt; a part that can't be stays as it is.
+fn rebuild_open(o: &Options, work: &Path, src: &Path, step: &Path, sc: &Path, import: &Value, open: &[String], specs: &[(f64, String)], log: &dyn Fn(String)) -> Option<(PathBuf, Vec<String>)> {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    let t = o.timeout;
+    let m = if import.get("total").is_some() { import } else { &import["measure"] };
+    let boxed = |v: &Value, name: &str| -> Option<[f64; 6]> {
+        let mut of = v["bodies"].as_array()?.iter().filter(|b| b["name"] == name);
+        let (b, None) = (of.next()?, of.next()) else { return None };
+        let mut bb = [0.0; 6];
+        for i in 0..3 {
+            bb[i] = b["bbox"]["min"][i].as_f64()?;
+            bb[i + 3] = b["bbox"]["max"][i].as_f64()?;
+        }
+        Some(bb)
+    };
+    let off = |a: &[f64; 6], b: &[f64; 6]| (0..6).map(|i| (a[i] - b[i]).abs()).fold(0.0, f64::max);
+    let mut design = sc.to_path_buf();
+    let mut done = Vec::new();
+    // (each part is read from the whole assembly again: only so many)
+    for (i, name) in open.iter().take(8).enumerate() {
+        let made = (|| -> Result<PathBuf, String> {
+            let at = boxed(m, name).ok_or("several copies, or no box")?;
+            let dir = work.join(format!("open{i}"));
+            std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+            let part = dir.join("part.step");
+            cad::part_at_origin(step, name, &part, t)?;
+            let (volume, _) = cad::body_volume(&part, t).ok_or(UNMEASURED)?;
+            let own = dir.join("part.measure.json");
+            let _ = tools::run(&o.sc_cli, &["eval", &s(&part), "--json-out", &s(&own), "--quiet", "--allow-errors"], work, t);
+            let own = read_json(&own).ok_or("SolidCraft could not open it alone")?;
+            let own = if own.get("total").is_some() { &own } else { &own["measure"] };
+            let bbox = own["bodies"][0]["name"].as_str().and_then(|n| boxed(own, n)).ok_or("no box of it alone")?;
+            let place = crate::view::place_of(src, name, t).ok_or("the design doesn't place it just once")?;
+            let body = recognise::native_body_name(name);
+            let full = work.join("full.cadir.json");
+            let replay = full.exists() && std::env::var_os("F3DCONVERT_NO_REPLAY").is_none();
+            REPLAY_FROM.with(|r| *r.borrow_mut() = replay.then(|| full.clone()));
+            ONE_OF_MANY.with(|m| m.set(replay));
+            let r = one_body(o, &dir, &part, &body, &verify::Measure { volume, bbox }, specs);
+            ONE_OF_MANY.with(|m| m.set(false));
+            REPLAY_FROM.with(|r| *r.borrow_mut() = None);
+            let (body_cmds, np, nh, nb) = r?;
+            let mut cmds = vec![json!({"command": "solid.remove", "params": {"bodies": [name], "name": format!("{name}: open import rebuilt natively")}})];
+            push_prefixed(&mut cmds, body_cmds, name, None);
+            cmds.push(json!({"command": "solid.move", "params": {"bodies": [body.clone()], "matrix": place, "tolerance": 1e-6, "name": format!("{name}: placed")}}));
+            let script = dir.join("put.json");
+            std::fs::write(&script, serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
+            let (next, nj) = (dir.join("design.sc"), dir.join("design.measure.json"));
+            let r = tools::run(&o.sc_cli, &["run", &s(&script), "--in", &s(&design), "--save", &s(&next), "--json-out", &s(&nj), "--quiet"], work, t);
+            if !(r.ok || unmeasured_only(&r)) || !next.exists() {
+                return Err(format!("it could not be put into the design: {}", r.text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(200).collect::<String>()));
+            }
+            // (the design as it was, but for this part, which is now a solid where it stood)
+            let nv = read_json(&nj).ok_or("no measurement of the finished design")?;
+            let nm = if nv.get("total").is_some() { &nv } else { &nv["measure"] };
+            if nm["bodies"].as_array().map(Vec::len) != m["bodies"].as_array().map(Vec::len) {
+                return Err("the finished design has a different number of bodies".into());
+            }
+            let got = bodies_of(&nv).into_iter().find(|(n, _)| *n == body).ok_or("it isn't in the finished design")?.1;
+            // (its volume against the rebuild's own, already checked: a thread left cosmetic makes
+            // that differ from the original's)
+            let built = read_json(&dir.join("native.measure.json")).as_ref().and_then(measure_of).ok_or("no measurement of the rebuild")?.0.volume;
+            if (got.volume - built).abs() > 1e-4 * built + 1e-3 {
+                return Err(format!("put into the design it measures {:.3} mm3, not {built:.3}", got.volume));
+            }
+            if off(&got.bbox, &at) > 0.05 {
+                return Err(format!("moved into place it misses the original by {:.3} mm", off(&got.bbox, &at)));
+            }
+            log(format!("  {name}: native ({np} pocket(s), {nh} hole(s){}); SolidCraft opened it as open surfaces, so it was checked against cadmpeg's reading ({volume:.3} mm3)", breaks_note(nb)));
+            Ok(next)
+        })();
+        match made {
+            Ok(next) => {
+                design = next;
+                done.push(name.clone());
+            }
+            Err(e) => log(format!("  {name}: open surfaces, not rebuilt ({})", e.lines().next().unwrap_or(""))),
+        }
+    }
+    (!done.is_empty()).then_some((design, done))
 }
 
 /// Rebuild every body that can be. The design keeps the import's bodies that can't.
@@ -1573,7 +2098,7 @@ fn native(o: &Options, work: &Path, src: &Path, step: &Path, isc: &Path, bodies:
                         let script_p = work.join("final.json");
                         std::fs::write(&script_p, serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
                         let sc = work.join("native.sc");
-                        let r = tools::run(&o.sc_cli, &["run", &s(&script_p), "--save", &s(&sc), "--quiet", "--allow-errors"], work, t);
+                        let r = tools::run_last(&o.sc_cli, &["run", &s(&script_p), "--save", &s(&sc), "--quiet", "--allow-errors"], work, t);
                         if !(r.ok || unmeasured_only(&r)) || !sc.exists() {
                             return Err(e);
                         }
@@ -1685,7 +2210,7 @@ fn native(o: &Options, work: &Path, src: &Path, step: &Path, isc: &Path, bodies:
     std::fs::write(&script_p, serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
     let sc = work.join("native.sc");
     let fj = work.join("final.measure.json");
-    let r = tools::run(&o.sc_cli, &["run", &s(&script_p), "--in", &s(isc), "--save", &s(&sc), "--json-out", &s(&fj), "--quiet"], work, t);
+    let r = tools::run_last(&o.sc_cli, &["run", &s(&script_p), "--in", &s(isc), "--save", &s(&sc), "--json-out", &s(&fj), "--quiet"], work, t);
     if !(r.ok || unmeasured_only(&r)) || !sc.exists() {
         let last = r.text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().to_string();
         return Err(format!("the rebuilt bodies could not be put into the design: {}", last.chars().take(200).collect::<String>()));
@@ -1751,9 +2276,16 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
     // part with faces missing. A body with holes opens in SolidCraft as an open shell, which it
     // can't measure, so in a design of several bodies only the others are rebuilt; a lone body
     // is imported as it is)
+    let facets = cad::mesh_facets();
     let o_partial;
     let o = if cad::unread_faces() > 0 && cad::solid_bodies() <= 1 {
         log(format!("  warning: {} face(s) couldn't be read (a surface cadmpeg doesn't read yet); importing as it is, with holes", cad::unread_faces()));
+        o_partial = Options { native: false, ..o.clone() };
+        &o_partial
+    } else if o.native && facets > 0 {
+        // (an STL converted to a solid in Fusion: thousands of flat triangles and no feature to
+        // find, so trying to rebuild it only takes time, 20 minutes and more for a large one)
+        log(format!("  a mesh converted to a solid ({facets} facets): brought in as it is, no rebuild tried"));
         o_partial = Options { native: false, ..o.clone() };
         &o_partial
     } else {
@@ -1789,7 +2321,9 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
     // dense spline faces stall SolidCraft 0.55's import for half an hour). Anything that fails
     // here goes the old way, from SolidCraft's import.
     let mut unmeasured = false;
+    tools::new_budget(cad::solid_bodies());
     let first_try: Option<(Native, Option<f64>)> = if o.native {
+        let _on = tools::rebuilding();
         match rebuild_solids(o, &work, &step, &specs, &first, true, log) {
             Ok(x) => Some(x),
             Err(e) if e == UNMEASURED => {
@@ -1823,6 +2357,7 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
     let r = tools::run(&o.sc_cli, &["run", "--in", &s(&step), "--save", &s(&isc), "--json-out", &s(&ij), "--quiet"], &work, it);
     let faces_only = if unmeasured && !opened(&r, &isc, &ij) {
         log("  SolidCraft's import failed: rebuilt and checked by its faces and size".into());
+        let _on = tools::rebuilding();
         rebuild_solids(o, &work, &step, &specs, &first, false, log).map_err(|e| log(format!("  rebuilt without the import: no ({})", e.lines().next().unwrap_or("")))).ok()
     } else {
         None
@@ -1889,7 +2424,7 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
             // (SolidCraft opened it but couldn't measure it, an open shell where it leaves out
             // faces it can't read, and cadmpeg couldn't either: rebuilt from cadmpeg's reading
             // and checked by its faces and size, as when the import fails)
-            let tried = if cad::unread_faces() > 0 { Err("faces couldn't be read".to_string()) } else { rebuild_solids(o, &work, &step, &specs, &first, false, log) };
+            let tried = if cad::unread_faces() > 0 { Err("faces couldn't be read".to_string()) } else { let _on = tools::rebuilding(); rebuild_solids(o, &work, &step, &specs, &first, false, log) };
             match tried {
                 Ok((n, vol)) => {
                     log("  nothing could measure the import: rebuilt and checked by its faces and size".into());
@@ -1915,13 +2450,30 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
             let full = work.join("full.cadir.json");
             let one = bodies.len() == 1 && count == 1 && full.exists() && std::env::var_os("F3DCONVERT_NO_REPLAY").is_none();
             REPLAY_FROM.with(|r| *r.borrow_mut() = one.then(|| full.clone()));
-            let made = native(o, &work, src, &step, &isc, &bodies, count, &specs, log);
+            let _on = tools::rebuilding();
+            let mut made = native(o, &work, src, &step, &isc, &bodies, count, &specs, log);
             REPLAY_FROM.with(|r| *r.borrow_mut() = None);
             recognise::FUSION_FIRST.with(|g| g.borrow_mut().clear());
+            // (a part that came in open was passed over above: it has no volume there)
+            if !open.is_empty() {
+                let base = made.as_ref().map(|n| n.sc.clone()).unwrap_or_else(|_| isc.clone());
+                if let Some((sc, names)) = rebuild_open(o, &work, src, &step, &base, &iv, &open, &specs, log) {
+                    open.retain(|n| !names.contains(n));
+                    let k = names.len();
+                    made = Ok(match made {
+                        Ok(n) => Native { sc, rebuilt: n.rebuilt + k, total: n.total + k, summary: n.summary },
+                        Err(e) => Native { sc, rebuilt: k, total: bodies.len() + k, summary: e },
+                    });
+                }
+            }
             Some(made)
         }
     } else {
-        out.note = "imported (native rebuild off)".into();
+        out.note = if facets > 0 {
+            format!("a mesh converted to a solid in Fusion ({facets} facets): brought in as a solid body, with no features to rebuild")
+        } else {
+            "imported (native rebuild off)".into()
+        };
         None
     }
     }
@@ -1963,6 +2515,15 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
             chosen = named;
             out.note = out.note.replace("cadmpeg_model", &name);
         }
+    }
+    if o.native && tools::out_of_time() && out.result != "native" {
+        log("  the rebuild ran out of time: what wasn't rebuilt by then is imported".into());
+        out.note = if out.result == "imported" && !out.note.starts_with("INCOMPLETE") {
+            // (the last try's own reason is only that no time was left for it)
+            "too much detail to rebuild in the time allowed: brought in as a solid body".into()
+        } else {
+            format!("stopped trying to rebuild it after its time limit; {}", out.note)
+        };
     }
     // (a lone open body has its own note, INCOMPLETE)
     if !open.is_empty() && !out.note.starts_with("INCOMPLETE") {
