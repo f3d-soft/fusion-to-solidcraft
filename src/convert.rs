@@ -403,21 +403,31 @@ fn push_prefixed(cmds: &mut Vec<Value>, body_cmds: Vec<Value>, prefix: &str, ren
         if let Some(n) = c["params"]["name"].as_str().map(String::from) {
             c["params"]["name"] = json!(format!("{prefix}: {n}"));
         }
-        // (and a feature's reference to another by name: a coil's sketch)
-        if let Some(n) = c["params"]["sketch"].as_str().map(String::from) {
-            c["params"]["sketch"] = json!(format!("{prefix}: {n}"));
+        // (and a feature's reference to another by name: a coil's sketch, a sweep's path)
+        for key in ["sketch", "path_sketch"] {
+            if let Some(n) = c["params"][key].as_str().map(String::from) {
+                c["params"][key] = json!(format!("{prefix}: {n}"));
+            }
+        }
+        // (a loft's sections)
+        if let Some(secs) = c["params"]["sections"].as_array_mut() {
+            for sec in secs {
+                if let Some(n) = sec["sketch"].as_str().map(String::from) {
+                    sec["sketch"] = json!(format!("{prefix}: {n}"));
+                }
+            }
         }
         // (and a pattern's features)
         if let Some(fs) = c["params"]["features"].as_array().cloned() {
             c["params"]["features"] = json!(fs.iter().map(|v| v.as_str().map(|n| json!(format!("{prefix}: {n}"))).unwrap_or(v.clone())).collect::<Vec<_>>());
         }
         if let Some((from, to)) = rename {
-            for key in ["body_name", "body"] {
+            for key in ["body_name", "body", "target"] {
                 if c["params"][key] == from {
                     c["params"][key] = json!(to);
                 }
             }
-            for key in ["targets", "bodies"] {
+            for key in ["targets", "bodies", "tools"] {
                 if let Some(a) = c["params"][key].as_array().cloned() {
                     c["params"][key] = json!(a.iter().map(|v| if v == from { json!(to) } else { v.clone() }).collect::<Vec<_>>());
                 }
@@ -1201,18 +1211,24 @@ fn mend_rounds(o: &Options, work: &Path, mut cmds: Vec<Value>, way: usize) -> Ve
                 eprintln!("  {name}: {how}");
             }
         };
-        // an edge that isn't there any more, or has nothing to round
-        let body_of = e.split("): ").skip(1).collect::<Vec<_>>().join("): ");
-        let gone = ["is smooth", "no edge at", "equally near"].iter().any(|w| body_of.contains(w));
-        if gone {
+        // an edge that isn't there any more, or has nothing to round: which of the round's it is
+        let gone = |e: &str, c: &Value| -> Option<Option<usize>> {
+            let body_of = e.split("): ").skip(1).collect::<Vec<_>>().join("): ");
+            if !["is smooth", "no edge at", "equally near"].iter().any(|w| body_of.contains(w)) {
+                return None;
+            }
             let at = body_of.find("edge at [").map(|i| i + 9).or(body_of.find("edge at (").map(|i| i + 9)).or(body_of.find('[').map(|i| i + 1));
             let p = at.map(|i| nums(body_of[i..].split([']', ')']).next().unwrap_or(""))).unwrap_or_default();
             let edges = c["params"]["edges"].as_array().cloned().unwrap_or_default();
             if p.len() < 3 || edges.is_empty() {
-                break;
+                return Some(None);
             }
             let far = |v: &Value| (0..3).map(|i| (v[i].as_f64().unwrap_or(1e9) - p[i]).powi(2)).sum::<f64>();
-            let drop = (0..edges.len()).min_by(|a, b| far(&edges[*a]).total_cmp(&far(&edges[*b]))).unwrap_or(0);
+            Some((0..edges.len()).min_by(|a, b| far(&edges[*a]).total_cmp(&far(&edges[*b]))))
+        };
+        if let Some(which) = gone(&e, &c) {
+            let Some(drop) = which else { break };
+            let edges = c["params"]["edges"].as_array().cloned().unwrap_or_default();
             said("an edge already rounded, or with nothing to round, left out");
             if edges.len() == 1 {
                 cmds.remove(k);
@@ -1224,6 +1240,29 @@ fn mend_rounds(o: &Options, work: &Path, mut cmds: Vec<Value>, way: usize) -> Ve
         }
         let mut tries: Vec<(String, Vec<Value>, usize)> = Vec::new();
         let field = if c["command"] == "solid.fillet" { "radius" } else { "distance" };
+        // (a round taken on from the one before it, of the same radius: rolled as one, since the
+        // corner the first leaves can't take the second)
+        let same = |a: &Value| a["command"] == "solid.fillet" && a["params"]["radius"] == c["params"]["radius"] && a["params"]["body"] == c["params"]["body"];
+        if way == 0 && c["command"] == "solid.fillet" && k > 0 && same(&cmds[k - 1]) {
+            let mut c2 = cmds[k - 1].clone();
+            for e in c["params"]["edges"].as_array().into_iter().flatten() {
+                let all = c2["params"]["edges"].as_array_mut().unwrap();
+                if !all.contains(e) {
+                    all.push(e.clone());
+                }
+            }
+            c2["params"]["name"] = json!(format!("{} + {name}", c2["params"]["name"].as_str().unwrap_or("Round")));
+            for _ in 0..6 {
+                let mut v = cmds[..k - 1].to_vec();
+                v.push(c2.clone());
+                let Some(e2) = run(&v) else {
+                    tries.push(("made as one with the round before it".into(), v, k + 1));
+                    break;
+                };
+                let Some(Some(drop)) = gone(&e2, &c2).filter(|_| t0.elapsed() < limit) else { break };
+                c2["params"]["edges"].as_array_mut().unwrap().remove(drop);
+            }
+        }
         if let (Some(r), Some(m)) = (c["params"][field].as_f64(), e.split(" radius of ").nth(1).or(e.split("limits the radius to ").nth(1)).and_then(|x| nums(x).first().copied())) {
             if m < r && r - m < (r * 0.002).max(0.0015) {
                 let mut c2 = c.clone();
@@ -1699,7 +1738,7 @@ fn partial_replay(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &ve
         k -= 1;
     }
     let first = pre[..k].to_vec();
-    let made = first.iter().filter(|c| matches!(c["command"].as_str(), Some("solid.extrude" | "solid.revolve" | "solid.loft"))).count();
+    let made = first.iter().filter(|c| matches!(c["command"].as_str(), Some("solid.extrude" | "solid.revolve" | "solid.loft" | "solid.sweep"))).count();
     if made == 0 {
         return got;
     }
@@ -1748,7 +1787,7 @@ fn partial_from(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &veri
     let mut why = why;
     let mut mended = false;
     // (Fusion's own steps: a round made as cuts adds more, and those aren't counted)
-    let own: Vec<String> = pre.iter().filter(|c| matches!(c["command"].as_str(), Some("solid.extrude" | "solid.revolve" | "solid.loft"))).filter_map(|c| c["params"]["name"].as_str().map(String::from)).collect();
+    let own: Vec<String> = pre.iter().filter(|c| matches!(c["command"].as_str(), Some("solid.extrude" | "solid.revolve" | "solid.loft" | "solid.sweep"))).filter_map(|c| c["params"]["name"].as_str().filter(|n| !n.contains(" (trims the bend")).map(String::from)).collect();
     let (mut with_orig, all) = loop {
         let mut w = pre.clone();
         w.push(ins(step, "Original"));
@@ -1770,7 +1809,7 @@ fn partial_from(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &veri
                     }
                 }
                 let Some(k) = pre.iter().rposition(|c| c["command"].as_str().is_some_and(|x| x.starts_with("solid."))) else { return Err(e) };
-                let makes = |c: &Value| matches!(c["command"].as_str(), Some("solid.extrude" | "solid.revolve" | "solid.loft"));
+                let makes = |c: &Value| matches!(c["command"].as_str(), Some("solid.extrude" | "solid.revolve" | "solid.loft" | "solid.sweep"));
                 if !pre[..k].iter().any(makes) {
                     return Err(e);
                 }
