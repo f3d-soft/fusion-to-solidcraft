@@ -182,9 +182,10 @@ pub fn compare(orig: &Brep, skip: &[usize], patch_faces: &[usize], orig_m: &Meas
         .collect();
     let b = sigs(native, &in_patch);
     // (a round face the rebuild makes free-form, a swept rod's bend: its sampled points all on
-    // the original's surface count as that face)
-    let on_free = |s: &Sig| -> bool {
-        native.faces.iter().any(|f| {
+    // the original's surface count as that face; and the other way round, a drafted corner's round
+    // that the original holds free-form)
+    let on_free_of = |faces: &[Face], s: &Sig| -> bool {
+        faces.iter().any(|f| {
             matches!(f.surf, Surf::Other(_))
                 && f.mesh.len() >= 4
                 && f.mesh.iter().all(|(p, _)| match s {
@@ -202,9 +203,10 @@ pub fn compare(orig: &Brep, skip: &[usize], patch_faces: &[usize], orig_m: &Meas
                 })
         })
     };
+    let on_free = |s: &Sig| on_free_of(&native.faces, s);
     let missing: Vec<&Sig> = a.iter().filter(|s| !b.iter().any(|t| same(s, t)) && !on_free(s)).collect();
     let thread_sigs: Vec<Sig> = thread_cyls.iter().map(|(d, f, r)| Sig::Cyl { d: canon_dir(*d), f: line_foot(*f, canon_dir(*d)), r: *r }).collect();
-    let extra: Vec<&Sig> = b.iter().filter(|s| !all.iter().any(|t| same(s, t)) && !thread_sigs.iter().any(|t| same(s, t))).collect();
+    let extra: Vec<&Sig> = b.iter().filter(|s| !all.iter().any(|t| same(s, t)) && !thread_sigs.iter().any(|t| same(s, t)) && !(matches!(s, Sig::Torus { .. }) && on_free_of(&orig.faces, s))).collect();
     if !missing.is_empty() || !extra.is_empty() {
         if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
             for m in &missing {

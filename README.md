@@ -33,8 +33,10 @@ tapped and counterbored holes, pockets and slots.
   way or symmetric, drafted, or starting or ending on another face; new body, cut, join or
   intersect, through all or two ways, picking each sketch region as Fusion did), revolves,
   fillets and chamfers on the same edges, shells, offset faces, mirrors, circular patterns,
-  bodies combined, scaled or split by a plane, deleted faces, threads and text. The result is checked like any rebuild; a design with a step the
-  replay can't make yet (lofts, sweeps and others), or whose replay doesn't check, is
+  bodies combined, scaled or split by a plane, deleted faces, lofts between sketch outlines or flat
+  faces, threads and text. Steps on one body among several are followed too, such as a wheel split
+  into halves. The result is checked like any rebuild; a design with a step the
+  replay can't make yet (sweeps, lofts along rails or to a point, and others), or whose replay doesn't check, is
   recognised from its shape as before. A part that would otherwise come in imported keeps Fusion's first
   steps as features: the rest of the shape is added as fixed pieces, or imported after them.
 - **Mirrored pairs come out as one half.** A Fusion part kept as a body and its mirror
@@ -69,6 +71,7 @@ tapped and counterbored holes, pockets and slots.
   shank is made at the thread's major diameter. In a replayed design, a thread Fusion modelled
   is cut as a real thread and a cosmetic one stays cosmetic; *Make modelled threads cosmetic*
   (`--cosmetic-threads`) makes them all cosmetic. A thread SolidCraft can't cut is cosmetic too.
+  The result says when a modelled thread came in smooth, so it can be modelled before printing.
 - **Keeps text as text.** Fusion's engraved or raised sketch text comes across as editable
   SolidCraft text, with its words, font, height and angle, where the letters match the
   original's.
@@ -141,7 +144,7 @@ separate cadmpeg program is run), pinned to one commit (0.7.4+, `0bc96bf`):
 
 **What neither does yet.** Only part of Fusion's history is replayed (sketches, extrudes,
 revolves, fillets, chamfers, shells, offset faces, mirrors, circular patterns, combines, scales,
-plane splits, deleted faces, threads and text); a design with any other step is rebuilt from the finished shape. A newer cadmpeg that
+plane splits, deleted faces, lofts between outlines, threads and text); a design with any other step is rebuilt from the finished shape. A newer cadmpeg that
 reads more of Fusion's files can be taken by moving the pinned commit (see
 [cadmpeg](#cadmpeg) below).
 
@@ -276,14 +279,14 @@ Without the window: `f3dconvert --fastener <family id> <size> <length mm or -> <
 (family ids are in the data file, e.g. `iso4017 M8 30`, `ba_nut 8BA -`).
 
 What native mode doesn't do yet: cross-head recesses in a turned part, sockets whose drill
-point runs into their corners, swept and lofted shapes, inside rounded edges of a block's
+point runs into their corners, swept shapes, lofts along rails, to a point or closed into a ring, inside rounded edges of a block's
 pockets other than their upright corners, holes whose drill point breaks into a cavity, a threaded length with two
 diameters, free-form surfaces, pockets at an angle to the stock or with floors at several
 depths, and named parameters for the dimensions. A part recognised from its shape, rather than
 replayed, also has no threads cut as grooves and no patterns (each hole is its own feature). Rebuilt bodies of an assembly sit at the design's top level, not in their
 components. The timeline replay covers sketches, extrudes, revolves, fillets, chamfers,
-shells, offsets of flat and cylindrical faces, mirrors, circular patterns, combines that join
-every body or cut with all the others, scaled bodies, splits by a plane, deleted faces, threads and
+shells, offsets of flat and cylindrical faces, mirrors, circular patterns, combines, scaled
+bodies, splits by a plane, deleted faces, lofts between sketch outlines or flat faces, threads and
 text only.
 
 ## Files

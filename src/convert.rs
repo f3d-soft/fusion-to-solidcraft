@@ -834,6 +834,15 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
                 if k > 0 {
                     eprintln!("  {body}: rebuilt from the recogniser's plan {} (the earlier ones didn't build or check)", k + 1);
                 }
+                // (a size SolidCraft doesn't know has no cosmetic thread either: counted by its axis)
+                let mut axes: Vec<&([f64; 3], [f64; 3], f64)> = Vec::new();
+                for t in &plan.thread_radii {
+                    let same = |u: &&([f64; 3], [f64; 3], f64)| (0..3).all(|i| (t.0[i] - u.0[i]).abs() < 1e-3 && (t.1[i] - u.1[i]).abs() < 0.05);
+                    if !axes.iter().any(same) {
+                        axes.push(t);
+                    }
+                }
+                smoothed(plan.threads.len().max(axes.len()));
                 return Ok(x);
             }
             Err(e) => {
@@ -844,6 +853,14 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
         }
     }
     Err(first_plan_err.unwrap_or_else(|| "no plan".into()))
+}
+
+/// Fusion's modelled threads that the design being converted has as smooth (cosmetic) ones: those
+/// of every body rebuilt, which may be on several threads.
+static SMOOTHED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn smoothed(n: usize) {
+    SMOOTHED.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
 }
 
 /// How much the rebuild's letters must overlap the original's (SolidCraft's font is like
@@ -883,9 +900,17 @@ fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::M
             }
         };
         tried.push(cmds.clone());
+        if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+            let _ = std::fs::write(work.join(format!("replay-{}.json", tried.len())), serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap_or_default());
+        }
         let plan = replay_allowance(orig);
         let mut cmds = cmds;
         let mut checked = build_check(o, work, orig, orig_m, &plan, &json!({"commands": cmds}));
+        for _ in 0..4 {
+            let Some(whole) = checked.as_ref().err().and_then(|e| crate::replay::whole_sketch(&cmds, e)) else { break };
+            checked = build_check(o, work, orig, orig_m, &plan, &json!({"commands": whole}));
+            cmds = whole;
+        }
         // (several bodies made by one extrude, a region each: this one's regions alone)
         if checked.is_err() {
             if let Some(own) = crate::regions::only_its_own(&cmds, orig) {
@@ -915,6 +940,7 @@ fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::M
 fn model_threads(o: &Options, work: &Path, cmds: Vec<Value>, volume: f64) -> Vec<Value> {
     let threads = crate::replay::THREADS.with(|t| t.borrow().clone());
     if o.cosmetic_threads || threads.is_empty() {
+        smoothed(threads.iter().filter(|t| !t.cosmetic).count());
         return cmds;
     }
     let mut out = cmds.clone();
@@ -942,6 +968,7 @@ fn model_threads(o: &Options, work: &Path, cmds: Vec<Value>, volume: f64) -> Vec
     let off = got.filter(|_| !volume.is_nan()).map(|g| g - volume).filter(|d| d.abs() > (volume * 1e-3).max(0.02) + 0.1 * grooves);
     if let (true, Some(d)) = (r.ok, off) {
         eprintln!("  {n} thread(s) left cosmetic: cut by SolidCraft, the part is {d:.2} mm\u{b3} off the original");
+        smoothed(n);
         return cmds;
     }
     if r.ok {
@@ -949,6 +976,7 @@ fn model_threads(o: &Options, work: &Path, cmds: Vec<Value>, volume: f64) -> Vec
         out
     } else {
         eprintln!("  {n} thread(s) left cosmetic: SolidCraft couldn't cut them ({})", r.text.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim().chars().take(160).collect::<String>());
+        smoothed(n);
         cmds
     }
 }
@@ -1655,11 +1683,37 @@ fn split_halves(o: &Options, work: &Path, isc: &Path, bodies: &[(String, verify:
 /// are. Checked against the original as any rebuild. Gives the commands, how many solid steps
 /// were kept and where the replay stopped.
 fn partial_replay(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::Measure, cadir: &Path) -> Result<(Vec<Value>, usize, String, bool), String> {
-    let s = |p: &Path| p.to_string_lossy().replace('\\', "/");
-    let t = o.timeout;
     let d = read_json(cadir).ok_or("no timeline")?;
     let (pre, n, stop) = crate::replay::script_upto(&d, body)?;
     let why = stop.unwrap_or_else(|| "the check".into());
+    let got = partial_from(o, work, step, body, orig_m, pre.clone(), n, why);
+    // (steps that need a second body beside the first, or a loft: those before it alone, when all
+    // of them can't be used, or only for reference and those before it do shape the part)
+    let second = format!("{body} (");
+    let Some(mut k) = pre.iter().position(|c| c["params"]["body_name"].as_str().is_some_and(|b| b.starts_with(&second)) || c["command"] == "solid.loft").filter(|_| !matches!(got, Ok((.., true)))) else {
+        return got;
+    };
+    let what = if pre[k]["command"] == "solid.loft" { "the steps after it can't shape the part yet" } else { "a second body" };
+    let why = format!("{}: {what}", pre[k]["params"]["name"].as_str().unwrap_or("a step"));
+    while k > 0 && pre[k - 1]["command"].as_str().is_some_and(|x| x.starts_with("sketch.")) {
+        k -= 1;
+    }
+    let first = pre[..k].to_vec();
+    let made = first.iter().filter(|c| matches!(c["command"].as_str(), Some("solid.extrude" | "solid.revolve" | "solid.loft"))).count();
+    if made == 0 {
+        return got;
+    }
+    match partial_from(o, work, step, body, orig_m, first, made.min(n), why) {
+        Ok(p) if p.3 || got.is_err() => Ok(p),
+        _ => got,
+    }
+}
+
+/// `partial_replay` with the first `n` steps given, which stop because of `why`.
+#[allow(clippy::too_many_arguments)]
+fn partial_from(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::Measure, pre: Vec<Value>, n: usize, why: String) -> Result<(Vec<Value>, usize, String, bool), String> {
+    let s = |p: &Path| p.to_string_lossy().replace('\\', "/");
+    let t = o.timeout;
     let _ = std::fs::create_dir_all(work);
     let (fc, tsv) = face_table(o, step, work)?;
     let orig = brep::load(&fc, &tsv)?;
@@ -1694,7 +1748,7 @@ fn partial_replay(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &ve
     let mut why = why;
     let mut mended = false;
     // (Fusion's own steps: a round made as cuts adds more, and those aren't counted)
-    let own: Vec<String> = pre.iter().filter(|c| matches!(c["command"].as_str(), Some("solid.extrude" | "solid.revolve"))).filter_map(|c| c["params"]["name"].as_str().map(String::from)).collect();
+    let own: Vec<String> = pre.iter().filter(|c| matches!(c["command"].as_str(), Some("solid.extrude" | "solid.revolve" | "solid.loft"))).filter_map(|c| c["params"]["name"].as_str().map(String::from)).collect();
     let (mut with_orig, all) = loop {
         let mut w = pre.clone();
         w.push(ins(step, "Original"));
@@ -1716,7 +1770,7 @@ fn partial_replay(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &ve
                     }
                 }
                 let Some(k) = pre.iter().rposition(|c| c["command"].as_str().is_some_and(|x| x.starts_with("solid."))) else { return Err(e) };
-                let makes = |c: &Value| matches!(c["command"].as_str(), Some("solid.extrude" | "solid.revolve"));
+                let makes = |c: &Value| matches!(c["command"].as_str(), Some("solid.extrude" | "solid.revolve" | "solid.loft"));
                 if !pre[..k].iter().any(makes) {
                     return Err(e);
                 }
@@ -2451,6 +2505,7 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
             let one = bodies.len() == 1 && count == 1 && full.exists() && std::env::var_os("F3DCONVERT_NO_REPLAY").is_none();
             REPLAY_FROM.with(|r| *r.borrow_mut() = one.then(|| full.clone()));
             let _on = tools::rebuilding();
+            SMOOTHED.store(0, std::sync::atomic::Ordering::SeqCst);
             let mut made = native(o, &work, src, &step, &isc, &bodies, count, &specs, log);
             REPLAY_FROM.with(|r| *r.borrow_mut() = None);
             recognise::FUSION_FIRST.with(|g| g.borrow_mut().clear());
@@ -2502,6 +2557,11 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
                     } else {
                         out.result = "partial".into();
                         out.note = format!("{} of {} bodies rebuilt natively (named \"... (native)\"); the rest imported ({})", n.rebuilt, n.total, n.summary);
+                    }
+                    // (they look like threads in SolidCraft, but print or export as plain cylinders)
+                    let k = SMOOTHED.swap(0, std::sync::atomic::Ordering::SeqCst);
+                    if k > 0 {
+                        out.note += &format!("; {k} modelled thread(s) came in smooth: model them in SolidCraft before printing");
                     }
                 }
                 Err(e) => out.note = e,
