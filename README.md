@@ -76,6 +76,9 @@ tapped and counterbored holes, pockets and slots.
   SolidCraft text, with its words, font, height and angle, where the letters match the
   original's.
 - **Keeps assembly part names.** An `.f3z`'s linked parts get their Fusion names back.
+- **Keeps hidden parts hidden.** Components hidden in the Fusion design are in the SolidCraft
+  design too, hidden. Rebuilt ones are in folders at its top level named after their component:
+  the eye on a folder shows them again. A STEP written beside the design has them all, shown.
 - **Makes standard fasteners** (second page of the window): metric ISO, inch ASME and BA
   (BS 93) screws, bolts, nuts and washers, as native SolidCraft parts.
 - **Makes drawing sets** (`tools/drawings`, Python): fully dimensioned A4 sets of a

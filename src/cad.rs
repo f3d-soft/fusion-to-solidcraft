@@ -280,6 +280,7 @@ pub fn to_step(src: &Path, out: &Path, timeout: std::time::Duration) -> Result<(
     let (src, out) = (src.to_path_buf(), out.to_path_buf());
     guarded(timeout, move || {
         let mut d = load(&src, depth_for(Format::Step))?;
+        d.note_placements();
         d.drop_hidden();
         d.outer_shells_first();
         d.fill_lost_faces();
@@ -503,6 +504,39 @@ pub fn hidden_left_out() -> usize {
 }
 static HIDDEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The placements the last file `to_step` read says to hide or to show, each with the chain of
+/// occurrence ids that names it, the hidden part's own last: one id where the part is hidden
+/// wherever its component is, more where it is so only inside the placements named before it.
+pub fn placements_shown() -> Vec<(Vec<String>, bool)> {
+    PLACES.lock().unwrap().clone()
+}
+static PLACES: std::sync::Mutex<Vec<(Vec<String>, bool)>> = std::sync::Mutex::new(Vec::new());
+
+impl Doc {
+    /// What `placements_shown` gives. STEP says which components are hidden (INVISIBILITY), but
+    /// SolidCraft doesn't read that, nor can STEP say it of a part inside one placement only.
+    fn note_placements(&self) {
+        let mut out: Vec<(Vec<String>, bool)> = Vec::new();
+        for o in &self.ir.model.occurrences {
+            if o.visible == Some(false) {
+                out.push((vec![o.id.to_string()], false));
+            }
+            for n in o.overrides.iter().filter(|n| n.visible.is_some()) {
+                let path = serde_json::to_value(&n.path).unwrap_or_default();
+                let ids: Option<Vec<String>> = path.as_array().map(|p| p.iter().map(|s| s["occurrence"]["value"].as_str().map(String::from)).collect()).unwrap_or(None);
+                if let Some(ids) = ids.filter(|i| !i.is_empty()) {
+                    out.push((std::iter::once(o.id.to_string()).chain(ids).collect(), n.visible == Some(true)));
+                }
+            }
+        }
+        // (nothing to do where nothing is hidden)
+        if out.iter().all(|(_, shown)| *shown) {
+            out.clear();
+        }
+        *PLACES.lock().unwrap() = out;
+    }
+}
+
 impl Doc {
     /// Leave out the bodies the source file hides (`visible: false`): a Fusion design's stored
     /// frame (an earlier state kept with its history, a second copy of the part at another
@@ -541,6 +575,7 @@ pub fn to_step_at_origin(src: &Path, out: &Path, timeout: std::time::Duration) -
     let (src, out) = (src.to_path_buf(), out.to_path_buf());
     guarded(timeout, move || {
         let mut d = load(&src, depth_for(Format::Step))?;
+        d.note_placements();
         d.drop_hidden();
         d.outer_shells_first();
         d.fill_lost_faces();

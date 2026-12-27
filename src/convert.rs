@@ -1671,6 +1671,180 @@ fn fusion_body_names(o: &Options, work: &Path, sc: &Path, src: &Path) -> Option<
     ((r.ok || unmeasured_only(&r)) && out.exists()).then_some((out, name))
 }
 
+/// A design's components as SolidCraft lists them: its bodies, and the placements in it as
+/// (occurrence id, its name, the component placed).
+struct Tree(std::collections::HashMap<u64, (String, Vec<String>, Vec<(u64, String, u64)>)>);
+
+/// One placement in the tree: its occurrence ids and their names from the design down.
+struct Place {
+    ids: Vec<u64>,
+    names: Vec<String>,
+    component: u64,
+}
+
+impl Tree {
+    fn of(list: &Value) -> Option<Tree> {
+        let all = list["components"].as_array()?;
+        // (a component's `occurrences` are where it is placed; `children`, what is placed in it)
+        let mut placed: std::collections::HashMap<u64, (String, u64)> = Default::default();
+        for c in all {
+            for o in c["occurrences"].as_array().into_iter().flatten() {
+                placed.insert(o["id"].as_u64()?, (o["name"].as_str()?.to_string(), c["id"].as_u64()?));
+            }
+        }
+        let mut out = std::collections::HashMap::new();
+        for c in all {
+            let bodies = c["bodies"].as_array()?.iter().filter_map(|b| b.as_str().map(String::from)).collect();
+            let children = c["children"].as_array()?.iter().filter_map(|i| i.as_u64()).filter_map(|i| placed.get(&i).map(|(n, k)| (i, n.clone(), *k))).collect();
+            out.insert(c["id"].as_u64()?, (c["name"].as_str().unwrap_or("").to_string(), bodies, children));
+        }
+        Some(Tree(out))
+    }
+
+    /// Every placement, each before those inside it.
+    fn places(&self) -> Vec<Place> {
+        fn walk(t: &Tree, at: Place, out: &mut Vec<Place>) {
+            if at.ids.len() > 64 || out.len() > 100_000 {
+                return;
+            }
+            let children = t.0.get(&at.component).map(|c| c.2.clone()).unwrap_or_default();
+            let (ids, names) = (at.ids.clone(), at.names.clone());
+            out.push(at);
+            for (i, n, k) in children {
+                let with = |v: &[u64]| v.iter().copied().chain([i]).collect();
+                walk(t, Place { ids: with(&ids), names: names.iter().cloned().chain([n]).collect(), component: k }, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, Place { ids: vec![], names: vec![], component: 0 }, &mut out);
+        out
+    }
+}
+
+/// Which of `names` (a placement's, from the design down) the rules hide: the longest chain
+/// that ends it decides, and what holds it hides it too. The number of names down to the
+/// innermost hidden one; None when it shows.
+fn hidden_at(names: &[String], rules: &[(Vec<String>, bool)]) -> Option<usize> {
+    (1..=names.len()).rev().find(|&n| rules.iter().filter(|(c, _)| names[..n].ends_with(c)).max_by_key(|(c, _)| c.len()).is_some_and(|(_, shown)| !shown))
+}
+
+/// The names a STEP file gives its placements, by their ids in it.
+fn placement_names(step: &Path) -> std::collections::HashMap<String, String> {
+    use std::io::BufRead;
+    let mut out = std::collections::HashMap::new();
+    let Ok(f) = std::fs::File::open(step) else { return out };
+    for l in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+        let Some((_, rest)) = l.split_once("NEXT_ASSEMBLY_USAGE_OCCURRENCE('") else { continue };
+        let mut p = rest.split("','");
+        if let (Some(id), Some(name)) = (p.next(), p.next()) {
+            out.insert(id.replace("''", "'"), name.replace("''", "'"));
+        }
+    }
+    out
+}
+
+/// The components Fusion hides hidden in the finished design too: SolidCraft's import shows
+/// everything a STEP holds. A component's own bodies hide with it; a rebuilt one, which sits at
+/// the design's top level, goes in a folder there named after the component, and the folder is
+/// hidden, so one click on it shows them all again. Returns the design with them hidden and
+/// how many bodies that is; None when the source hides nothing (or it couldn't be done, logged).
+fn hide_as_drawn(o: &Options, work: &Path, sc: &Path, step: &Path, log: &dyn Fn(String)) -> Option<(PathBuf, usize)> {
+    let rules = cad::placements_shown();
+    if rules.is_empty() {
+        return None;
+    }
+    let named = placement_names(step);
+    // (a component with no bodies isn't in the STEP)
+    let rules: Vec<(Vec<String>, bool)> = rules.into_iter().filter_map(|(c, shown)| Some((c.iter().map(|i| named.get(i).cloned()).collect::<Option<Vec<_>>>()?, shown))).collect();
+    match hide_parts(o, work, sc, &rules) {
+        Ok(None) => None,
+        Ok(Some((out, n))) => {
+            log(format!("  {n} bod{} hidden, as in the source design", if n == 1 { "y" } else { "ies" }));
+            Some((out, n))
+        }
+        Err(e) => {
+            log(format!("  warning: the parts hidden in the source design are shown ({e})"));
+            None
+        }
+    }
+}
+
+fn hide_parts(o: &Options, work: &Path, sc: &Path, rules: &[(Vec<String>, bool)]) -> Result<Option<(PathBuf, usize)>, String> {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    // a script's steps run on a design: their results
+    let run = |script: &str, cmds: Value, on: &Path, save: Option<&Path>| -> Result<Vec<Value>, String> {
+        let (f, res) = (work.join(format!("{script}.json")), work.join(format!("{script}.results.json")));
+        std::fs::write(&f, serde_json::to_vec(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
+        let (fs, ons, rs, svs) = (s(&f), s(on), s(&res), save.map(s));
+        let mut args = vec!["run", &fs, "--in", &ons, "--results", "--json-out", &rs, "--quiet", "--allow-errors"];
+        if let Some(sv) = &svs {
+            args.extend(["--save", sv]);
+        }
+        let r = tools::run(&o.sc_cli, &args, work, o.timeout);
+        let done = read_json(&res).and_then(|v| v.as_array().or_else(|| v["results"].as_array()).cloned()).filter(|a| a.len() == cmds.as_array().map_or(0, |c| c.len()));
+        match done {
+            Some(a) if save.is_none_or(|p| p.exists()) => Ok(a),
+            _ => Err(r.text.lines().rev().find(|l| l.contains("error")).unwrap_or("SolidCraft gave no answer").trim().chars().take(200).collect()),
+        }
+    };
+    let list = || json!([{"command": "component.list", "params": {"compact": true, "bodies": true}}]);
+    let import = work.join("import.sc");
+    let (now, before) = std::thread::scope(|sp| {
+        let b = sp.spawn(|| import.exists().then(|| run("hide-import", list(), &import, None)));
+        (run("hide-list", list(), sc, None), b.join().ok().flatten())
+    });
+    let now = Tree::of(&now?[0]).ok_or("its components couldn't be read")?;
+    let places = now.places();
+    let paths: Vec<&Vec<u64>> = places.iter().filter(|p| hidden_at(&p.names, rules) == Some(p.names.len()) && !p.names.is_empty()).map(|p| &p.ids).collect();
+    let mut n: usize = places.iter().filter(|p| hidden_at(&p.names, rules).is_some()).map(|p| now.0.get(&p.component).map_or(0, |c| c.1.len())).sum();
+    // the rebuilt bodies, by the component each was in: (its placement, its name, the bodies)
+    let mut folders: Vec<(Vec<String>, String, Vec<String>)> = Vec::new();
+    if let Some(before) = before {
+        let before = Tree::of(&before?[0]).ok_or("the import's components couldn't be read")?;
+        let mut top: std::collections::HashSet<&String> = now.0.get(&0).map(|c| c.1.iter().collect()).unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        let places = before.places();
+        for p in &places {
+            // (a component's bodies have their own names in its first placement; in the others
+            // the placement's path follows the name)
+            let first = seen.insert(p.component);
+            let Some(k) = hidden_at(&p.names, rules) else { continue };
+            for b in before.0.get(&p.component).map(|c| c.1.as_slice()).unwrap_or_default() {
+                let was = if first { b.clone() } else { format!("{b} ({})", p.names.join("/")) };
+                let Some(body) = top.take(&recognise::native_body_name(&was)) else { continue };
+                let at = &p.names[..k];
+                let i = folders.iter().position(|f| f.0 == at).unwrap_or_else(|| {
+                    let c = places.iter().find(|q| q.names == at).and_then(|q| before.0.get(&q.component)).map(|c| c.0.chars().take(128).collect::<String>());
+                    folders.push((at.to_vec(), c.filter(|c| !c.trim().is_empty()).unwrap_or_else(|| "Hidden".into()), Vec::new()));
+                    folders.len() - 1
+                });
+                folders[i].2.push(body.clone());
+                n += 1;
+            }
+        }
+    }
+    if n == 0 && paths.is_empty() {
+        return Ok(None);
+    }
+    let mut cmds: Vec<Value> = Vec::new();
+    if !paths.is_empty() {
+        cmds.push(json!({"command": "browser.visibility", "params": {"visible": false, "paths": paths}}));
+    }
+    cmds.extend(folders.iter().map(|(_, name, bodies)| json!({"command": "browser.group", "params": {"folder": "bodies", "component": 0, "name": name, "items": bodies}})));
+    let mut out = work.join("hidden.sc");
+    let made = run("hide", json!(cmds), sc, Some(&out))?;
+    if !folders.is_empty() {
+        let eyes: Vec<String> = made.iter().filter_map(|r| r["group"].as_u64()).map(|g| format!("c0/g{g}")).collect();
+        if eyes.len() != folders.len() {
+            return Err("the folders for them couldn't be made".into());
+        }
+        let last = work.join("hidden-folders.sc");
+        run("hide-folders", json!([{"command": "browser.visibility", "params": {"visible": false, "tree_folders": eyes}}]), &out, Some(&last))?;
+        out = last;
+    }
+    Ok(Some((out, n)))
+}
+
 /// A two-body design whose timeline ends by mirroring one body as the other (a casting pattern's
 /// two halves): either half rebuilt (Fusion's timeline up to the mirror, the recogniser, or the
 /// partial replay), the mirror added, the mirrored body checked against the other half.
@@ -2722,6 +2896,10 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
             out.note = out.note.replace("cadmpeg_model", &name);
         }
     }
+    if let Some((hidden, n)) = hide_as_drawn(o, &work, &chosen, &step, log) {
+        chosen = hidden;
+        out.note = format!("{}; {n} bod{} hidden, as in the source design", out.note, if n == 1 { "y" } else { "ies" });
+    }
     if o.native && tools::out_of_time() && out.result != "native" {
         log("  the rebuild ran out of time: what wasn't rebuilt by then is imported".into());
         out.note = if out.result == "imported" && !out.note.starts_with("INCOMPLETE") {
@@ -2844,6 +3022,20 @@ fn linked_designs(src: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{import_differs, open_bodies, verify::Measure};
+
+    #[test]
+    fn a_hidden_part_is_hidden_only_where_fusion_hides_it() {
+        let v = |t: &str| t.split('/').map(String::from).collect::<Vec<_>>();
+        // part b hidden inside the first copy of a linked design, a clamp hidden everywhere but
+        // inside the second jig
+        let rules = [(v("x1/b"), false), (v("clamp"), false), (v("jig2/clamp"), true)];
+        assert_eq!(super::hidden_at(&v("top/x1/b"), &rules), Some(3));
+        assert_eq!(super::hidden_at(&v("top/x1/b/bolt"), &rules), Some(3));
+        assert_eq!(super::hidden_at(&v("top/x2/b"), &rules), None);
+        assert_eq!(super::hidden_at(&v("top/jig1/clamp"), &rules), Some(3));
+        assert_eq!(super::hidden_at(&v("top/jig2/clamp"), &rules), None);
+        assert_eq!(super::hidden_at(&v("top/x1"), &rules), None);
+    }
 
     #[test]
     fn a_part_that_new_sizes_harm_is_found() {
