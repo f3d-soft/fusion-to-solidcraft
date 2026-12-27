@@ -704,7 +704,7 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
     // Fusion's own timeline first, replayed step by step, when it can be; checked as any rebuild
     if let Some(cadir) = REPLAY_FROM.with(|r| r.borrow().clone()).filter(|_| ONE_OF_MANY.with(|m| m.get())) {
         // (one body of several: each way the timeline might make it, until one checks)
-        if let Some(cmds) = read_json(&cadir).and_then(|d| replay_one_of(o, work, &orig, orig_m, body, &d)) {
+        if let Some(cmds) = crate::replay::design(&cadir).and_then(|d| replay_one_of(o, work, &orig, orig_m, body, &d)) {
             return Ok((cmds, 0, 0, 0));
         }
     } else if let Some(cadir) = REPLAY_FROM.with(|r| r.borrow().clone()) {
@@ -714,7 +714,7 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
                 break;
             }
             crate::replay::OUTLINES.with(|x| x.set(outlined));
-            let made = read_json(&cadir).ok_or_else(|| "no timeline".to_string()).and_then(|d| crate::replay::script(&d, body));
+            let made = crate::replay::design(&cadir).ok_or_else(|| "no timeline".to_string()).and_then(|d| crate::replay::script(&d, body));
             crate::replay::OUTLINES.with(|x| x.set(false));
             match made {
                 Ok(cmds) => {
@@ -730,7 +730,7 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
                     if made.is_err() && began.elapsed() < Duration::from_secs(60) {
                         crate::replay::OUTLINES.with(|x| x.set(outlined));
                         crate::replay::FINE.with(|x| x.set(true));
-                        let fine = read_json(&cadir).and_then(|d| crate::replay::script(&d, body).ok());
+                        let fine = crate::replay::design(&cadir).and_then(|d| crate::replay::script(&d, body).ok());
                         crate::replay::FINE.with(|x| x.set(false));
                         crate::replay::OUTLINES.with(|x| x.set(false));
                         if let Some(fine) = fine.filter(|f| *f != cmds) {
@@ -819,7 +819,7 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
                     }
                     // (a body the timeline made beside another, since joined, cut away or removed)
                     if e.contains("a second body") {
-                        if let Some(cmds) = read_json(&cadir).and_then(|d| replay_one_of(o, work, &orig, orig_m, body, &d)) {
+                        if let Some(cmds) = crate::replay::design(&cadir).and_then(|d| replay_one_of(o, work, &orig, orig_m, body, &d)) {
                             return Ok((cmds, 0, 0, 0));
                         }
                     }
@@ -1722,7 +1722,7 @@ fn split_halves(o: &Options, work: &Path, isc: &Path, bodies: &[(String, verify:
 /// are. Checked against the original as any rebuild. Gives the commands, how many solid steps
 /// were kept and where the replay stopped.
 fn partial_replay(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::Measure, cadir: &Path) -> Result<(Vec<Value>, usize, String, bool), String> {
-    let d = read_json(cadir).ok_or("no timeline")?;
+    let d = crate::replay::design(cadir).ok_or("no timeline")?;
     let (pre, n, stop) = crate::replay::script_upto(&d, body)?;
     let why = stop.unwrap_or_else(|| "the check".into());
     let got = partial_from(o, work, step, body, orig_m, pre.clone(), n, why);

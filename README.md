@@ -29,14 +29,15 @@ tapped and counterbored holes, pockets and slots.
   counterbores, tapped holes, threads, pockets, slots, bosses, flats, chamfers and fillets)
   and builds the body again from those.
 - **Replays Fusion's timeline.** A one-body Fusion design is first rebuilt the way Fusion
-  built it, step by step from its own timeline: its sketches on their planes, extrudes (one
+  built it, step by step from its own timeline: its sketches on their planes (and 3D sketches
+  drawn on a plane), extrudes (one
   way or symmetric, drafted, or starting or ending on another face; new body, cut, join or
   intersect, through all or two ways, picking each sketch region as Fusion did), revolves,
   fillets and chamfers on the same edges, shells, offset faces, mirrors, circular patterns,
   bodies combined, scaled or split by a plane, deleted faces, sweeps along a sketched path, lofts between sketch outlines or flat
   faces, threads and text. Steps on one body among several are followed too, such as a wheel split
   into halves. The result is checked like any rebuild; a design with a step the
-  replay can't make yet (sweeps of part of a path or along rails, lofts along rails or to a point, and others), or whose replay doesn't check, is
+  replay can't make yet (3D sketches that leave their plane, sweeps of part of a path or along rails, lofts along rails or to a point, and others), or whose replay doesn't check, is
   recognised from its shape as before. A part that would otherwise come in imported keeps Fusion's first
   steps as features: the rest of the shape is added as fixed pieces, or imported after them.
 - **Mirrored pairs come out as one half.** A Fusion part kept as a body and its mirror
