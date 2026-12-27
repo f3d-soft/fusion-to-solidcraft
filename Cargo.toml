@@ -27,6 +27,7 @@ cadmpeg-ir = { git = "https://github.com/cadmpeg/cadmpeg", rev = "b01c2dce9619cf
 cadmpeg-container = { git = "https://github.com/cadmpeg/cadmpeg", rev = "b01c2dce9619cf34d79c1577ccaabe1f649dd1e1" }
 cadmpeg-measure = { git = "https://github.com/cadmpeg/cadmpeg", rev = "b01c2dce9619cf34d79c1577ccaabe1f649dd1e1" }
 cadmpeg-tessellate = { git = "https://github.com/cadmpeg/cadmpeg", rev = "b01c2dce9619cf34d79c1577ccaabe1f649dd1e1" }
+cadmpeg-codec-f3d = { git = "https://github.com/cadmpeg/cadmpeg", rev = "b01c2dce9619cf34d79c1577ccaabe1f649dd1e1" }
 
 [profile.release]
 strip = true

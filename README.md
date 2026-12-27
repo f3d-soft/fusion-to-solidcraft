@@ -121,7 +121,7 @@ converter of native CAD files. f3d2sc could not exist without it: cadmpeg is wha
 Fusion's own file format. f3d2sc builds on it and adds what is needed to land the result in
 SolidCraft as an editable design.
 
-**What f3d2sc takes from cadmpeg.** Six of its library crates, built into the app (no
+**What f3d2sc takes from cadmpeg.** Seven of its library crates, built into the app (no
 separate cadmpeg program is run), pinned to one commit (0.7.18, `b01c2dc`):
 
 | Crate | Used for |
@@ -132,6 +132,7 @@ separate cadmpeg program is run), pinned to one commit (0.7.18, `b01c2dc`):
 | `cadmpeg-container` | reading the file's container (the detection prefix) |
 | `cadmpeg-measure` | measuring each face: its kind (plane, cylinder, cone...), axis, radius, area |
 | `cadmpeg-tessellate` | meshing the bodies for the *View part* 3D view |
+| `cadmpeg-codec-f3d` | reading a Fusion file with all its records kept, to tell the parts it still shows though a record hides them |
 
 **What f3d2sc adds.**
 
@@ -314,11 +315,11 @@ text only.
 
 ## cadmpeg
 
-cadmpeg (github.com/cadmpeg/cadmpeg, Apache-2.0) is linked in as six of its crates
+cadmpeg (github.com/cadmpeg/cadmpeg, Apache-2.0) is linked in as seven of its crates
 (`cadmpeg-registry` with only its `f3d`, `step`, `alibre` and `sat` codecs, `-core`, `-ir`, `-container`,
-`-measure`, `-tessellate`), pinned in `Cargo.toml` to one commit (0.7.18, `b01c2dc`); Cargo fetches them
+`-measure`, `-tessellate`, `-codec-f3d`), pinned in `Cargo.toml` to one commit (0.7.18, `b01c2dc`); Cargo fetches them
 from GitHub on the first build. A newer cadmpeg reads more of Fusion's files; to take one,
-move the `rev` of all six in `Cargo.toml` and `CADMPEG_REV` in `build.rs` together, rebuild,
+move the `rev` of all seven in `Cargo.toml` and `CADMPEG_REV` in `build.rs` together, rebuild,
 and run the regression set. Until then nothing about cadmpeg changes.
 
 Settings: `%APPDATA%\Fusion to SolidCraft\config.ini`.

@@ -1295,6 +1295,7 @@ dependencies = [
 name = "f3dconvert"
 version = "2.12.0"
 dependencies = [
+ "cadmpeg-codec-f3d",
  "cadmpeg-container",
  "cadmpeg-core",
  "cadmpeg-ir",

@@ -280,7 +280,7 @@ pub fn to_step(src: &Path, out: &Path, timeout: std::time::Duration) -> Result<(
     let (src, out) = (src.to_path_buf(), out.to_path_buf());
     guarded(timeout, move || {
         let mut d = load(&src, depth_for(Format::Step))?;
-        d.note_placements();
+        d.note_placements(&src);
         d.drop_hidden();
         d.not_only_a_mesh()?;
         d.outer_shells_first();
@@ -525,10 +525,12 @@ impl Doc {
 
     /// What `placements_shown` gives. STEP says which components are hidden (INVISIBILITY), but
     /// SolidCraft doesn't read that, nor can STEP say it of a part inside one placement only.
-    fn note_placements(&self) {
+    fn note_placements(&self, src: &Path) {
         let mut out: Vec<(Vec<String>, bool)> = Vec::new();
+        let hidden = self.ir.model.occurrences.iter().any(|o| o.visible == Some(false));
+        let moved = if hidden { hidden_before_a_move(src) } else { Default::default() };
         for o in &self.ir.model.occurrences {
-            if o.visible == Some(false) {
+            if o.visible == Some(false) && !moved.contains(o.id.as_str()) {
                 out.push((vec![o.id.to_string()], false));
             }
             for n in o.overrides.iter().filter(|n| n.visible.is_some()) {
@@ -545,6 +547,74 @@ impl Doc {
         }
         *PLACES.lock().unwrap() = out;
     }
+}
+
+/// The occurrences cadmpeg takes for hidden that Fusion shows: hidden once, then moved into another
+/// component. Fusion keeps the record that hid it, which names the place it was in then (Y Axis /
+/// Rail, for a rail that is in Y Axis / Left now), and no longer goes by it; cadmpeg asks only that
+/// the part is somewhere inside what the record names. Empty when it can't be told.
+fn hidden_before_a_move(src: &Path) -> std::collections::HashSet<String> {
+    use std::collections::{HashMap, HashSet};
+    let mut out = HashSet::new();
+    let Some(ir) = with_all_records(src) else { return out };
+    let Some(f3d) = ir.native.namespace_any("f3d") else { return out };
+    let rows = |arena: &str| f3d.arena_as::<serde_json::Value>(arena).unwrap_or_default();
+    // each record: the placement it hides and those it names around it, by their records' numbers
+    let mut records: HashMap<(String, u64), Vec<Vec<u64>>> = HashMap::new();
+    for r in rows("design_hidden_occurrences") {
+        let around = r["ancestors"].as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).collect::<Vec<_>>());
+        if let (Some(s), Some(t), Some(a), "Target") = (r["stream"].as_str(), r["target"].as_u64(), around, r["part"].as_str().unwrap_or("")) {
+            records.entry((s.to_string(), t)).or_default().push(a);
+        }
+    }
+    if records.is_empty() {
+        return out;
+    }
+    let numbers: HashMap<String, u64> = rows("design_component_occurrences").iter().filter_map(|r| Some((r["id"].as_str()?.to_string(), r["record_index"].as_u64()?))).collect();
+    // a placement's record: its design's stream and its number there
+    let record = |o: &cadmpeg_ir::products::Occurrence| {
+        let id = o.native_ref.as_ref()?.as_str();
+        Some((id.rsplit_once(":design-component-occurrence#")?.0.to_string(), *numbers.get(id)?))
+    };
+    // the placement each one is in, where its component is placed once
+    let m = &ir.model;
+    let mut inside: HashMap<&str, &str> = HashMap::new();
+    for p in &m.product_definitions {
+        for o in &p.occurrences {
+            inside.insert(o.as_str(), p.id.as_str());
+        }
+    }
+    let mut placed: HashMap<&str, Vec<&cadmpeg_ir::products::Occurrence>> = HashMap::new();
+    for o in &m.occurrences {
+        placed.entry(o.prototype.as_str()).or_default().push(o);
+    }
+    let around = |o: &cadmpeg_ir::products::Occurrence| match placed.get(inside.get(o.id.as_str())?)?.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    };
+    for o in m.occurrences.iter().filter(|o| o.visible == Some(false)) {
+        let Some(named) = record(o).and_then(|r| records.get(&r)) else { continue };
+        let Some((stream, next)) = around(o).and_then(&record) else { continue };
+        let here = record(o).is_some_and(|r| r.0 == stream);
+        if here && named.iter().all(|a| left_behind(a, next)) {
+            out.insert(o.id.to_string());
+        }
+    }
+    out
+}
+
+/// Whether a record of a hidden part names a place it isn't in any more: it names those around
+/// the part from the outside in, and the last of them isn't the one the part is in now (`next`).
+fn left_behind(around: &[u64], next: u64) -> bool {
+    around.last().is_some_and(|last| *last != next)
+}
+
+/// A Fusion file read with every record of its own kept, those cadmpeg otherwise drops once read.
+fn with_all_records(src: &Path) -> Option<CadIr> {
+    let options = options(depth_for(Format::Step).with_native(cadmpeg_core::decode::NativeDemand::All));
+    let mut file = File::open(src).ok()?;
+    let full = cadmpeg_codec_f3d::F3dCodec.decode_full_native(&mut file, &options).ok()?;
+    Some(full.into_parts().0)
 }
 
 impl Doc {
@@ -585,7 +655,7 @@ pub fn to_step_at_origin(src: &Path, out: &Path, timeout: std::time::Duration) -
     let (src, out) = (src.to_path_buf(), out.to_path_buf());
     guarded(timeout, move || {
         let mut d = load(&src, depth_for(Format::Step))?;
-        d.note_placements();
+        d.note_placements(&src);
         d.drop_hidden();
         d.not_only_a_mesh()?;
         d.outer_shells_first();
@@ -798,6 +868,15 @@ impl Doc {
 #[cfg(test)]
 mod tests {
     use super::is_mesh;
+
+    #[test]
+    fn a_part_moved_since_it_was_hidden_is_told() {
+        // Y Axis (1) / Left (2) / Rail, hidden when it was in Y Axis itself
+        assert!(super::left_behind(&[1], 2));
+        // hidden where it is; and right under the design, where a record names nothing around it
+        assert!(!super::left_behind(&[1, 2], 2));
+        assert!(!super::left_behind(&[], 2));
+    }
 
     #[test]
     fn the_outside_of_a_hollow_part_is_told_from_its_cavity() {
