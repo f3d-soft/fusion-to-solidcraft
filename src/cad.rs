@@ -281,6 +281,8 @@ pub fn to_step(src: &Path, out: &Path, timeout: std::time::Duration) -> Result<(
     guarded(timeout, move || {
         let mut d = load(&src, depth_for(Format::Step))?;
         d.drop_hidden();
+        d.outer_shells_first();
+        d.fill_lost_faces();
         UNREAD.store(d.count_unread(), std::sync::atomic::Ordering::Relaxed);
         SOLIDS.store(d.solid_count(), std::sync::atomic::Ordering::Relaxed);
         FACETS.store(d.mesh_facets(), std::sync::atomic::Ordering::Relaxed);
@@ -375,6 +377,125 @@ impl Doc {
     }
 }
 
+impl Doc {
+    /// Put each hollow solid's outside first among its shells, as a STEP needs it: Fusion can
+    /// list a cavity before it (a bearing block round its ring of balls), and SolidCraft then
+    /// has a solid of less than nothing. The outside is the shell whose box holds the others'.
+    pub fn outer_shells_first(&mut self) {
+        use cadmpeg_ir::topology::BodyKind;
+        use std::collections::{HashMap, HashSet};
+        let g = &self.ir.geometry;
+        let solids: HashSet<_> = g.bodies.iter().filter(|b| b.kind == BodyKind::Solid).map(|b| &b.id).collect();
+        let hollow = |r: &cadmpeg_ir::topology::Region| r.unstated.is_none() && solids.contains(&r.body) && r.stated_shells().count() > 1;
+        let shells: HashSet<_> = g.regions.iter().filter(|r| hollow(r)).flat_map(|r| r.stated_shells().cloned()).collect();
+        if shells.is_empty() {
+            return;
+        }
+        // each of these shells' box, from the ends of its edges
+        let points: HashMap<_, _> = g.points.iter().map(|p| (&p.id, p.position())).collect();
+        let at: HashMap<_, _> = g.vertices.iter().filter_map(|v| Some((&v.id, *points.get(&v.point)?))).collect();
+        let edges: HashMap<_, _> = g.edges.iter().map(|e| (&e.id, e)).collect();
+        let of_loop: HashMap<_, _> = g.faces.iter().filter(|f| shells.contains(&f.shell)).flat_map(|f| f.loops.stated().map(|l| (l.clone(), f.shell.clone()))).collect();
+        let mut boxes: HashMap<_, [f64; 6]> = HashMap::new();
+        for c in &g.coedges {
+            let (Some(shell), Some(e)) = (of_loop.get(&c.owner_loop), edges.get(&c.edge)) else { continue };
+            for p in [e.start(), e.end()].into_iter().flatten().filter_map(|v| at.get(v)) {
+                let b = boxes.entry(shell.clone()).or_insert([f64::MAX, f64::MAX, f64::MAX, f64::MIN, f64::MIN, f64::MIN]);
+                for (k, x) in [p.x, p.y, p.z].into_iter().enumerate() {
+                    b[k] = b[k].min(x);
+                    b[k + 3] = b[k + 3].max(x);
+                }
+            }
+        }
+        for r in &mut self.ir.geometry.regions {
+            let list: Vec<_> = r.stated_shells().cloned().collect();
+            if r.unstated.is_some() || !list.iter().all(|s| shells.contains(s)) {
+                continue;
+            }
+            let Some(bs) = list.iter().map(|s| boxes.get(s).copied()).collect::<Option<Vec<_>>>() else { continue };
+            if let Some(i) = outside(&bs).filter(|i| *i > 0) {
+                let mut list = list;
+                let outer = list.remove(i);
+                list.insert(0, outer);
+                r.set_shells(list);
+            }
+        }
+    }
+}
+
+impl Doc {
+    /// Give the faces the STEP writer would leave out their exact surface, where it is a curve
+    /// drawn along a straight line (the writer samples such a surface, and gives up on one its
+    /// edges cut short). Left out, a solid is written as an open surface with holes.
+    pub fn fill_lost_faces(&mut self) {
+        use cadmpeg_ir::geometry::nurbs::{NurbsSurface, NurbsSurfaceAxis, NurbsSurfaceLanes};
+        use cadmpeg_ir::geometry::{CurveGeometry, procedural_surfaces::ProceduralSurfaceDefinition, SolvedCurveGeometry, SolvedSurfaceGeometry, SurfaceGeometry};
+        use std::collections::{HashMap, HashSet};
+        let g = &self.ir.geometry;
+        let drawn: HashMap<_, _> = g.procedural_surfaces.iter().filter_map(|p| match p.definition() { ProceduralSurfaceDefinition::Extrusion(e) => Some((&p.id, e)), _ => None }).collect();
+        // (asking the writer what it leaves out takes as long as writing: only when it could)
+        if drawn.is_empty() {
+            return;
+        }
+        let lost = self.lost_faces();
+        if lost.is_empty() {
+            return;
+        }
+        let points: HashMap<_, _> = g.points.iter().map(|p| (&p.id, p.position())).collect();
+        let at: HashMap<_, _> = g.vertices.iter().filter_map(|v| Some((&v.id, *points.get(&v.point)?))).collect();
+        let edges: HashMap<_, _> = g.edges.iter().map(|e| (&e.id, e)).collect();
+        let mut made = HashMap::new();
+        for f in g.faces.iter().filter(|f| lost.contains(f.id.as_str())) {
+            let surface = (|| {
+                let s = g.surfaces.iter().find(|s| s.id == f.surface)?;
+                let e = drawn.get(s.geometry.procedural_construction()?)?;
+                let CurveGeometry::Solved(SolvedCurveGeometry::Nurbs(c)) = &g.curves.iter().find(|c| c.id == *e.directrix())?.geometry else { return None };
+                let (degree, knots, poles, periodic) = c.clone().into_parts();
+                let along = e.direction().get();
+                let (row, weights) = (poles.raw_points(), poles.weights());
+                let o = *row.first()?;
+                let far = along.x * along.x + along.y * along.y + along.z * along.z;
+                // how far along the line: the face's corners, and the curve's own points
+                let t = |x: f64, y: f64, z: f64| ((x - o.x) * along.x + (y - o.y) * along.y + (z - o.z) * along.z) / far;
+                let span = |v: Vec<f64>| v.into_iter().fold((f64::MAX, f64::MIN), |a, x| (a.0.min(x), a.1.max(x)));
+                let loops: HashSet<_> = f.loops.stated().collect();
+                let corners = g.coedges.iter().filter(|c| loops.contains(&c.owner_loop)).filter_map(|c| edges.get(&c.edge)).flat_map(|e| [e.start(), e.end()]).flatten().filter_map(|v| at.get(v)).map(|p| t(p.x, p.y, p.z)).collect();
+                let ((lo, hi), (c0, c1)) = (span(corners), span(row.iter().map(|p| t(p.x, p.y, p.z)).collect()));
+                let (v0, v1) = (lo - c1, hi - c0);
+                if !(far > 0.0 && v1 - v0 > 1e-9) {
+                    return None;
+                }
+                let moved = |v: f64| move |p: &cadmpeg_ir::math::Point3| cadmpeg_ir::math::Point3::new(p.x + v * along.x, p.y + v * along.y, p.z + v * along.z);
+                let grid = row.iter().map(|p| vec![moved(v0)(p), moved(v1)(p)]).collect();
+                let lanes = NurbsSurfaceLanes::new(grid, weights.map(|w| w.into_iter().map(|w| vec![w, w]).collect()));
+                NurbsSurface::from_lanes(NurbsSurfaceAxis::new(degree, knots, periodic), NurbsSurfaceAxis::new(1, vec![v0, v0, v1, v1], false), lanes, false).ok()
+            })();
+            if let Some(n) = surface {
+                made.insert(f.surface.clone(), n);
+            }
+        }
+        for s in &mut self.ir.geometry.surfaces {
+            if let (Some(n), SurfaceGeometry::Procedural { cache, .. }) = (made.remove(&s.id), &mut s.geometry) {
+                *cache = Some(SolvedSurfaceGeometry::Nurbs(n));
+            }
+        }
+    }
+
+    /// The faces the STEP writer leaves out, by id.
+    fn lost_faces(&self) -> std::collections::HashSet<String> {
+        let strict = Default::default();
+        let plan = build_encoder(Format::Step).plan(EncodeInput::new(&self.ir, Some(&self.fidelity)).with_limits(ResourceLimits::desktop()).with_strictness(&strict));
+        let of = |m: &str| Some(m.split_once(" omitted face ")?.1.split_whitespace().next()?.to_string());
+        plan.map(|p| p.report().losses.iter().filter_map(|l| of(&l.message)).collect()).unwrap_or_default()
+    }
+}
+
+/// Which of these boxes holds all the others, when one does.
+fn outside(boxes: &[[f64; 6]]) -> Option<usize> {
+    let holds = |a: &[f64; 6], b: &[f64; 6]| a != b && (0..3).all(|k| a[k] <= b[k] && a[k + 3] >= b[k + 3]);
+    (0..boxes.len()).find(|&i| boxes.iter().enumerate().all(|(j, b)| j == i || holds(&boxes[i], b)))
+}
+
 /// How many hidden solid bodies the last `drop_hidden` left out (for the log; the reading
 /// runs on a worker thread of its own).
 pub fn hidden_left_out() -> usize {
@@ -421,6 +542,8 @@ pub fn to_step_at_origin(src: &Path, out: &Path, timeout: std::time::Duration) -
     guarded(timeout, move || {
         let mut d = load(&src, depth_for(Format::Step))?;
         d.drop_hidden();
+        d.outer_shells_first();
+        d.fill_lost_faces();
         UNREAD.store(d.count_unread(), std::sync::atomic::Ordering::Relaxed);
         SOLIDS.store(d.solid_count(), std::sync::atomic::Ordering::Relaxed);
         FACETS.store(d.mesh_facets(), std::sync::atomic::Ordering::Relaxed);
@@ -451,6 +574,8 @@ pub fn parts_to_steps(src: &Path, dir: &Path, timeout: std::time::Duration) -> R
         use std::collections::HashSet;
         let mut d = load(&src, depth_for(Format::Step))?;
         d.drop_hidden();
+        d.outer_shells_first();
+        d.fill_lost_faces();
         let solids: HashSet<_> = d.ir.geometry.bodies.iter().filter(|b| b.kind == BodyKind::Solid).map(|b| b.id.clone()).collect();
         let parts: Vec<(usize, String)> = d
             .ir
@@ -481,6 +606,8 @@ pub fn parts_to_steps(src: &Path, dir: &Path, timeout: std::time::Duration) -> R
             taken.push(name.clone());
             let mut p = load(&src, depth_for(Format::Step))?;
             p.drop_hidden();
+            p.outer_shells_first();
+            p.fill_lost_faces();
             let keep: HashSet<_> = p.ir.model.product_definitions[i].bodies.iter().cloned().collect();
             p.ir.geometry.bodies.retain(|b| keep.contains(&b.id));
             p.ir.geometry.regions.retain(|r| keep.contains(&r.body));
@@ -625,6 +752,16 @@ impl Doc {
 #[cfg(test)]
 mod tests {
     use super::is_mesh;
+
+    #[test]
+    fn the_outside_of_a_hollow_part_is_told_from_its_cavity() {
+        let (cavity, block) = ([-10.0, 14.0, -2.0, 10.0, 35.0, 2.0], [-30.0, 0.0, -10.0, 30.0, 43.0, 10.0]);
+        assert_eq!(super::outside(&[cavity, block]), Some(1));
+        assert_eq!(super::outside(&[block, cavity]), Some(0));
+        // (neither holds the other: left as they are)
+        assert_eq!(super::outside(&[cavity, [0.0, 0.0, 0.0, 50.0, 50.0, 50.0]]), None);
+        assert_eq!(super::outside(&[block, block]), None);
+    }
 
     #[test]
     fn a_mesh_is_told_from_a_modelled_part() {

@@ -341,3 +341,5 @@ Without the window (a debug build prints to its console):
 `F3DCONVERT_KEEP=1` keeps each file's work folder (the STEPs, the rebuild script
 `native.json`, cadmpeg's face lists); `f3dconvert --plan <work folder>` re-runs the
 recognition on one, and `F3DCONVERT_DEBUG=1` lists the hole groups it found.
+`F3DCONVERT_THREADS=n` rebuilds n bodies of a design at a time (else the processor's threads
+less two, at least 4).
