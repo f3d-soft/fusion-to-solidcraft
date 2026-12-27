@@ -720,10 +720,12 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
                 Ok(cmds) => {
                     let script = json!({"commands": cmds});
                     let _ = std::fs::write(work.join("replay.json"), serde_json::to_vec_pretty(&script).unwrap_or_default());
+                    drop(script);
                     let plan = replay_allowance(&orig);
                     let mut cmds = cmds;
                     let began = std::time::Instant::now();
-                    let mut made = build_check(o, work, &orig, orig_m, &plan, &script);
+                    let mut made;
+                    (made, cmds) = build_regions(o, work, &orig, orig_m, &plan, cmds);
                     // (a step whose sketch regions Fusion doesn't name: those the part bears out)
                     let mut ways = vec![cmds.clone()];
                     // (rounding the sketches can also part what Fusion has touching: again without)
@@ -755,8 +757,13 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
                         if let Some(bent) = crate::regions::bends_follow(alts.first().unwrap_or(&cmds), &orig) {
                             alts.insert(0, bent);
                         }
-                        for (k, alt) in alts.into_iter().enumerate() {
+                        for (k, mut alt) in alts.into_iter().enumerate() {
                             made = build_check(o, work, &orig, orig_m, &plan, &json!({"commands": alt}));
+                            for _ in 0..4 {
+                                let Some(one) = made.as_ref().err().and_then(|e| one_point_each(o, work, &orig, orig_m, &plan, &alt, e)) else { break };
+                                made = build_check(o, work, &orig, orig_m, &plan, &json!({"commands": one}));
+                                alt = one;
+                            }
                             if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
                                 let _ = std::fs::write(work.join(format!("replay.alt{k}.json")), serde_json::to_vec_pretty(&json!({"commands": alt})).unwrap_or_default());
                                 eprintln!("  told by the finished part ({k}): {}", made.as_ref().err().map_or("built and checked", |e| e.as_str()));
@@ -914,13 +921,7 @@ fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::M
             let _ = std::fs::write(work.join(format!("replay-{}.json", tried.len())), serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap_or_default());
         }
         let plan = replay_allowance(orig);
-        let mut cmds = cmds;
-        let mut checked = build_check(o, work, orig, orig_m, &plan, &json!({"commands": cmds}));
-        for _ in 0..4 {
-            let Some(whole) = checked.as_ref().err().and_then(|e| crate::replay::whole_sketch(&cmds, e)) else { break };
-            checked = build_check(o, work, orig, orig_m, &plan, &json!({"commands": whole}));
-            cmds = whole;
-        }
+        let (mut checked, mut cmds) = build_regions(o, work, orig, orig_m, &plan, cmds);
         // (several bodies made by one extrude, a region each: this one's regions alone)
         if checked.is_err() {
             if let Some(own) = crate::regions::only_its_own(&cmds, orig) {
@@ -941,6 +942,58 @@ fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::M
         }
     }
     None
+}
+
+/// The commands with a step's region points that SolidCraft finds in one region (its own error,
+/// naming the step) left at one for each region. None for any other error.
+fn one_point_each(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::Measure, plan: &crate::recognise::Plan, cmds: &[Value], err: &str) -> Option<Vec<Value>> {
+    const SAME: &str = "pick the same profile";
+    if !err.contains(SAME) {
+        return None;
+    }
+    let k = err.split("error: step ").nth(1)?.split(' ').next()?.parse::<usize>().ok()?.checked_sub(1)?;
+    let pts = cmds.get(k)?["params"]["profiles"].as_array().filter(|p| p.len() <= 16)?.clone();
+    let mut kept: Vec<Value> = Vec::new();
+    let mut upto = cmds[..=k].to_vec();
+    for p in &pts {
+        kept.push(p.clone());
+        if kept.len() > 1 {
+            upto[k]["params"]["profiles"] = json!(kept);
+            if build_check(o, work, orig, orig_m, plan, &json!({"commands": upto})).is_err_and(|e| e.contains(SAME)) {
+                kept.pop();
+            }
+        }
+    }
+    let mut out = cmds.to_vec();
+    out[k]["params"]["profiles"] = json!(kept);
+    (kept.len() < pts.len()).then_some(out)
+}
+
+/// A replay built and checked, its sketch regions SolidCraft can't find by their curves left to the
+/// sketch or, when that doesn't check, picked by points; and the commands that were built last.
+fn build_regions(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::Measure, plan: &crate::recognise::Plan, cmds: Vec<Value>) -> (Result<(), String>, Vec<Value>) {
+    let first = build_check(o, work, orig, orig_m, plan, &json!({"commands": cmds}));
+    let (mut made, mut now) = (first.clone(), cmds.clone());
+    for _ in 0..4 {
+        let Some(whole) = made.as_ref().err().and_then(|e| crate::replay::whole_sketch(&now, e)) else { break };
+        made = build_check(o, work, orig, orig_m, plan, &json!({"commands": whole}));
+        now = whole;
+    }
+    if made.is_err() {
+        let (mut by, mut at) = (first, cmds);
+        for _ in 0..8 {
+            let Some(p) = by.as_ref().err().and_then(|e| crate::replay::regions_by_points(&at, e)) else { break };
+            by = build_check(o, work, orig, orig_m, plan, &json!({"commands": p}));
+            at = p;
+            if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                eprintln!("  regions by points: {}", by.as_ref().err().map_or("built and checked", |e| e.lines().next().unwrap_or("")));
+            }
+            if by.is_ok() {
+                return (by, at);
+            }
+        }
+    }
+    (made, now)
 }
 
 /// A replay that checked with its modelled threads made cosmetic, with them modelled again as

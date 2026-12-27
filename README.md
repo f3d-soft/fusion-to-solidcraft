@@ -34,6 +34,7 @@ tapped and counterbored holes, pockets and slots.
   way or symmetric, drafted, or starting or ending on another face; new body, cut, join or
   intersect, through all or two ways, picking each sketch region as Fusion did), revolves,
   fillets and chamfers on the same edges, shells, offset faces, mirrors, circular patterns,
+  straight-line patterns of features or of a body, drilled holes,
   bodies combined, scaled or split by a plane, deleted faces, sweeps along a sketched path, lofts between sketch outlines or flat
   faces, threads and text. Steps on one body among several are followed too, such as a wheel split
   into halves. The result is checked like any rebuild; a design with a step the
@@ -144,7 +145,7 @@ separate cadmpeg program is run), pinned to one commit (0.7.4+, `0bc96bf`):
 - The fastener maker and the drawing tools, which don't use cadmpeg at all.
 
 **What neither does yet.** Only part of Fusion's history is replayed (sketches, extrudes,
-revolves, fillets, chamfers, shells, offset faces, mirrors, circular patterns, combines, scales,
+revolves, fillets, chamfers, shells, offset faces, mirrors, circular and straight-line patterns, drilled holes, combines, scales,
 plane splits, deleted faces, sweeps, lofts between outlines, threads and text); a design with any other step is rebuilt from the finished shape. A newer cadmpeg that
 reads more of Fusion's files can be taken by moving the pinned commit (see
 [cadmpeg](#cadmpeg) below).
@@ -286,7 +287,7 @@ diameters, free-form surfaces, pockets at an angle to the stock or with floors a
 depths, and named parameters for the dimensions. A part recognised from its shape, rather than
 replayed, also has no threads cut as grooves and no patterns (each hole is its own feature). Rebuilt bodies of an assembly sit at the design's top level, not in their
 components. The timeline replay covers sketches, extrudes, revolves, fillets, chamfers,
-shells, offsets of flat and cylindrical faces, mirrors, circular patterns, combines, scaled
+shells, offsets of flat and cylindrical faces, mirrors, circular and straight-line patterns, drilled holes, combines, scaled
 bodies, splits by a plane, deleted faces, sweeps along a sketched path, lofts between sketch outlines or flat faces, threads and
 text only.
 

@@ -347,7 +347,15 @@ pub fn choose(cmds: &[Value], b: &Brep, most: f64) -> Option<Vec<Value>> {
                 };
                 d > r && d < 1.45 * r && (0..3).all(|k| p[k] > f.bbox[k] - 0.3 * r && p[k] < f.bbox[k + 3] + 0.3 * r)
             });
-            let span = steps[i].span;
+            // (a cut through all is judged where the part is, not in the air past it)
+            let mut span = steps[i].span;
+            if cmds[steps[i].cmd]["params"]["through_all"] == true {
+                let n = cross(s.x, s.y);
+                let (lo, hi) = tris.iter().flatten().map(|v| dot(sub(*v, s.o), n)).fold((f64::MAX, f64::MIN), |(a, b), t| (a.min(t), b.max(t)));
+                if span.0.max(lo) < span.1.min(hi) {
+                    span = (span.0.max(lo), span.1.min(hi));
+                }
+            }
             let fits: Vec<usize> = (1..s.cells.len()).filter(|&r| s.cells[r].len() >= 4).filter(|&r| {
                 let pts = sample(s, r, span);
                 let left = share(&pts, &|p| solid_at(&tris, p));
