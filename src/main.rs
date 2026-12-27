@@ -15,6 +15,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod alibre;
+mod bends;
 mod brep;
 mod cad;
 mod convert;
@@ -22,9 +23,11 @@ mod fasteners;
 mod hull;
 mod ini;
 mod recognise;
+mod regions;
 mod replay;
 mod text;
 mod tools;
+mod urn;
 mod verify;
 mod view;
 

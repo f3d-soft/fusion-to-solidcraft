@@ -9,7 +9,8 @@ use crate::brep::*;
 #[derive(Debug, Clone, Copy)]
 enum Sig {
     Cyl { d: V3, f: V3, r: f64 },
-    Plane { n: V3, h: f64 },
+    /// normal, height along it, the face's own middle and how far the face reaches from there
+    Plane { n: V3, h: f64, q: V3, reach: f64 },
     /// apex, axis, half angle
     Cone { p: V3, d: V3, half: f64 },
     Torus { c: V3, d: V3, major: f64, minor: f64 },
@@ -23,7 +24,13 @@ fn same(a: &Sig, b: &Sig) -> bool {
         (Sig::Cyl { d, f, r }, Sig::Cyl { d: d2, f: f2, r: r2 }) => {
             (r - r2).abs() < 0.002 && norm(sub(*d, *d2)) < 1e-3 && dist(*f, *f2) < 0.01
         }
-        (Sig::Plane { n, h }, Sig::Plane { n: n2, h: h2 }) => norm(sub(*n, *n2)) < 1e-3 && (h - h2).abs() < 0.002,
+        (Sig::Plane { n, h, q, reach }, Sig::Plane { n: n2, h: h2, q: q2, reach: r2 }) => {
+            let tilt = norm(sub(*n, *n2));
+            // (or, on a part drawn far from the origin, where a hair of tilt makes a great
+            // difference to the height there: each face on the other's plane where it lies)
+            let v = sub(*q2, *q);
+            tilt < 1e-3 && ((h - h2).abs() < 0.002 || (dot(v, *n).abs() < 0.002 && dot(v, *n2).abs() < 0.002 && tilt * reach.max(*r2) < 0.004))
+        }
         (Sig::Cone { p, d, half }, Sig::Cone { p: p2, d: d2, half: h2 }) => {
             // (the surfaces within 0.01 of each other: a shallow cone's apex lies far off, and
             // moves a long way along the axis for a small change in its radius)
@@ -48,7 +55,7 @@ fn describe(s: &Sig) -> String {
             "cylinder r {:.3} along [{:.3}, {:.3}, {:.3}] through [{:.3}, {:.3}, {:.3}]",
             r, d[0], d[1], d[2], f[0], f[1], f[2]
         ),
-        Sig::Plane { n, h } => format!("flat face normal [{:.3}, {:.3}, {:.3}] at {:.3}", n[0], n[1], n[2], h),
+        Sig::Plane { n, h, .. } => format!("flat face normal [{:.3}, {:.3}, {:.3}] at {:.3}", n[0], n[1], n[2], h),
         Sig::Cone { p, half, .. } => format!("cone {:.1} deg, apex [{:.3}, {:.3}, {:.3}]", half.to_degrees() * 2.0, p[0], p[1], p[2]),
         Sig::Torus { c, major, minor, .. } => format!("rounded edge r {:.3} on {:.3} at [{:.3}, {:.3}, {:.3}]", minor, major, c[0], c[1], c[2]),
         Sig::Sphere { c, r } => format!("sphere r {:.3} at [{:.3}, {:.3}, {:.3}]", r, c[0], c[1], c[2]),
@@ -81,7 +88,12 @@ fn sigs(b: &Brep, skip: &[usize]) -> Vec<Sig> {
             }
             Surf::Plane { o, n } => {
                 let n = canon_dir(n);
-                Sig::Plane { n, h: dot(o, n) }
+                let k = f.verts.len().max(1) as f64;
+                let q = if f.verts.is_empty() { o } else { f.verts.iter().fold([0.0; 3], |s, v| [s[0] + v[0] / k, s[1] + v[1] / k, s[2] + v[2] / k]) };
+                let reach = if f.verts.is_empty() { long } else { f.verts.iter().map(|v| dist(*v, q)).fold(0.0, f64::max) };
+                // (each kept, not only the first of a level: the nearest is the one to compare)
+                out.push(Sig::Plane { n, h: dot(o, n), q, reach });
+                continue;
             }
             Surf::Cone { o, a, r, half } => {
                 // the apex, and the axis pointing away from it
@@ -98,6 +110,40 @@ fn sigs(b: &Brep, skip: &[usize]) -> Vec<Sig> {
         }
     }
     out
+}
+
+/// A sliver that lies on the other part's own faces: a piece of a wall the other has whole, as
+/// where a swept wall is run on past a bend.
+fn on_faces(f: &Face, other: &[Face]) -> bool {
+    if f.area > 10.0 || f.tris.is_empty() || matches!(f.surf, Surf::Other(_)) {
+        return false;
+    }
+    let near: Vec<&Face> = other.iter().filter(|o| (f.area < 1.0 || o.area > 20.0 * f.area) && (0..3).all(|k| f.bbox[k] < o.bbox[k + 3] + 0.03 && f.bbox[k + 3] > o.bbox[k] - 0.03)).collect();
+    f.tris.iter().all(|t| {
+        // (a curved face's triangles leave it between their corners)
+        let mid: V3 = if matches!(f.surf, Surf::Plane { .. }) { std::array::from_fn(|k| (t[0][k] + t[1][k] + t[2][k]) / 3.0) } else { t[0] };
+        t.iter().chain(std::iter::once(&mid)).all(|p| near.iter().any(|o| o.tris.iter().any(|q| to_triangle(*p, q) < 0.03)))
+    })
+}
+
+/// How far a point is from a triangle.
+fn to_triangle(p: V3, t: &[V3; 3]) -> f64 {
+    let (u, v, w) = (sub(t[1], t[0]), sub(t[2], t[0]), sub(p, t[0]));
+    let (uu, uv, vv, wu, wv) = (dot(u, u), dot(u, v), dot(v, v), dot(w, u), dot(w, v));
+    let k = uu * vv - uv * uv;
+    if k > 1e-18 {
+        let (a, b) = ((vv * wu - uv * wv) / k, (uu * wv - uv * wu) / k);
+        if a >= 0.0 && b >= 0.0 && a + b <= 1.0 {
+            return norm(sub(w, [0, 1, 2].map(|i| a * u[i] + b * v[i])));
+        }
+    }
+    (0..3)
+        .map(|i| {
+            let (a, d) = (t[i], sub(t[(i + 1) % 3], t[i]));
+            let s = (dot(sub(p, a), d) / dot(d, d).max(1e-18)).clamp(0.0, 1.0);
+            norm(sub(sub(p, a), mul(d, s)))
+        })
+        .fold(f64::MAX, f64::min)
 }
 
 pub struct Measure {
@@ -169,10 +215,13 @@ pub fn compare(orig: &Brep, skip: &[usize], patch_faces: &[usize], orig_m: &Meas
         })
         .collect();
     let b = sigs(native, &in_patch);
+    let own: Vec<usize> = (0..native.faces.len()).filter(|j| in_patch.contains(j) || on_faces(&native.faces[*j], &orig.faces)).collect();
+    let b_own = sigs(native, &own);
     // (a round face the rebuild makes free-form, a swept rod's bend: its sampled points all on
-    // the original's surface count as that face)
-    let on_free = |s: &Sig| -> bool {
-        native.faces.iter().any(|f| {
+    // the original's surface count as that face; and the other way round, a drafted corner's round
+    // that the original holds free-form)
+    let on_free_of = |faces: &[Face], s: &Sig| -> bool {
+        faces.iter().any(|f| {
             matches!(f.surf, Surf::Other(_))
                 && f.mesh.len() >= 4
                 && f.mesh.iter().all(|(p, _)| match s {
@@ -190,9 +239,12 @@ pub fn compare(orig: &Brep, skip: &[usize], patch_faces: &[usize], orig_m: &Meas
                 })
         })
     };
-    let missing: Vec<&Sig> = a.iter().filter(|s| !b.iter().any(|t| same(s, t)) && !on_free(s)).collect();
+    let on_free = |s: &Sig| on_free_of(&native.faces, s);
+    let whole: Vec<usize> = (0..orig.faces.len()).filter(|i| skip.contains(i) || on_faces(&orig.faces[*i], &native.faces)).collect();
+    let a_own = sigs(orig, &whole);
+    let missing: Vec<&Sig> = a_own.iter().filter(|s| !b.iter().any(|t| same(s, t)) && !on_free(s)).collect();
     let thread_sigs: Vec<Sig> = thread_cyls.iter().map(|(d, f, r)| Sig::Cyl { d: canon_dir(*d), f: line_foot(*f, canon_dir(*d)), r: *r }).collect();
-    let extra: Vec<&Sig> = b.iter().filter(|s| !all.iter().any(|t| same(s, t)) && !thread_sigs.iter().any(|t| same(s, t))).collect();
+    let extra: Vec<&Sig> = b_own.iter().filter(|s| !all.iter().any(|t| same(s, t)) && !thread_sigs.iter().any(|t| same(s, t)) && !(matches!(s, Sig::Torus { .. }) && on_free_of(&orig.faces, s))).collect();
     if !missing.is_empty() || !extra.is_empty() {
         if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
             for m in &missing {

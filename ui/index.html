@@ -253,7 +253,9 @@
               <li><b>CHECK THIS PART</b>: the original was read in two ways, by SolidCraft and by cadmpeg, and they don't agree, so the shape may be wrong. Compare it with the original in Fusion. SolidCraft 0.69.1 and earlier can leave a ball end off a part: update SolidCraft and convert it again.</li>
               <li><b>Parts came in as open surfaces</b>: SolidCraft couldn't close them into solids. They show in the design but have no volume; the rest of the assembly isn't affected.</li>
               <li><b>An assembly gives nothing</b>: its parts may be linked from other Fusion designs rather than stored in the file. Export it from Fusion as an .f3z (which carries the linked designs), or convert the part designs.</li>
-              <li><b>A big assembly takes minutes</b>: that is normal; each body is rebuilt and checked in turn. <b>Stop</b> stops after the file being converted.</li>
+              <li><b>"A mesh converted to a solid in Fusion"</b>: the design came from a mesh such as an STL. It has no features to rebuild, so it is brought in as a solid body.</li>
+              <li><b>Only one of two matching halves is there</b>: halves of the same size (a pattern split to print or cast, or a part and its mirror image) are converted as the one half, and the note says so. Pieces that differ in size are both kept.</li>
+              <li><b>A big assembly takes minutes</b>: that is normal; each body is rebuilt and checked in turn. A part not rebuilt within about 20 minutes comes in as a solid body. <b>Stop</b> stops after the file being converted.</li>
             </ul>
             <p>Settings are kept in <code id="help-config">%APPDATA%\Fusion to SolidCraft\config.ini</code>.</p>
           </section>
