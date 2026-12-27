@@ -378,8 +378,8 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-asm"
-version = "0.7.12"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
+version = "0.7.18"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=b01c2dce9619cf34d79c1577ccaabe1f649dd1e1#b01c2dce9619cf34d79c1577ccaabe1f649dd1e1"
 dependencies = [
  "cadmpeg-core",
  "cadmpeg-derive",
@@ -389,8 +389,8 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-codec-alibre"
-version = "0.7.12"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
+version = "0.7.18"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=b01c2dce9619cf34d79c1577ccaabe1f649dd1e1#b01c2dce9619cf34d79c1577ccaabe1f649dd1e1"
 dependencies = [
  "cadmpeg-asm",
  "cadmpeg-container",
@@ -402,14 +402,16 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-codec-f3d"
-version = "0.7.12"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
+version = "0.7.18"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=b01c2dce9619cf34d79c1577ccaabe1f649dd1e1#b01c2dce9619cf34d79c1577ccaabe1f649dd1e1"
 dependencies = [
  "cadmpeg-asm",
  "cadmpeg-container",
  "cadmpeg-core",
  "cadmpeg-derive",
+ "cadmpeg-f3d-native",
  "cadmpeg-ir",
+ "cadmpeg-lower",
  "cadmpeg-protein",
  "lzma-rs",
  "memchr",
@@ -422,8 +424,8 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-codec-sat"
-version = "0.7.12"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
+version = "0.7.18"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=b01c2dce9619cf34d79c1577ccaabe1f649dd1e1#b01c2dce9619cf34d79c1577ccaabe1f649dd1e1"
 dependencies = [
  "cadmpeg-asm",
  "cadmpeg-core",
@@ -432,36 +434,40 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-codec-step"
-version = "0.7.12"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
+version = "0.7.18"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=b01c2dce9619cf34d79c1577ccaabe1f649dd1e1#b01c2dce9619cf34d79c1577ccaabe1f649dd1e1"
 dependencies = [
  "base64 0.23.1",
  "cadmpeg-container",
  "cadmpeg-core",
  "cadmpeg-ir",
- "encoding_rs",
+ "cadmpeg-lower",
  "hashbrown 0.17.2",
  "itoa",
+ "roxmltree",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "zmij",
 ]
 
 [[package]]
 name = "cadmpeg-container"
-version = "0.7.12"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
+version = "0.7.18"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=b01c2dce9619cf34d79c1577ccaabe1f649dd1e1#b01c2dce9619cf34d79c1577ccaabe1f649dd1e1"
 dependencies = [
  "cadmpeg-core",
+ "cadmpeg-ir",
  "crc32fast",
+ "encoding_rs",
  "flate2",
  "zip 9.8.2",
 ]
 
 [[package]]
 name = "cadmpeg-core"
-version = "0.7.12"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
+version = "0.7.18"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=b01c2dce9619cf34d79c1577ccaabe1f649dd1e1#b01c2dce9619cf34d79c1577ccaabe1f649dd1e1"
 dependencies = [
  "cadmpeg-derive",
  "flate2",
@@ -479,17 +485,32 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-derive"
-version = "0.7.12"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
+version = "0.7.18"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=b01c2dce9619cf34d79c1577ccaabe1f649dd1e1#b01c2dce9619cf34d79c1577ccaabe1f649dd1e1"
+
+[[package]]
+name = "cadmpeg-f3d-native"
+version = "0.7.18"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=b01c2dce9619cf34d79c1577ccaabe1f649dd1e1#b01c2dce9619cf34d79c1577ccaabe1f649dd1e1"
+dependencies = [
+ "cadmpeg-asm",
+ "cadmpeg-core",
+ "cadmpeg-derive",
+ "cadmpeg-ir",
+ "memchr",
+ "serde",
+ "serde_json",
+]
 
 [[package]]
 name = "cadmpeg-ir"
-version = "0.7.12"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
+version = "0.7.18"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=b01c2dce9619cf34d79c1577ccaabe1f649dd1e1#b01c2dce9619cf34d79c1577ccaabe1f649dd1e1"
 dependencies = [
  "base64 0.23.1",
  "cadmpeg-core",
  "cadmpeg-derive",
+ "encoding_rs",
  "libm",
  "memchr",
  "serde",
@@ -499,9 +520,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cadmpeg-lower"
+version = "0.7.18"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=b01c2dce9619cf34d79c1577ccaabe1f649dd1e1#b01c2dce9619cf34d79c1577ccaabe1f649dd1e1"
+dependencies = [
+ "cadmpeg-core",
+ "cadmpeg-ir",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cadmpeg-measure"
-version = "0.7.12"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
+version = "0.7.18"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=b01c2dce9619cf34d79c1577ccaabe1f649dd1e1#b01c2dce9619cf34d79c1577ccaabe1f649dd1e1"
 dependencies = [
  "cadmpeg-core",
  "cadmpeg-ir",
@@ -511,23 +543,21 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-protein"
-version = "0.7.12"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
+version = "0.7.18"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=b01c2dce9619cf34d79c1577ccaabe1f649dd1e1#b01c2dce9619cf34d79c1577ccaabe1f649dd1e1"
 dependencies = [
  "cadmpeg-container",
  "cadmpeg-core",
  "cadmpeg-derive",
  "cadmpeg-ir",
- "flate2",
  "roxmltree",
  "serde",
- "zip 9.8.2",
 ]
 
 [[package]]
 name = "cadmpeg-registry"
-version = "0.7.12"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
+version = "0.7.18"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=b01c2dce9619cf34d79c1577ccaabe1f649dd1e1#b01c2dce9619cf34d79c1577ccaabe1f649dd1e1"
 dependencies = [
  "cadmpeg-codec-alibre",
  "cadmpeg-codec-f3d",
@@ -545,8 +575,8 @@ dependencies = [
 
 [[package]]
 name = "cadmpeg-tessellate"
-version = "0.7.12"
-source = "git+https://github.com/cadmpeg/cadmpeg?rev=0bc96bf783246e7fd55591bd226f54b102c17b1c#0bc96bf783246e7fd55591bd226f54b102c17b1c"
+version = "0.7.18"
+source = "git+https://github.com/cadmpeg/cadmpeg?rev=b01c2dce9619cf34d79c1577ccaabe1f649dd1e1#b01c2dce9619cf34d79c1577ccaabe1f649dd1e1"
 dependencies = [
  "cadmpeg-core",
  "cadmpeg-ir",

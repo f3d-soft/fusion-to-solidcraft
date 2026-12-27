@@ -293,6 +293,68 @@ fn named_by_hand(n: &str) -> bool {
     !auto && n.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') && n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// How many parameters SolidCraft is given at a time (0.70 refuses a thousand).
+const SIZES_AT_A_TIME: usize = 500;
+
+/// The sizes of these changes of parameters (name, expression, unit, comment, new_name) as
+/// commands, many at a time: SolidCraft rebuilds the design for each command that changes some,
+/// and a big assembly's two thousand, one by one, take over half an hour.
+fn size_commands(changes: &[Value]) -> Vec<Value> {
+    let sizes = |k: &[Value]| k.iter().filter_map(|c| Some((c["name"].as_str()?.to_string(), c["expression"].clone()))).collect::<serde_json::Map<_, _>>();
+    changes.chunks(SIZES_AT_A_TIME).map(|k| json!({"command": "parameters.change", "params": {"changes": sizes(k)}})).collect()
+}
+
+/// What `size_commands` leaves of these changes of parameters in mm, which needs no rebuild. A
+/// unit is only taken with its size, so that is given again with a new one.
+fn note_commands(changes: &[Value]) -> Vec<Value> {
+    let rest = |c: &Value| {
+        let mut c = c.clone();
+        if c["unit"] == "mm" {
+            c.as_object_mut().map(|c| c.remove("expression"));
+        }
+        json!({"command": "parameters.change", "params": c})
+    };
+    changes.iter().map(rest).collect()
+}
+
+/// The parts that new sizes did harm, by the name of their rebuilt body, from the design measured
+/// (`eval`) before and after: those with a feature that failed ("Rod (15): Hex" is one of "Rod
+/// (15)"), and those whose body has other faces, another volume or another place (a cut can go
+/// wrong without an error). None when the measurement doesn't say which features failed.
+fn harmed_parts(before: &Value, after: &Value) -> Option<std::collections::HashSet<String>> {
+    let failed = after["timeline"].as_array()?.iter().filter(|f| !f["error"].is_null());
+    let mut out: std::collections::HashSet<String> = failed.map(|f| part_of(f["name"].as_str().unwrap_or_default())).collect();
+    let was: std::collections::HashMap<&str, &Value> = before["bodies"].as_array()?.iter().filter_map(|b| Some((b["name"].as_str()?, b))).collect();
+    for b in after["bodies"].as_array()? {
+        let name = b["name"].as_str().unwrap_or_default();
+        let same = was.get(name).is_some_and(|a| {
+            let volume = |x: &Value| x["volume_mm3"].as_f64().unwrap_or(0.0);
+            let near = |end: &str, i: usize| match (a["bbox"][end][i].as_f64(), b["bbox"][end][i].as_f64()) {
+                (Some(p), Some(q)) => (p - q).abs() <= 1e-3,
+                (p, q) => p.is_none() && q.is_none(),
+            };
+            a["faces"] == b["faces"] && (volume(a) - volume(b)).abs() <= 1e-4 * volume(a).abs() && (0..3).all(|i| near("min", i) && near("max", i))
+        });
+        if !same {
+            out.insert(name.to_string());
+        }
+    }
+    Some(out)
+}
+
+/// The rebuilt body of the part a feature of an assembly belongs to ("Rod (15) (native)" for
+/// "Rod (15): Hex"), "" for none.
+fn part_of(feature: &str) -> String {
+    feature.split_once(": ").map_or(String::new(), |(p, _)| recognise::native_body_name(p))
+}
+
+/// The parameters used by any feature of these parts, from the edges of `parameters.graph`:
+/// ["Feature:Rod (15): Hex outline", "d7"].
+fn sizes_of_parts(edges: &Value, parts: &std::collections::HashSet<String>) -> std::collections::HashSet<String> {
+    let used = |e: &Value| Some((e[0].as_str()?.strip_prefix("Feature:")?.to_string(), e[1].as_str()?.to_string()));
+    edges.as_array().into_iter().flatten().filter_map(used).filter(|(f, _)| parts.contains(&part_of(f))).map(|(_, p)| p).collect()
+}
+
 /// The converted design's lengths given Fusion's sizes where they are the same: the
 /// parameter's expression as Fusion wrote it ("0.1875 in", or half a diameter, "0.31 in / 2"
 /// for a radius), a comment naming the Fusion dimension, and Fusion's name when it was one
@@ -357,7 +419,7 @@ fn fusion_sizes(o: &Options, work: &Path, sc: &Path, fps: &[FusionParam]) -> Opt
         } else {
             continue;
         }
-        changes.push(json!({"command": "parameters.change", "params": c}));
+        changes.push(c);
     }
     if changes.is_empty() {
         return None;
@@ -369,14 +431,49 @@ fn fusion_sizes(o: &Options, work: &Path, sc: &Path, fps: &[FusionParam]) -> Opt
         return None;
     }
     let script = work.join("named.json");
-    let out = work.join("named.sc");
     let after = work.join("named.after.json");
-    std::fs::write(&script, serde_json::to_vec_pretty(&json!({"commands": changes})).ok()?).ok()?;
-    if !{ let r = tools::run(&o.sc_cli, &["run", &s(&script), "--in", &s(sc), "--save", &s(&out), "--json-out", &s(&after), "--quiet"], work, t); r.ok || unmeasured_only(&r) } || !out.exists() {
+    let apply = |from: &Path, to: &Path, commands: Vec<Value>| -> Option<Value> {
+        std::fs::write(&script, serde_json::to_vec_pretty(&json!({"commands": commands})).ok()?).ok()?;
+        let r = tools::run(&o.sc_cli, &["run", &s(&script), "--in", &s(from), "--save", &s(to), "--allow-errors", "--quiet"], work, t);
+        if !(r.ok || unmeasured_only(&r)) || !to.exists() {
+            return None;
+        }
+        // (measured on its own: what `run` measures doesn't say which features failed)
+        let r = tools::run(&o.sc_cli, &["eval", "--in", &s(to), "--json-out", &s(&after), "--allow-errors", "--quiet"], work, t);
+        if r.ok || unmeasured_only(&r) { read_json(&after) } else { None }
+    };
+    let out = work.join("named.sc");
+    let sized = work.join("named.sizes.sc");
+    let before = read_json(&before)?;
+    let done = apply(sc, &sized, size_commands(&changes))?;
+    let harmed = harmed_parts(&before, &done)?;
+    let done = if harmed.is_empty() {
+        apply(&sized, &out, note_commands(&changes))?
+    } else {
+        // (Fusion's size is up to a hundred-thousandth of a mm from the measured one, and now and
+        // then a cut fails or goes wrong with it: those parts keep the sizes they have. The design
+        // is taken as it was: a sketch given its old sizes again isn't quite what it was)
+        let graph = work.join("params.graph.json");
+        std::fs::write(&list, br#"{"commands":[{"command":"parameters.graph","params":{}}]}"#).ok()?;
+        if !{ let r = tools::run(&o.sc_cli, &["run", &s(&list), "--in", &s(sc), "--results", "--json-out", &s(&graph), "--quiet"], work, t); r.ok || unmeasured_only(&r) } {
+            return None;
+        }
+        let theirs = sizes_of_parts(&read_json(&graph)?[0]["edges"], &harmed);
+        changes.retain(|c| !c["name"].as_str().is_some_and(|x| theirs.contains(x)));
+        if theirs.is_empty() || changes.is_empty() {
+            return None;
+        }
+        n = changes.iter().filter(|c| c["comment"].is_string()).count();
+        n_in = changes.iter().filter(|c| c["unit"] == "in").count();
+        let mut commands = size_commands(&changes);
+        commands.append(&mut note_commands(&changes));
+        apply(sc, &out, commands)?
+    };
+    if !harmed_parts(&before, &done)?.is_empty() {
         return None;
     }
-    let (a, na) = read_json(&before).as_ref().and_then(measure_of)?;
-    let (b, nb) = read_json(&after).as_ref().and_then(measure_of)?;
+    let (a, na) = measure_of(&before)?;
+    let (b, nb) = measure_of(&done)?;
     let same = na == nb && (a.volume - b.volume).abs() <= 1e-5 * a.volume.abs().max(1.0) && (0..6).all(|i| (a.bbox[i] - b.bbox[i]).abs() <= 1e-3);
     same.then_some((out, n, n_in))
 }
@@ -439,8 +536,15 @@ fn push_prefixed(cmds: &mut Vec<Value>, body_cmds: Vec<Value>, prefix: &str, ren
 
 type Rebuilt = Option<Result<(Vec<Value>, usize, usize, usize), String>>;
 
+/// The command that exports one body where it sits in the design. A component's body is written
+/// at the component's own origin, its placement beside it (SolidCraft 0.74), unless its faces
+/// are named: that is a flat file, as earlier versions write anyway.
+fn export_placed(to: &Path, body: &str) -> Value {
+    json!({"command": "file.export_step", "params": {"path": to.to_string_lossy(), "bodies": [body], "persistent_face_names": true}})
+}
+
 /// Each body of a design (dir_prefix + its index) exported to its own STEP where it sits, in
-/// one run; then recognised, built and checked, four at a time.
+/// one run; then recognised, built and checked, as many at a time as `workers` says.
 fn rebuild_each(o: &Options, work: &Path, dir_prefix: &str, isc: &Path, bodies: &[(String, verify::Measure)], specs: &[(f64, String)]) -> Result<Vec<Rebuilt>, String> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let exports: Vec<Value> = bodies
@@ -449,7 +553,7 @@ fn rebuild_each(o: &Options, work: &Path, dir_prefix: &str, isc: &Path, bodies: 
         .map(|(i, (name, _))| {
             let dir = work.join(format!("{dir_prefix}{i}"));
             let _ = std::fs::create_dir_all(&dir);
-            json!({"command": "file.export_step", "params": {"path": s(&dir.join("orig.step")), "bodies": [name]}})
+            export_placed(&dir.join("orig.step"), name)
         })
         .collect();
     let ex = work.join(format!("export-{dir_prefix}.json"));
@@ -460,10 +564,15 @@ fn rebuild_each(o: &Options, work: &Path, dir_prefix: &str, isc: &Path, bodies: 
     if !r.ok && !(all_out && unmeasured_only(&r)) {
         return Err("SolidCraft could not export the bodies one by one".into());
     }
+    // (a Fusion design's bodies: each one's own steps of the timeline tried first. The design is
+    // read once for all of them: a big assembly's is hundreds of MB, gigabytes once read)
+    let replay = bodies.len() > 1 && std::env::var_os("F3DCONVERT_NO_REPLAY").is_none();
+    let full = if replay { read_json(&work.join("full.cadir.json")) } else { None };
+    let design = full.as_ref().and_then(|d| crate::replay::read(d).ok());
     let next = std::sync::atomic::AtomicUsize::new(0);
     let results: std::sync::Mutex<Vec<Rebuilt>> = std::sync::Mutex::new(vec![None; bodies.len()]);
     std::thread::scope(|sc| {
-        for _ in 0..4 {
+        for _ in 0..workers().min(bodies.len()) {
             sc.spawn(|| loop {
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if i >= bodies.len() {
@@ -472,19 +581,19 @@ fn rebuild_each(o: &Options, work: &Path, dir_prefix: &str, isc: &Path, bodies: 
                 let dir = work.join(format!("{dir_prefix}{i}"));
                 let bstep = dir.join("orig.step");
                 // the rebuilt body can't take the imported one's name: a removed body keeps it
-                // (a Fusion design's bodies: each one's own steps of the timeline tried first)
-                let full = work.join("full.cadir.json");
-                let replay = bodies.len() > 1 && full.exists() && std::env::var_os("F3DCONVERT_NO_REPLAY").is_none();
-                REPLAY_FROM.with(|r| *r.borrow_mut() = replay.then(|| full.clone()));
-                ONE_OF_MANY.with(|m| m.set(replay));
-                let res = if bstep.exists() { one_body(o, &dir, &bstep, &recognise::native_body_name(&bodies[i].0), &bodies[i].1, specs) } else { Err("not exported".into()) };
-                ONE_OF_MANY.with(|m| m.set(false));
-                REPLAY_FROM.with(|r| *r.borrow_mut() = None);
+                let res = if bstep.exists() { one_of_many(o, &dir, &bstep, &recognise::native_body_name(&bodies[i].0), &bodies[i].1, specs, design.as_ref()) } else { Err("not exported".into()) };
                 results.lock().unwrap()[i] = Some(res);
             });
         }
     });
     Ok(results.into_inner().unwrap())
+}
+
+/// How many bodies are rebuilt at a time: the processor's threads less two, at least 4
+/// (F3DCONVERT_THREADS=n: n).
+fn workers() -> usize {
+    let set = std::env::var("F3DCONVERT_THREADS").ok().and_then(|v| v.parse().ok()).filter(|n| *n > 0);
+    set.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get().saturating_sub(2).max(4)))
 }
 
 /// An assembly rebuilt part by part where each part was drawn: every component once at its own
@@ -647,6 +756,11 @@ fn at_origin(o: &Options, work: &Path, src: &Path, bodies: &[(String, verify::Me
 }
 
 fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::Measure, specs: &[(f64, String)]) -> Result<(Vec<Value>, usize, usize, usize), String> {
+    one_of_many(o, work, step, body, orig_m, specs, None)
+}
+
+/// `one_body`, or with `design`, one body of the several that Fusion design makes.
+fn one_of_many(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::Measure, specs: &[(f64, String)], design: Option<&crate::replay::Design>) -> Result<(Vec<Value>, usize, usize, usize), String> {
     let (cadir, tsv) = face_table(o, step, work)?;
     let orig = std::rc::Rc::new(brep::load(&cadir, &tsv)?);
     crate::replay::SHAPE.with(|x| *x.borrow_mut() = Some(orig.clone()));
@@ -702,9 +816,9 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
     };
     let _ = std::fs::write(work.join("orig.bbox.json"), serde_json::to_vec(&json!(orig_m.bbox)).unwrap());
     // Fusion's own timeline first, replayed step by step, when it can be; checked as any rebuild
-    if let Some(cadir) = REPLAY_FROM.with(|r| r.borrow().clone()).filter(|_| ONE_OF_MANY.with(|m| m.get())) {
+    if let Some(d) = design {
         // (one body of several: each way the timeline might make it, until one checks)
-        if let Some(cmds) = read_json(&cadir).and_then(|d| replay_one_of(o, work, &orig, orig_m, body, &d)) {
+        if let Some(cmds) = replay_one_of(o, work, &orig, orig_m, body, d) {
             return Ok((cmds, 0, 0, 0));
         }
     } else if let Some(cadir) = REPLAY_FROM.with(|r| r.borrow().clone()) {
@@ -819,7 +933,7 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
                     }
                     // (a body the timeline made beside another, since joined, cut away or removed)
                     if e.contains("a second body") {
-                        if let Some(cmds) = read_json(&cadir).and_then(|d| replay_one_of(o, work, &orig, orig_m, body, &d)) {
+                        if let Some(cmds) = read_json(&cadir).and_then(|d| replay_one_of(o, work, &orig, orig_m, body, &crate::replay::read(&d).ok()?)) {
                             return Ok((cmds, 0, 0, 0));
                         }
                     }
@@ -884,8 +998,6 @@ thread_local! {
     static TEXT_ALLOW: std::cell::RefCell<(Vec<[f64; 6]>, f64)> = const { std::cell::RefCell::new((Vec::new(), 0.0)) };
     /// Set when a body was kept as Fusion's first steps plus fixed imported pieces: the note.
     static PARTIAL_REPLAY: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    /// Set while each body of a Fusion design of several is rebuilt: the replay picks out its steps.
-    static ONE_OF_MANY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The design's full decode (cadmpeg), its timeline to replay, for a one-body Fusion design.
     static REPLAY_FROM: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
 }
@@ -893,12 +1005,10 @@ thread_local! {
 /// One body of a design the timeline makes several of: Fusion's steps on it alone, for each way
 /// the timeline might start it (the n-th body it starts, the finished solid that becomes), the
 /// first that checks against the body.
-fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::Measure, body: &str, d: &Value) -> Option<Vec<Value>> {
+fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::Measure, body: &str, d: &crate::replay::Design) -> Option<Vec<Value>> {
     let mut tried: Vec<Vec<Value>> = Vec::new();
     for cand in crate::replay::body_candidates(d) {
-        crate::replay::ONE_OF.with(|x| *x.borrow_mut() = Some(cand.clone()));
-        let made = crate::replay::script(d, body);
-        crate::replay::ONE_OF.with(|x| *x.borrow_mut() = None);
+        let made = crate::replay::script_one_of(d, body, &cand);
         let cmds = match made {
             Ok(c) if !tried.contains(&c) => c,
             Ok(_) => continue,
@@ -1561,6 +1671,180 @@ fn fusion_body_names(o: &Options, work: &Path, sc: &Path, src: &Path) -> Option<
     ((r.ok || unmeasured_only(&r)) && out.exists()).then_some((out, name))
 }
 
+/// A design's components as SolidCraft lists them: its bodies, and the placements in it as
+/// (occurrence id, its name, the component placed).
+struct Tree(std::collections::HashMap<u64, (String, Vec<String>, Vec<(u64, String, u64)>)>);
+
+/// One placement in the tree: its occurrence ids and their names from the design down.
+struct Place {
+    ids: Vec<u64>,
+    names: Vec<String>,
+    component: u64,
+}
+
+impl Tree {
+    fn of(list: &Value) -> Option<Tree> {
+        let all = list["components"].as_array()?;
+        // (a component's `occurrences` are where it is placed; `children`, what is placed in it)
+        let mut placed: std::collections::HashMap<u64, (String, u64)> = Default::default();
+        for c in all {
+            for o in c["occurrences"].as_array().into_iter().flatten() {
+                placed.insert(o["id"].as_u64()?, (o["name"].as_str()?.to_string(), c["id"].as_u64()?));
+            }
+        }
+        let mut out = std::collections::HashMap::new();
+        for c in all {
+            let bodies = c["bodies"].as_array()?.iter().filter_map(|b| b.as_str().map(String::from)).collect();
+            let children = c["children"].as_array()?.iter().filter_map(|i| i.as_u64()).filter_map(|i| placed.get(&i).map(|(n, k)| (i, n.clone(), *k))).collect();
+            out.insert(c["id"].as_u64()?, (c["name"].as_str().unwrap_or("").to_string(), bodies, children));
+        }
+        Some(Tree(out))
+    }
+
+    /// Every placement, each before those inside it.
+    fn places(&self) -> Vec<Place> {
+        fn walk(t: &Tree, at: Place, out: &mut Vec<Place>) {
+            if at.ids.len() > 64 || out.len() > 100_000 {
+                return;
+            }
+            let children = t.0.get(&at.component).map(|c| c.2.clone()).unwrap_or_default();
+            let (ids, names) = (at.ids.clone(), at.names.clone());
+            out.push(at);
+            for (i, n, k) in children {
+                let with = |v: &[u64]| v.iter().copied().chain([i]).collect();
+                walk(t, Place { ids: with(&ids), names: names.iter().cloned().chain([n]).collect(), component: k }, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, Place { ids: vec![], names: vec![], component: 0 }, &mut out);
+        out
+    }
+}
+
+/// Which of `names` (a placement's, from the design down) the rules hide: the longest chain
+/// that ends it decides, and what holds it hides it too. The number of names down to the
+/// innermost hidden one; None when it shows.
+fn hidden_at(names: &[String], rules: &[(Vec<String>, bool)]) -> Option<usize> {
+    (1..=names.len()).rev().find(|&n| rules.iter().filter(|(c, _)| names[..n].ends_with(c)).max_by_key(|(c, _)| c.len()).is_some_and(|(_, shown)| !shown))
+}
+
+/// The names a STEP file gives its placements, by their ids in it.
+fn placement_names(step: &Path) -> std::collections::HashMap<String, String> {
+    use std::io::BufRead;
+    let mut out = std::collections::HashMap::new();
+    let Ok(f) = std::fs::File::open(step) else { return out };
+    for l in std::io::BufReader::new(f).lines().map_while(Result::ok) {
+        let Some((_, rest)) = l.split_once("NEXT_ASSEMBLY_USAGE_OCCURRENCE('") else { continue };
+        let mut p = rest.split("','");
+        if let (Some(id), Some(name)) = (p.next(), p.next()) {
+            out.insert(id.replace("''", "'"), name.replace("''", "'"));
+        }
+    }
+    out
+}
+
+/// The components Fusion hides hidden in the finished design too: SolidCraft's import shows
+/// everything a STEP holds. A component's own bodies hide with it; a rebuilt one, which sits at
+/// the design's top level, goes in a folder there named after the component, and the folder is
+/// hidden, so one click on it shows them all again. Returns the design with them hidden and
+/// how many bodies that is; None when the source hides nothing (or it couldn't be done, logged).
+fn hide_as_drawn(o: &Options, work: &Path, sc: &Path, step: &Path, log: &dyn Fn(String)) -> Option<(PathBuf, usize)> {
+    let rules = cad::placements_shown();
+    if rules.is_empty() {
+        return None;
+    }
+    let named = placement_names(step);
+    // (a component with no bodies isn't in the STEP)
+    let rules: Vec<(Vec<String>, bool)> = rules.into_iter().filter_map(|(c, shown)| Some((c.iter().map(|i| named.get(i).cloned()).collect::<Option<Vec<_>>>()?, shown))).collect();
+    match hide_parts(o, work, sc, &rules) {
+        Ok(None) => None,
+        Ok(Some((out, n))) => {
+            log(format!("  {n} bod{} hidden, as in the source design", if n == 1 { "y" } else { "ies" }));
+            Some((out, n))
+        }
+        Err(e) => {
+            log(format!("  warning: the parts hidden in the source design are shown ({e})"));
+            None
+        }
+    }
+}
+
+fn hide_parts(o: &Options, work: &Path, sc: &Path, rules: &[(Vec<String>, bool)]) -> Result<Option<(PathBuf, usize)>, String> {
+    let s = |p: &Path| p.to_string_lossy().into_owned();
+    // a script's steps run on a design: their results
+    let run = |script: &str, cmds: Value, on: &Path, save: Option<&Path>| -> Result<Vec<Value>, String> {
+        let (f, res) = (work.join(format!("{script}.json")), work.join(format!("{script}.results.json")));
+        std::fs::write(&f, serde_json::to_vec(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
+        let (fs, ons, rs, svs) = (s(&f), s(on), s(&res), save.map(s));
+        let mut args = vec!["run", &fs, "--in", &ons, "--results", "--json-out", &rs, "--quiet", "--allow-errors"];
+        if let Some(sv) = &svs {
+            args.extend(["--save", sv]);
+        }
+        let r = tools::run(&o.sc_cli, &args, work, o.timeout);
+        let done = read_json(&res).and_then(|v| v.as_array().or_else(|| v["results"].as_array()).cloned()).filter(|a| a.len() == cmds.as_array().map_or(0, |c| c.len()));
+        match done {
+            Some(a) if save.is_none_or(|p| p.exists()) => Ok(a),
+            _ => Err(r.text.lines().rev().find(|l| l.contains("error")).unwrap_or("SolidCraft gave no answer").trim().chars().take(200).collect()),
+        }
+    };
+    let list = || json!([{"command": "component.list", "params": {"compact": true, "bodies": true}}]);
+    let import = work.join("import.sc");
+    let (now, before) = std::thread::scope(|sp| {
+        let b = sp.spawn(|| import.exists().then(|| run("hide-import", list(), &import, None)));
+        (run("hide-list", list(), sc, None), b.join().ok().flatten())
+    });
+    let now = Tree::of(&now?[0]).ok_or("its components couldn't be read")?;
+    let places = now.places();
+    let paths: Vec<&Vec<u64>> = places.iter().filter(|p| hidden_at(&p.names, rules) == Some(p.names.len()) && !p.names.is_empty()).map(|p| &p.ids).collect();
+    let mut n: usize = places.iter().filter(|p| hidden_at(&p.names, rules).is_some()).map(|p| now.0.get(&p.component).map_or(0, |c| c.1.len())).sum();
+    // the rebuilt bodies, by the component each was in: (its placement, its name, the bodies)
+    let mut folders: Vec<(Vec<String>, String, Vec<String>)> = Vec::new();
+    if let Some(before) = before {
+        let before = Tree::of(&before?[0]).ok_or("the import's components couldn't be read")?;
+        let mut top: std::collections::HashSet<&String> = now.0.get(&0).map(|c| c.1.iter().collect()).unwrap_or_default();
+        let mut seen = std::collections::HashSet::new();
+        let places = before.places();
+        for p in &places {
+            // (a component's bodies have their own names in its first placement; in the others
+            // the placement's path follows the name)
+            let first = seen.insert(p.component);
+            let Some(k) = hidden_at(&p.names, rules) else { continue };
+            for b in before.0.get(&p.component).map(|c| c.1.as_slice()).unwrap_or_default() {
+                let was = if first { b.clone() } else { format!("{b} ({})", p.names.join("/")) };
+                let Some(body) = top.take(&recognise::native_body_name(&was)) else { continue };
+                let at = &p.names[..k];
+                let i = folders.iter().position(|f| f.0 == at).unwrap_or_else(|| {
+                    let c = places.iter().find(|q| q.names == at).and_then(|q| before.0.get(&q.component)).map(|c| c.0.chars().take(128).collect::<String>());
+                    folders.push((at.to_vec(), c.filter(|c| !c.trim().is_empty()).unwrap_or_else(|| "Hidden".into()), Vec::new()));
+                    folders.len() - 1
+                });
+                folders[i].2.push(body.clone());
+                n += 1;
+            }
+        }
+    }
+    if n == 0 && paths.is_empty() {
+        return Ok(None);
+    }
+    let mut cmds: Vec<Value> = Vec::new();
+    if !paths.is_empty() {
+        cmds.push(json!({"command": "browser.visibility", "params": {"visible": false, "paths": paths}}));
+    }
+    cmds.extend(folders.iter().map(|(_, name, bodies)| json!({"command": "browser.group", "params": {"folder": "bodies", "component": 0, "name": name, "items": bodies}})));
+    let mut out = work.join("hidden.sc");
+    let made = run("hide", json!(cmds), sc, Some(&out))?;
+    if !folders.is_empty() {
+        let eyes: Vec<String> = made.iter().filter_map(|r| r["group"].as_u64()).map(|g| format!("c0/g{g}")).collect();
+        if eyes.len() != folders.len() {
+            return Err("the folders for them couldn't be made".into());
+        }
+        let last = work.join("hidden-folders.sc");
+        run("hide-folders", json!([{"command": "browser.visibility", "params": {"visible": false, "tree_folders": eyes}}]), &out, Some(&last))?;
+        out = last;
+    }
+    Ok(Some((out, n)))
+}
+
 /// A two-body design whose timeline ends by mirroring one body as the other (a casting pattern's
 /// two halves): either half rebuilt (Fusion's timeline up to the mirror, the recogniser, or the
 /// partial replay), the mirror added, the mirrored body checked against the other half.
@@ -1568,7 +1852,7 @@ fn fusion_body_names(o: &Options, work: &Path, sc: &Path, src: &Path) -> Option<
 fn halves(o: &Options, work: &Path, isc: &Path, bodies: &[(String, verify::Measure)], specs: &[(f64, String)], full: &Path, plane: ([f64; 3], [f64; 3]), log: &dyn Fn(String)) -> Result<Native, String> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let t = o.timeout;
-    let exports: Vec<Value> = (0..2).map(|i| json!({"command": "file.export_step", "params": {"path": s(&work.join(format!("h{i}")).join("orig.step")), "bodies": [bodies[i].0.clone()]}})).collect();
+    let exports: Vec<Value> = (0..2).map(|i| export_placed(&work.join(format!("h{i}")).join("orig.step"), &bodies[i].0)).collect();
     for i in 0..2 {
         let _ = std::fs::create_dir_all(work.join(format!("h{i}")));
     }
@@ -1692,7 +1976,7 @@ fn split_halves(o: &Options, work: &Path, isc: &Path, bodies: &[(String, verify:
     let _ = std::fs::create_dir_all(&dir);
     let step = dir.join("orig.step");
     let ex = work.join("export-split.json");
-    std::fs::write(&ex, serde_json::to_vec(&json!({"commands": [{"command": "file.export_step", "params": {"path": s(&step), "bodies": [me.0.clone()]}}]})).unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&ex, serde_json::to_vec(&json!({"commands": [export_placed(&step, &me.0)]})).unwrap()).map_err(|e| e.to_string())?;
     let r = tools::run(&o.sc_cli, &["run", &s(&ex), "--in", &s(isc), "--quiet"], work, t);
     if !(r.ok || unmeasured_only(&r)) || !step.exists() {
         return Err("SolidCraft could not export the half".into());
@@ -2096,13 +2380,10 @@ fn rebuild_open(o: &Options, work: &Path, src: &Path, step: &Path, sc: &Path, im
             let bbox = own["bodies"][0]["name"].as_str().and_then(|n| boxed(own, n)).ok_or("no box of it alone")?;
             let place = crate::view::place_of(src, name, t).ok_or("the design doesn't place it just once")?;
             let body = recognise::native_body_name(name);
-            let full = work.join("full.cadir.json");
-            let replay = full.exists() && std::env::var_os("F3DCONVERT_NO_REPLAY").is_none();
-            REPLAY_FROM.with(|r| *r.borrow_mut() = replay.then(|| full.clone()));
-            ONE_OF_MANY.with(|m| m.set(replay));
-            let r = one_body(o, &dir, &part, &body, &verify::Measure { volume, bbox }, specs);
-            ONE_OF_MANY.with(|m| m.set(false));
-            REPLAY_FROM.with(|r| *r.borrow_mut() = None);
+            let replay = std::env::var_os("F3DCONVERT_NO_REPLAY").is_none();
+            let full = if replay { read_json(&work.join("full.cadir.json")) } else { None };
+            let timeline = full.as_ref().and_then(|d| crate::replay::read(d).ok());
+            let r = one_of_many(o, &dir, &part, &body, &verify::Measure { volume, bbox }, specs, timeline.as_ref());
             let (body_cmds, np, nh, nb) = r?;
             let mut cmds = vec![json!({"command": "solid.remove", "params": {"bodies": [name], "name": format!("{name}: open import rebuilt natively")}})];
             push_prefixed(&mut cmds, body_cmds, name, None);
@@ -2157,7 +2438,7 @@ fn native(o: &Options, work: &Path, src: &Path, step: &Path, isc: &Path, bodies:
             Err(e) if e.contains("size differs") => {
                 let placed = dir.join("placed.step");
                 let ex = work.join("export-placed.json");
-                std::fs::write(&ex, serde_json::to_vec(&json!({"commands": [{"command": "file.export_step", "params": {"path": s(&placed), "bodies": [bodies[0].0.clone()]}}]})).unwrap()).map_err(|e| e.to_string())?;
+                std::fs::write(&ex, serde_json::to_vec(&json!({"commands": [export_placed(&placed, &bodies[0].0)]})).unwrap()).map_err(|e| e.to_string())?;
                 let r = tools::run(&o.sc_cli, &["run", &s(&ex), "--in", &s(isc), "--quiet"], work, t);
                 if !(r.ok || unmeasured_only(&r)) || !placed.exists() {
                     return Err(e);
@@ -2615,6 +2896,10 @@ pub fn convert(src: &Path, o: &Options, log: &dyn Fn(String)) -> Outcome {
             out.note = out.note.replace("cadmpeg_model", &name);
         }
     }
+    if let Some((hidden, n)) = hide_as_drawn(o, &work, &chosen, &step, log) {
+        chosen = hidden;
+        out.note = format!("{}; {n} bod{} hidden, as in the source design", out.note, if n == 1 { "y" } else { "ies" });
+    }
     if o.native && tools::out_of_time() && out.result != "native" {
         log("  the rebuild ran out of time: what wasn't rebuilt by then is imported".into());
         out.note = if out.result == "imported" && !out.note.starts_with("INCOMPLETE") {
@@ -2737,6 +3022,58 @@ fn linked_designs(src: &Path) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::{import_differs, open_bodies, verify::Measure};
+
+    #[test]
+    fn a_hidden_part_is_hidden_only_where_fusion_hides_it() {
+        let v = |t: &str| t.split('/').map(String::from).collect::<Vec<_>>();
+        // part b hidden inside the first copy of a linked design, a clamp hidden everywhere but
+        // inside the second jig
+        let rules = [(v("x1/b"), false), (v("clamp"), false), (v("jig2/clamp"), true)];
+        assert_eq!(super::hidden_at(&v("top/x1/b"), &rules), Some(3));
+        assert_eq!(super::hidden_at(&v("top/x1/b/bolt"), &rules), Some(3));
+        assert_eq!(super::hidden_at(&v("top/x2/b"), &rules), None);
+        assert_eq!(super::hidden_at(&v("top/jig1/clamp"), &rules), Some(3));
+        assert_eq!(super::hidden_at(&v("top/jig2/clamp"), &rules), None);
+        assert_eq!(super::hidden_at(&v("top/x1"), &rules), None);
+    }
+
+    #[test]
+    fn a_part_that_new_sizes_harm_is_found() {
+        use super::{harmed_parts, json, sizes_of_parts};
+        let body = |name: &str, faces: u32, volume: f64, x: f64| json!({"name": name, "faces": faces, "volume_mm3": volume, "bbox": {"min": [x, 0.0, 0.0], "max": [x + 5.0, 5.0, 5.0]}});
+        let before = json!({"bodies": [body("Rod (1) (native)", 9, 80.0, 0.0), body("Rod (10) (native)", 9, 80.0, 9.0), {"name": "open", "faces": 3, "bbox": null}]});
+        let after = |bodies: serde_json::Value, error: serde_json::Value| json!({"bodies": bodies, "timeline": [{"name": "Rod (1): Hex", "error": error}, {"name": "Rod (10): Hex", "error": null}]});
+        let harmed = |a: &serde_json::Value| { let mut h: Vec<String> = harmed_parts(&before, a).unwrap().into_iter().collect(); h.sort(); h };
+        assert!(harmed_parts(&before, &before).is_none()); // (says nothing of the features)
+        assert!(harmed(&after(before["bodies"].clone(), json!(null))).is_empty());
+        let rounded = json!([body("Rod (1) (native)", 9, 80.0001, 0.00001), before["bodies"][1], before["bodies"][2]]);
+        assert!(harmed(&after(rounded, json!(null))).is_empty());
+        assert_eq!(harmed(&after(before["bodies"].clone(), json!("boolean"))), ["Rod (1) (native)"]);
+        for b in [body("Rod (10) (native)", 8, 80.0, 9.0), body("Rod (10) (native)", 9, 80.1, 9.0), body("Rod (10) (native)", 9, 80.0, 9.01)] {
+            assert_eq!(harmed(&after(json!([before["bodies"][0], b, before["bodies"][2]]), json!(null))), ["Rod (10) (native)"]);
+        }
+        // (a long name, as an assembly's can be, is shortened for the body)
+        let long = format!("Screw ({})", "ab12/".repeat(40));
+        let edge = json!([[format!("Feature:{long}: Head"), "d9"]]);
+        assert_eq!(sizes_of_parts(&edge, &[crate::recognise::native_body_name(&long)].into()), ["d9".to_string()].into());
+        let failed = std::collections::HashSet::from(["Rod (1) (native)".to_string()]);
+        let edges = json!([["Feature:Rod (1): Hex outline", "d1"], ["Feature:Rod (1): Block", "d2"], ["Feature:Rod (10): Hex outline", "d3"], ["W", "d4"]]);
+        let sizes = sizes_of_parts(&edges, &failed);
+        assert_eq!(sizes, ["d1".to_string(), "d2".to_string()].into());
+    }
+
+    #[test]
+    fn sizes_go_in_blocks_and_keep_their_units() {
+        use super::{json, note_commands, size_commands, Value};
+        let mut all: Vec<Value> = (0..1100).map(|i| json!({"name": format!("d{i}"), "expression": "2 mm", "unit": "mm", "comment": "the size of Fusion d1"})).collect();
+        all.push(json!({"name": "e", "expression": "0.125 in", "unit": "in"}));
+        let out = [size_commands(&all), note_commands(&all)].concat();
+        let blocks: Vec<usize> = out.iter().filter_map(|c| c["params"]["changes"].as_object().map(|m| m.len())).collect();
+        assert_eq!(blocks, [500, 500, 101]);
+        assert_eq!(out[2]["params"]["changes"]["e"], "0.125 in");
+        assert_eq!(out[3]["params"], json!({"name": "d0", "unit": "mm", "comment": "the size of Fusion d1"}));
+        assert_eq!(out.last().unwrap()["params"], json!({"name": "e", "expression": "0.125 in", "unit": "in"}));
+    }
 
     #[test]
     fn an_import_that_lost_a_ball_is_noticed() {

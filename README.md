@@ -76,6 +76,9 @@ tapped and counterbored holes, pockets and slots.
   SolidCraft text, with its words, font, height and angle, where the letters match the
   original's.
 - **Keeps assembly part names.** An `.f3z`'s linked parts get their Fusion names back.
+- **Keeps hidden parts hidden.** Components hidden in the Fusion design are in the SolidCraft
+  design too, hidden. Rebuilt ones are in folders at its top level named after their component:
+  the eye on a folder shows them again. A STEP written beside the design has them all, shown.
 - **Makes standard fasteners** (second page of the window): metric ISO, inch ASME and BA
   (BS 93) screws, bolts, nuts and washers, as native SolidCraft parts.
 - **Makes drawing sets** (`tools/drawings`, Python): fully dimensioned A4 sets of a
@@ -119,7 +122,7 @@ Fusion's own file format. f3d2sc builds on it and adds what is needed to land th
 SolidCraft as an editable design.
 
 **What f3d2sc takes from cadmpeg.** Six of its library crates, built into the app (no
-separate cadmpeg program is run), pinned to one commit (0.7.4+, `0bc96bf`):
+separate cadmpeg program is run), pinned to one commit (0.7.18, `b01c2dc`):
 
 | Crate | Used for |
 |---|---|
@@ -313,7 +316,7 @@ text only.
 
 cadmpeg (github.com/cadmpeg/cadmpeg, Apache-2.0) is linked in as six of its crates
 (`cadmpeg-registry` with only its `f3d`, `step`, `alibre` and `sat` codecs, `-core`, `-ir`, `-container`,
-`-measure`, `-tessellate`), pinned in `Cargo.toml` to one commit (0.7.4+, `0bc96bf`); Cargo fetches them
+`-measure`, `-tessellate`), pinned in `Cargo.toml` to one commit (0.7.18, `b01c2dc`); Cargo fetches them
 from GitHub on the first build. A newer cadmpeg reads more of Fusion's files; to take one,
 move the `rev` of all six in `Cargo.toml` and `CADMPEG_REV` in `build.rs` together, rebuild,
 and run the regression set. Until then nothing about cadmpeg changes.
@@ -341,3 +344,5 @@ Without the window (a debug build prints to its console):
 `F3DCONVERT_KEEP=1` keeps each file's work folder (the STEPs, the rebuild script
 `native.json`, cadmpeg's face lists); `f3dconvert --plan <work folder>` re-runs the
 recognition on one, and `F3DCONVERT_DEBUG=1` lists the hole groups it found.
+`F3DCONVERT_THREADS=n` rebuilds n bodies of a design at a time (else the processor's threads
+less two, at least 4).
