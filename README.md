@@ -122,7 +122,7 @@ Fusion's own file format. f3d2sc builds on it and adds what is needed to land th
 SolidCraft as an editable design.
 
 **What f3d2sc takes from cadmpeg.** Six of its library crates, built into the app (no
-separate cadmpeg program is run), pinned to one commit (0.7.4+, `0bc96bf`):
+separate cadmpeg program is run), pinned to one commit (0.7.18, `b01c2dc`):
 
 | Crate | Used for |
 |---|---|
@@ -316,7 +316,7 @@ text only.
 
 cadmpeg (github.com/cadmpeg/cadmpeg, Apache-2.0) is linked in as six of its crates
 (`cadmpeg-registry` with only its `f3d`, `step`, `alibre` and `sat` codecs, `-core`, `-ir`, `-container`,
-`-measure`, `-tessellate`), pinned in `Cargo.toml` to one commit (0.7.4+, `0bc96bf`); Cargo fetches them
+`-measure`, `-tessellate`), pinned in `Cargo.toml` to one commit (0.7.18, `b01c2dc`); Cargo fetches them
 from GitHub on the first build. A newer cadmpeg reads more of Fusion's files; to take one,
 move the `rev` of all six in `Cargo.toml` and `CADMPEG_REV` in `build.rs` together, rebuild,
 and run the regression set. Until then nothing about cadmpeg changes.

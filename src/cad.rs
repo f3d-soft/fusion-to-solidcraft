@@ -21,7 +21,7 @@ use cadmpeg_registry::{build_encoder, Format, InputCatalog, ResolvedSource, DETE
 
 
 /// The version and commit of the linked cadmpeg.
-pub const VERSION: &str = concat!("cadmpeg 0.7.4+ (", env!("CADMPEG_REV"), ", linked)");
+pub const VERSION: &str = concat!("cadmpeg 0.7.18 (", env!("CADMPEG_REV"), ", linked)");
 
 /// A decoded file.
 pub struct Doc {
@@ -282,6 +282,7 @@ pub fn to_step(src: &Path, out: &Path, timeout: std::time::Duration) -> Result<(
         let mut d = load(&src, depth_for(Format::Step))?;
         d.note_placements();
         d.drop_hidden();
+        d.not_only_a_mesh()?;
         d.outer_shells_first();
         d.fill_lost_faces();
         UNREAD.store(d.count_unread(), std::sync::atomic::Ordering::Relaxed);
@@ -513,6 +514,15 @@ pub fn placements_shown() -> Vec<(Vec<String>, bool)> {
 static PLACES: std::sync::Mutex<Vec<(Vec<String>, bool)>> = std::sync::Mutex::new(Vec::new());
 
 impl Doc {
+    /// An error for a design that holds a mesh and no body: a STEP would carry its triangles,
+    /// which SolidCraft doesn't open as a part.
+    fn not_only_a_mesh(&self) -> Result<(), String> {
+        if self.ir.geometry.bodies.is_empty() && !self.ir.model.tessellations.is_empty() {
+            return Err("the design holds only a mesh, not a solid. Convert it in Fusion first (Mesh, Convert Mesh)".into());
+        }
+        Ok(())
+    }
+
     /// What `placements_shown` gives. STEP says which components are hidden (INVISIBILITY), but
     /// SolidCraft doesn't read that, nor can STEP say it of a part inside one placement only.
     fn note_placements(&self) {
@@ -577,6 +587,7 @@ pub fn to_step_at_origin(src: &Path, out: &Path, timeout: std::time::Duration) -
         let mut d = load(&src, depth_for(Format::Step))?;
         d.note_placements();
         d.drop_hidden();
+        d.not_only_a_mesh()?;
         d.outer_shells_first();
         d.fill_lost_faces();
         UNREAD.store(d.count_unread(), std::sync::atomic::Ordering::Relaxed);

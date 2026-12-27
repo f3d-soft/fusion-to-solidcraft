@@ -21,12 +21,12 @@ serde_json = "1"
 zip = { version = "2", default-features = false, features = ["deflate", "zstd"] }
 # cadmpeg, linked in: only its Fusion and STEP codecs. Pinned to one commit; move the
 # rev (and CADMPEG_REV in build.rs) deliberately to take a newer cadmpeg.
-cadmpeg-registry = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c", default-features = false, features = ["f3d", "step", "alibre", "sat"] }
-cadmpeg-core = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c" }
-cadmpeg-ir = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c" }
-cadmpeg-container = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c" }
-cadmpeg-measure = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c" }
-cadmpeg-tessellate = { git = "https://github.com/cadmpeg/cadmpeg", rev = "0bc96bf783246e7fd55591bd226f54b102c17b1c" }
+cadmpeg-registry = { git = "https://github.com/cadmpeg/cadmpeg", rev = "b01c2dce9619cf34d79c1577ccaabe1f649dd1e1", default-features = false, features = ["f3d", "step", "alibre", "sat"] }
+cadmpeg-core = { git = "https://github.com/cadmpeg/cadmpeg", rev = "b01c2dce9619cf34d79c1577ccaabe1f649dd1e1" }
+cadmpeg-ir = { git = "https://github.com/cadmpeg/cadmpeg", rev = "b01c2dce9619cf34d79c1577ccaabe1f649dd1e1" }
+cadmpeg-container = { git = "https://github.com/cadmpeg/cadmpeg", rev = "b01c2dce9619cf34d79c1577ccaabe1f649dd1e1" }
+cadmpeg-measure = { git = "https://github.com/cadmpeg/cadmpeg", rev = "b01c2dce9619cf34d79c1577ccaabe1f649dd1e1" }
+cadmpeg-tessellate = { git = "https://github.com/cadmpeg/cadmpeg", rev = "b01c2dce9619cf34d79c1577ccaabe1f649dd1e1" }
 
 [profile.release]
 strip = true
