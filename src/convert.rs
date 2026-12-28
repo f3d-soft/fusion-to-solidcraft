@@ -902,6 +902,8 @@ thread_local! {
 /// first that checks against the body.
 fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::Measure, body: &str, d: &Value) -> Option<Vec<Value>> {
     let mut tried: Vec<Vec<Value>> = Vec::new();
+    // (time put into rounds SolidCraft refuses, for all the ways together)
+    let mut mending = Duration::ZERO;
     for cand in crate::replay::body_candidates(d) {
         crate::replay::ONE_OF.with(|x| *x.borrow_mut() = Some(cand.clone()));
         let made = crate::replay::script(d, body);
@@ -928,6 +930,30 @@ fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::M
                 checked = build_check(o, work, orig, orig_m, &plan, &json!({"commands": own}));
                 cmds = own;
             }
+        }
+        // (its rounds put another way, as for a design of one body)
+        if checked.as_ref().is_err_and(|e| at_a_round(e)) && mending < Duration::from_secs(120) {
+            let t0 = std::time::Instant::now();
+            let first = cmds.clone();
+            let mut seen: Vec<Vec<Value>> = vec![first.clone()];
+            for way in 0..4 {
+                let mended = mend_rounds(o, work, first.clone(), way);
+                if !seen.contains(&mended) {
+                    seen.push(mended.clone());
+                    checked = build_check(o, work, orig, orig_m, &plan, &json!({"commands": mended}));
+                    cmds = mended;
+                    if let (Err(e), true) = (&checked, std::env::var_os("F3DCONVERT_DEBUG").is_some()) {
+                        eprintln!("  mended ({way}): {}", e.lines().next().unwrap_or(""));
+                    }
+                    if checked.is_ok() || checked.as_ref().is_err_and(|e| !e.starts_with("check failed")) {
+                        break;
+                    }
+                }
+                if mending + t0.elapsed() > Duration::from_secs(120) {
+                    break;
+                }
+            }
+            mending += t0.elapsed();
         }
         match checked {
             Ok(()) => {
