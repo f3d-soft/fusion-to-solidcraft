@@ -21,6 +21,7 @@ mod convert;
 mod fasteners;
 mod hull;
 mod ini;
+mod lemon;
 mod recognise;
 mod regions;
 mod replay;

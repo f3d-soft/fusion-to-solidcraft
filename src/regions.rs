@@ -177,6 +177,32 @@ struct Step {
     span: (f64, f64),
     cut: bool,
     takes: Option<Vec<usize>>,
+    /// A whole turn about this line of the sketch's plane instead.
+    turn: Option<(V3, V3)>,
+}
+
+impl Step {
+    /// The regions a point is in, by what the step sweeps (0: none).
+    fn over(&self, k: &Sketch, p: V3) -> [usize; 2] {
+        let at = |p: V3| {
+            let v = sub(p, k.o);
+            k.region([dot(v, k.x), dot(v, k.y)])
+        };
+        match self.turn {
+            None => {
+                let t = dot(sub(p, k.o), cross(k.x, k.y));
+                [if t > self.span.0 && t < self.span.1 { at(p) } else { 0 }, 0]
+            }
+            // (turned back into the sketch's plane, on either side of the axis)
+            Some((o, d)) => {
+                let v = sub(p, o);
+                let h = dot(v, d);
+                let r = (dot(v, v) - h * h).max(0.0).sqrt();
+                let e = cross(cross(k.x, k.y), d);
+                [r, -r].map(|r| at([0, 1, 2].map(|i| o[i] + d[i] * h + e[i] * r)))
+            }
+        }
+    }
 }
 
 fn arc(a: P2, m: P2, b: P2) -> Option<Vec<P2>> {
@@ -237,9 +263,12 @@ pub fn only_its_own(cmds: &[Value], b: &Brep) -> Option<Vec<Value>> {
 /// that changes nothing.
 pub fn choose(cmds: &[Value], b: &Brep, most: f64) -> Option<Vec<Value>> {
     let tris: Vec<[V3; 3]> = b.faces.iter().flat_map(|f| f.tris.iter().copied()).collect();
-    if tris.is_empty() || !cmds.iter().any(|c| c["command"] == "solid.extrude" && c["params"]["sketch"].is_string() && c["params"]["profiles"].is_null()) {
+    if tris.is_empty() || !cmds.iter().any(|c| (c["command"] == "solid.extrude" || c["command"] == "solid.revolve") && c["params"]["sketch"].is_string() && c["params"]["profiles"].is_null()) {
         return None;
     }
+    // (each sketch's straight lines, in order: a revolve's axis is named by its number)
+    let mut lines: Vec<(V3, V3)> = Vec::new();
+    let mut axes: HashMap<String, Vec<(V3, V3)>> = HashMap::new();
     let mut sketches: Vec<Sketch> = Vec::new();
     let mut named: HashMap<String, usize> = HashMap::new();
     let mut steps: Vec<Step> = Vec::new();
@@ -255,10 +284,17 @@ pub fn choose(cmds: &[Value], b: &Brep, most: f64) -> Option<Vec<Value>> {
         match c["command"].as_str().unwrap_or("") {
             "sketch.create" => {
                 segs.clear();
+                lines.clear();
                 known = true;
                 open = a3(&p["plane"]["origin"]).zip(a3(&p["plane"]["x_dir"])).zip(a3(&p["plane"]["y_dir"])).map(|((o, x), y)| (p["name"].as_str().unwrap_or("").to_string(), (o, x, y)));
             }
-            "sketch.line" => draw(p["points"].as_array().and_then(|a| a.iter().map(a2).collect())),
+            "sketch.line" => {
+                if let (Some((_, (o, x, y))), Some(a), Some(b)) = (&open, a2(&p["points"][0]), a2(&p["points"][1])) {
+                    let at = |q: P2| [0, 1, 2].map(|k| o[k] + x[k] * q[0] + y[k] * q[1]);
+                    lines.push((at(a), at(b)));
+                }
+                draw(p["points"].as_array().and_then(|a| a.iter().map(a2).collect()))
+            }
             "sketch.arc.three_point" => draw((|| arc(a2(&p["start"])?, a2(&p["through"])?, a2(&p["end"])?))()),
             "sketch.circle.center" => draw((|| {
                 let (q, r) = (a2(&p["center"])?, p["radius"].as_f64()?);
@@ -267,11 +303,13 @@ pub fn choose(cmds: &[Value], b: &Brep, most: f64) -> Option<Vec<Value>> {
             "sketch.finish" => {
                 if let Some((name, pl)) = open.take().filter(|_| known) {
                     if let Some(s) = Sketch::new(pl, &segs) {
+                        axes.insert(name.clone(), lines.clone());
                         named.insert(name, sketches.len());
                         sketches.push(s);
                     }
                 }
             }
+            s @ ("sketch.ellipse" | "sketch.spline.control_knots") => draw(crate::replay::drawn_points(s, p)),
             s if s.starts_with("sketch.") => known = false,
             "solid.extrude" => {
                 let Some(&sk) = p["sketch"].as_str().and_then(|s| named.get(s)) else { continue };
@@ -296,19 +334,50 @@ pub fn choose(cmds: &[Value], b: &Brep, most: f64) -> Option<Vec<Value>> {
                         None => (1..n).collect(),
                     }),
                 };
-                steps.push(Step { cmd: k, sketch: sk, span, cut: p["operation"] == "cut", takes });
+                steps.push(Step { cmd: k, sketch: sk, span, cut: p["operation"] == "cut", takes, turn: None });
+            }
+            "solid.revolve" if p["angle"].as_f64().is_some_and(|a| a > 360.0 - 1e-6) => {
+                let Some((name, &sk)) = p["sketch"].as_str().and_then(|s| Some((s, named.get(s)?))) else { continue };
+                let line = match p["axis"].as_str() {
+                    Some(l) => l.strip_prefix('l').and_then(|n| n.parse::<usize>().ok()).and_then(|n| axes.get(name)?.get(n.checked_sub(1)?).copied()).map(|(a, b)| (a, sub(b, a))),
+                    None => a3(&p["axis"]["origin"]).zip(a3(&p["axis"]["dir"])),
+                };
+                let Some((o, d)) = line else { continue };
+                let l = dot(d, d).sqrt();
+                let of = &sketches[sk];
+                let n = cross(of.x, of.y);
+                if l < 1e-9 || dot(d, n).abs() > 1e-6 * l || dot(sub(o, of.o), n).abs() > 1e-4 {
+                    continue;
+                }
+                let m = of.cells.len();
+                let takes = match p["profiles"].as_array() {
+                    None if m <= 2 => Some((1..m).collect()),
+                    None => None,
+                    Some(a) => Some(match a.iter().map(|q| a2(&q["point"])).collect::<Option<Vec<P2>>>() {
+                        Some(pts) => pts.iter().map(|&q| of.region(q)).filter(|r| *r > 0).collect(),
+                        None => (1..m).collect(),
+                    }),
+                };
+                steps.push(Step { cmd: k, sketch: sk, span: (0.0, 0.0), cut: p["operation"] == "cut", takes, turn: Some((o, d.map(|v| v / l))) });
             }
             _ => {}
         }
     }
     // points through a region's depth: whether each is solid in the end
-    let sample = |s: &Sketch, r: usize, (lo, hi): (f64, f64)| -> Vec<V3> {
+    let sample = |s: &Sketch, r: usize, (lo, hi): (f64, f64), turn: Option<(V3, V3)>| -> Vec<V3> {
         let n = cross(s.x, s.y);
         let cells = &s.cells[r];
         let every = (cells.len() as f64 / 60.0).max(1.0);
         (0..60).map(|i| (i as f64 * every) as usize).take_while(|i| *i < cells.len()).flat_map(|i| {
             let q = s.middle(cells[i]);
             [0.07, 0.29, 0.5, 0.71, 0.93].map(|f| {
+                if let Some((o, d)) = turn {
+                    let v = sub([0, 1, 2].map(|k| s.o[k] + s.x[k] * q[0] + s.y[k] * q[1]), o);
+                    let (h, a) = (dot(v, d), std::f64::consts::TAU * f);
+                    let e = [0, 1, 2].map(|k| v[k] - d[k] * h);
+                    let g = cross(d, e);
+                    return [0, 1, 2].map(|k| o[k] + d[k] * h + e[k] * a.cos() + g[k] * a.sin());
+                }
                 let t = lo + (hi - lo) * f;
                 [0, 1, 2].map(|k| s.o[k] + s.x[k] * q[0] + s.y[k] * q[1] + n[k] * t)
             })
@@ -322,10 +391,7 @@ pub fn choose(cmds: &[Value], b: &Brep, most: f64) -> Option<Vec<Value>> {
         for i in these {
             let s = &sketches[steps[i].sketch];
             let gone = |p: V3| steps[i + 1..].iter().filter(|c| c.cut).any(|c| {
-                let k = &sketches[c.sketch];
-                let v = sub(p, k.o);
-                let t = dot(v, cross(k.x, k.y));
-                t > c.span.0 && t < c.span.1 && c.takes.as_ref().is_some_and(|r| r.contains(&k.region([dot(v, k.x), dot(v, k.y)]).max(1)) && k.region([dot(v, k.x), dot(v, k.y)]) > 0)
+                c.takes.as_ref().is_some_and(|r| c.over(&sketches[c.sketch], p).iter().any(|a| *a > 0 && r.contains(a)))
             });
             // (a flat moved in since takes what lay over it; a round takes its corner)
             let moved = |p: V3| cmds[steps[i].cmd + 1..].iter().filter(|c| c["command"] == "solid.offset_face").any(|c| {
@@ -357,7 +423,7 @@ pub fn choose(cmds: &[Value], b: &Brep, most: f64) -> Option<Vec<Value>> {
                 }
             }
             let fits: Vec<usize> = (1..s.cells.len()).filter(|&r| s.cells[r].len() >= 4).filter(|&r| {
-                let pts = sample(s, r, span);
+                let pts = sample(s, r, span, steps[i].turn);
                 let left = share(&pts, &|p| solid_at(&tris, p));
                 // (a join nothing is left of wasn't one)
                 let q = if cuts { 1.0 - left } else if left < 0.1 { left } else { share(&pts, &|p| solid_at(&tris, p) || gone(p) || moved(p) || rounded(p)) };
@@ -376,13 +442,18 @@ pub fn choose(cmds: &[Value], b: &Brep, most: f64) -> Option<Vec<Value>> {
     for i in asked {
         let s = &sketches[steps[i].sketch];
         let takes = steps[i].takes.clone().unwrap_or_default();
-        if takes.is_empty() || takes.len() == (1..s.cells.len()).filter(|&r| s.cells[r].len() >= 4).count() {
+        // (all of them, in one body: said so too, as a loop inside another is a hole else)
+        let new = out[steps[i].cmd]["params"]["operation"] == "new" && takes.len() > 1;
+        if takes.is_empty() || !new && takes.len() == (1..s.cells.len()).filter(|&r| s.cells[r].len() >= 4).count() {
             continue;
         }
         out[steps[i].cmd]["params"]["profiles"] = json!(takes.iter().map(|&r| {
             let q = s.middle(s.cells[r][0]);
             json!({"point": q.map(|v| (v * 1e6).round() / 1e6)})
         }).collect::<Vec<_>>());
+        if new {
+            out[steps[i].cmd]["params"]["touching"] = json!("one_body");
+        }
         changed = true;
     }
     changed.then_some(out)

@@ -38,8 +38,10 @@ fn same(a: &Sig, b: &Sig) -> bool {
             let along = dot(v, *d);
             norm(sub(v, mul(*d, along))) < 0.01 && (along * half.tan()).abs() < 0.01 && norm(sub(*d, *d2)) < 1e-3 && (half - h2).abs() < 1e-4
         }
+            // (a dome on the inside of its torus has its ring's radius negative, or not, by who
+            // wrote it; the volumes tell the two sides apart)
         (Sig::Torus { c, d, major, minor }, Sig::Torus { c: c2, d: d2, major: m2, minor: n2 }) => {
-            dist(*c, *c2) < 0.01 && norm(sub(*d, *d2)) < 1e-3 && (major - m2).abs() < 0.002 && (minor - n2).abs() < 0.002
+            dist(*c, *c2) < 0.01 && norm(sub(*d, *d2)) < 1e-3 && (major.abs() - m2.abs()).abs() < 0.002 && (minor - n2).abs() < 0.002
         }
         (Sig::Sphere { c, r }, Sig::Sphere { c: c2, r: r2 }) => dist(*c, *c2) < 0.01 && (r - r2).abs() < 0.002,
         (Sig::Ellip { f, d, u, ra, rb }, Sig::Ellip { f: f2, d: d2, u: u2, ra: a2, rb: b2 }) => {
@@ -234,6 +236,13 @@ pub fn compare(orig: &Brep, skip: &[usize], patch_faces: &[usize], orig_m: &Meas
                     Sig::Cyl { d, f: o, r } => {
                         let v = sub(*p, *o);
                         (norm(sub(v, mul(*d, dot(v, *d)))) - r).abs() < 0.01
+                    }
+                    // (how far off the ellipse, by its slope there)
+                    Sig::Ellip { f: o, d, u, ra, rb } => {
+                        let v = sub(*p, *o);
+                        let (x, y) = (dot(v, *u) / ra, dot(v, cross(*d, *u)) / rb);
+                        let slope = 2.0 * (x / ra).hypot(y / rb);
+                        slope > 1e-12 && ((x * x + y * y - 1.0) / slope).abs() < 0.01
                     }
                     _ => false,
                 })

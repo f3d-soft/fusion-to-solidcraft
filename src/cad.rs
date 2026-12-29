@@ -151,6 +151,14 @@ impl Doc {
             plan.write_to(&mut w).map_err(|e| format!("cadmpeg could not write the {} file: {e}", format.name()))?;
             w.flush().map_err(|e| e.to_string())?;
         }
+        if matches!(format, Format::Step) {
+            if let Some(told) = std::fs::read(&tmp).ok().and_then(|b| crate::lemon::told(&b)) {
+                std::fs::write(&tmp, told).map_err(|e| e.to_string())?;
+                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                    eprintln!("  a dome on the inside of its torus, written so");
+                }
+            }
+        }
         std::fs::rename(&tmp, out).map_err(|e| format!("can't write {}: {e}", out.display()))
     }
 

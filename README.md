@@ -32,7 +32,8 @@ tapped and counterbored holes, pockets and slots.
   built it, step by step from its own timeline: its sketches on their planes (and 3D sketches
   drawn on a plane), extrudes (one
   way or symmetric, drafted, or starting or ending on another face; new body, cut, join or
-  intersect, through all or two ways, picking each sketch region as Fusion did), revolves,
+  intersect, through all or two ways, picking each sketch region as Fusion did, or as the finished part shows where its file
+  doesn't say), revolves,
   fillets and chamfers on the same edges, shells, offset faces, mirrors, circular patterns,
   straight-line patterns of features or of a body, drilled holes,
   bodies combined, moved, scaled or split by a plane, deleted faces, sweeps along a sketched path, lofts between sketch outlines or flat
