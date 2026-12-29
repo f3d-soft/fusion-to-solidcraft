@@ -1409,6 +1409,28 @@ fn mend_rounds(o: &Options, work: &Path, mut cmds: Vec<Value>, way: usize) -> Ve
                 tries.rotate_left(before);
             }
         }
+        // (a chamfer as cuts straight along its edge; where the edge only touches the body it stands
+        // on, what the cut takes of that is put back)
+        if c["command"] == "solid.chamfer" {
+            let shape = crate::replay::SHAPE.with(|x| x.borrow().clone());
+            if let Some(cuts) = shape.as_ref().and_then(|b| bevel_as_cuts(&c, b)) {
+                let mut v = cmds[..k].to_vec();
+                v.extend(cuts);
+                if e.contains("touches another edge") {
+                    if let Some(first) = cmds[..k].iter().find(|x| is_solid(x)).filter(|x| x["command"] == "solid.extrude" && x["params"]["operation"] == "new") {
+                        let mut again = first.clone();
+                        let p = again["params"].as_object_mut().unwrap();
+                        p.remove("body_name");
+                        p.insert("name".into(), json!(format!("{} again", first["params"]["name"].as_str().unwrap_or("Base"))));
+                        p.insert("operation".into(), json!("join"));
+                        p.insert("targets".into(), json!([c["params"]["body"]]));
+                        p.insert("touching".into(), json!("one_body"));
+                        v.push(again);
+                    }
+                }
+                tries.push(("made as cuts along its edge".into(), v, k + 1));
+            }
+        }
         let mut last = String::new();
         let Some((how, v, n)) = tries.into_iter().find(|(_, v, _)| t0.elapsed() < limit && run(v).map(|e| last = e).is_none()) else {
             said(&format!("no other way built; the last: {last}"));
@@ -1601,6 +1623,49 @@ fn round_as_cuts(c: &Value, b: &brep::Brep, past: f64, ends: f64) -> Option<Vec<
         out.push(step);
     }
     (!out.is_empty() && out.len() < 600).then_some(out)
+}
+
+/// An even chamfer between flat faces SolidCraft can't make, as Fusion left it on the finished
+/// part: the corner beyond each of its faces cut away, from end to end.
+fn bevel_as_cuts(c: &Value, b: &brep::Brep) -> Option<Vec<Value>> {
+    use brep::{cross, dot, sub};
+    type V = [f64; 3];
+    let r9 = |x: f64| (x * 1e9).round() / 1e9 + 0.0;
+    let v9 = |a: V| json!([r9(a[0]), r9(a[1]), r9(a[2])]);
+    let d = c["params"]["distance"].as_f64()?;
+    let body = c["params"]["body"].as_str()?;
+    let name = c["params"]["name"].as_str().unwrap_or("Chamfer");
+    let half = std::f64::consts::FRAC_1_SQRT_2;
+    let past = 1.0;
+    let mut done: Vec<(V, V)> = Vec::new();
+    let mut out: Vec<Value> = Vec::new();
+    for e in c["params"]["edges"].as_array()? {
+        let p = [e[0].as_f64()?, e[1].as_f64()?, e[2].as_f64()?];
+        let near = |f: &brep::Face| (0..3).all(|k| p[k] > f.bbox[k] - d - 0.01 && p[k] < f.bbox[k + 3] + d + 0.01);
+        // its face, and one of the two it was made between: the other's way follows
+        let (o, n, n1) = b.faces.iter().filter(|f| near(f)).filter_map(|f| f.plane_normal()).filter(|(o, n)| (dot(sub(p, *o), *n) - d * half).abs() < 0.01).find_map(|(o, n)| {
+            let side = b.faces.iter().filter(|f| near(f)).filter_map(|f| f.plane_normal()).find(|(q, m)| dot(sub(p, *q), *m).abs() < 0.01 && (dot(*m, n) - half).abs() < 1e-4)?;
+            Some((o, n, side.1))
+        })?;
+        let n2 = [0, 1, 2].map(|k| n[k] / half - n1[k]);
+        let along = cross(n1, n2);
+        if done.iter().any(|(q, a)| dot(*a, along).abs() > 1.0 - 1e-6 && { let v = sub(p, *q); dot(v, v) - dot(v, along).powi(2) < 1e-4 }) {
+            continue;
+        }
+        done.push((p, along));
+        let ends = b.faces.iter().filter(|f| f.plane_normal().is_some_and(|(q, m)| dot(m, n) > 1.0 - 1e-6 && dot(sub(q, o), n).abs() < 0.01));
+        let (t0, t1) = ends.flat_map(|f| f.verts.iter()).map(|q| dot(sub(*q, p), along)).fold((f64::INFINITY, f64::NEG_INFINITY), |z, t| (z.0.min(t), z.1.max(t)));
+        if t1 - t0 < 1e-3 || !t0.is_finite() {
+            return None;
+        }
+        let nm = if done.len() == 1 { name.to_string() } else { format!("{name} {}", done.len()) };
+        let from = [0, 1, 2].map(|k| p[k] + along[k] * (t0 - past));
+        out.push(json!({"command": "sketch.create", "params": {"name": format!("{nm} profile"), "plane": {"origin": v9(from), "x_dir": v9(n1.map(|k| -k)), "y_dir": v9(n2.map(|k| -k))}}}));
+        out.push(json!({"command": "sketch.line", "params": {"points": [[-past, -past], [r9(d + past), -past], [-past, r9(d + past)]], "closed": true}}));
+        out.push(json!({"command": "sketch.finish", "params": {}}));
+        out.push(json!({"command": "solid.extrude", "params": {"name": nm, "sketch": format!("{nm} profile"), "direction": "positive", "distance": r9(t1 - t0 + 2.0 * past), "operation": "cut", "targets": [body]}}));
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// Whether a build stopped at a round or a chamfer.
