@@ -1046,6 +1046,7 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
     THREADS.with(|th| th.borrow_mut().clear());
     TEXTS.with(|t| t.borrow_mut().clear());
     HAS_TEXT.with(|t| t.set(false));
+    MISTOLD.with(|t| t.set(false));
     // (a flat sketch cadmpeg calls spatial, as a flat one)
     let flat = if cadir["flattened"] == true { None } else { flattened(cadir) };
     let cadir = flat.as_ref().unwrap_or(cadir);
@@ -1381,7 +1382,22 @@ pub fn script_upto(cadir: &Value, body: &str) -> Result<(Vec<Value>, usize, Opti
                 // its own sketch, its regions' curves only
                 let sname = format!("{name} profile");
                 // (regions picked by points draw every curve round them; by curves, the merged set)
-                let pts = if text_sk.is_some() { None } else { region_points(&d, v) };
+                let mut pts = if text_sk.is_some() { None } else { region_points(&d, v) };
+                let (mut curves, mut regions) = (curves, regions);
+                // (a cut through what is still solid in the end took other regions than these)
+                if operation == "cut" && !through_all && from.is_none() && to.is_none() && dist2.is_none() {
+                    let span = match dir {
+                        "symmetric" => (-dist / 2.0, dist / 2.0),
+                        "negative" => (start_offset - dist, start_offset),
+                        _ => (start_offset, start_offset + dist),
+                    };
+                    if pts.as_ref().is_some_and(|q| still_solid(&d, id, pl, nrm, q, span)) {
+                        let whole = json!({"profile": {"picks": {"value": [{"target": {"kind": "sketch", "value": sk}}]}}});
+                        curves = profile_curves(&d, &whole, &name)?.1.iter().filter_map(|c| d.entities.get_key_value(*c).map(|(k, _)| *k)).filter(|c| d.entities[c]["construction"] != true).collect();
+                        (pts, regions) = (None, None);
+                        MISTOLD.with(|t| t.set(true));
+                    }
+                }
                 let drawn: Vec<String> = DRAWN.with(|x| x.borrow().clone());
                 let dr: Vec<&str> = drawn.iter().map(|s| s.as_str()).collect();
                 let ids = sketch_cmds(&d, &mut c, sk, if pts.is_some() && !dr.is_empty() { &dr } else { &curves }, &sname, &name)?;
@@ -3460,6 +3476,8 @@ thread_local! {
     /// Every sketch to 1e-9, as Fusion has it, not only the sloped ones.
     pub static FINE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Whether the last script came to a text.
+    /// Set when a cut's regions, as the file is read, can't be those it took: all its sketch is given.
+    pub static MISTOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub static HAS_TEXT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// The modelled threads the last script made cosmetic.
     pub static THREADS: std::cell::RefCell<Vec<ThreadAllowance>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -4463,6 +4481,34 @@ fn seg_hit(a0: P2, a1: P2, b0: P2, b1: P2, eps: f64) -> Vec<f64> {
         }
     }
     out
+}
+
+/// Is a cut's region still solid in the finished part, with nothing after it that could have put
+/// metal back? Then the file was misread: the step cut something else.
+fn still_solid(d: &Design, id: &str, pl: &Plane, nrm: V3, pts: &[P2], (lo, hi): (f64, f64)) -> bool {
+    if ONE_OF.with(|o| o.borrow().is_some()) {
+        return false;
+    }
+    let later = d.order.iter().skip_while(|i| **i != id).skip(1).filter_map(|i| d.feats.get(i)).filter(|f| f["suppressed"]["value"] != true);
+    for f in later {
+        let op = &f["definition"]["operation"];
+        let takes_away = match op["kind"].as_str().unwrap_or("") {
+            "sketch" | "datum" | "hole" | "fillet" | "chamfer" => true,
+            "extrude" | "revolve" => op["value"]["output"]["boolean"]["op"]["kind"] == "cut",
+            _ => false,
+        };
+        if !takes_away {
+            return false;
+        }
+    }
+    let Some(shape) = SHAPE.with(|x| x.borrow().clone()) else { return false };
+    let tris: Vec<[V3; 3]> = shape.faces.iter().flat_map(|f| f.tris.iter().copied()).collect();
+    pts.iter().any(|q| {
+        [0.1, 0.3, 0.5, 0.7, 0.9].iter().filter(|f| {
+            let t = lo + (hi - lo) * **f;
+            crate::regions::solid_at(&tris, [0, 1, 2].map(|k| pl.o[k] + pl.x[k] * q[0] + pl.y[k] * q[1] + nrm[k] * t))
+        }).count() >= 3
+    })
 }
 
 /// A point inside each picked region of a feature's profile, in its sketch's plane; None when

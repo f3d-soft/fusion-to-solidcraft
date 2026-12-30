@@ -28,7 +28,7 @@ fn a2(v: &Value) -> Option<P2> {
 }
 
 /// Is a point inside the part? By the crossings of a ray with its mesh, three rays voting.
-fn solid_at(tris: &[[V3; 3]], p: V3) -> bool {
+pub fn solid_at(tris: &[[V3; 3]], p: V3) -> bool {
     let rays = [[0.5377, 0.2713, 0.7983], [-0.3119, 0.8411, -0.4418], [0.7717, -0.5921, -0.2323]];
     rays.iter().filter(|&&d| {
         let mut n = 0;
@@ -77,7 +77,7 @@ impl Sketch {
         self.label[k[1] as usize * self.size[0] + k[0] as usize]
     }
 
-    fn new((o, x, y): (V3, V3, V3), segs: &[(P2, P2)]) -> Option<Sketch> {
+    fn new((o, x, y): (V3, V3, V3), segs: &[(P2, P2)], across: f64) -> Option<Sketch> {
         let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
         for p in segs.iter().flat_map(|s| [s.0, s.1]) {
             for k in 0..2 {
@@ -85,7 +85,7 @@ impl Sketch {
                 hi[k] = hi[k].max(p[k]);
             }
         }
-        let step = (hi[0] - lo[0]).max(hi[1] - lo[1]) / 260.0;
+        let step = (hi[0] - lo[0]).max(hi[1] - lo[1]) / across;
         if step.is_nan() || step < 1e-6 {
             return None;
         }
@@ -177,6 +177,8 @@ struct Step {
     span: (f64, f64),
     cut: bool,
     takes: Option<Vec<usize>>,
+    /// Those regions are the step's own, each given by a point in it.
+    sure: bool,
     /// A whole turn about this line of the sketch's plane instead.
     turn: Option<(V3, V3)>,
 }
@@ -262,6 +264,41 @@ pub fn only_its_own(cmds: &[Value], b: &Brep) -> Option<Vec<Value>> {
 /// finished part bears out (`most`: how much of what a join adds must be accounted for); None when
 /// that changes nothing.
 pub fn choose(cmds: &[Value], b: &Brep, most: f64) -> Option<Vec<Value>> {
+    chosen(cmds, b, most, false)
+}
+
+/// How many curves make a sketch a whole drawing: every region of it at once is more than SolidCraft
+/// gets through in the time there is.
+const DRAWING: usize = 500;
+
+/// Does a step take every region of a sketch that is a whole drawing?
+pub fn takes_a_drawing(cmds: &[Value]) -> bool {
+    let mut curves: HashMap<&str, usize> = HashMap::new();
+    let mut open = "";
+    for c in cmds {
+        match c["command"].as_str().unwrap_or("") {
+            "sketch.create" => open = c["params"]["name"].as_str().unwrap_or(""),
+            "sketch.finish" => {}
+            s if s.starts_with("sketch.") => *curves.entry(open).or_insert(0) += 1,
+            "solid.extrude" if c["params"]["profiles"].is_null() => {
+                if c["params"]["sketch"].as_str().is_some_and(|s| curves.get(s).is_some_and(|n| *n > DRAWING)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// `choose` before anything is built, for a drawing: on a finer grid, a cut's region left to the
+/// step that already cuts it as deep, and each such step's sketch drawn with only the curves near
+/// what it takes.
+pub fn choose_first(cmds: &[Value], b: &Brep) -> Option<Vec<Value>> {
+    chosen(cmds, b, 0.97, true)
+}
+
+fn chosen(cmds: &[Value], b: &Brep, most: f64, drawing: bool) -> Option<Vec<Value>> {
     let tris: Vec<[V3; 3]> = b.faces.iter().flat_map(|f| f.tris.iter().copied()).collect();
     if tris.is_empty() || !cmds.iter().any(|c| (c["command"] == "solid.extrude" || c["command"] == "solid.revolve") && c["params"]["sketch"].is_string() && c["params"]["profiles"].is_null()) {
         return None;
@@ -302,7 +339,7 @@ pub fn choose(cmds: &[Value], b: &Brep, most: f64) -> Option<Vec<Value>> {
             })()),
             "sketch.finish" => {
                 if let Some((name, pl)) = open.take().filter(|_| known) {
-                    if let Some(s) = Sketch::new(pl, &segs) {
+                    if let Some(s) = Sketch::new(pl, &segs, if drawing { 1040.0 } else { 260.0 }) {
                         axes.insert(name.clone(), lines.clone());
                         named.insert(name, sketches.len());
                         sketches.push(s);
@@ -334,7 +371,8 @@ pub fn choose(cmds: &[Value], b: &Brep, most: f64) -> Option<Vec<Value>> {
                         None => (1..n).collect(),
                     }),
                 };
-                steps.push(Step { cmd: k, sketch: sk, span, cut: p["operation"] == "cut", takes, turn: None });
+                let sure = p["profiles"].as_array().map_or(n <= 2, |a| a.iter().all(|q| a2(&q["point"]).is_some()));
+                steps.push(Step { cmd: k, sketch: sk, span, cut: p["operation"] == "cut", takes, sure, turn: None });
             }
             "solid.revolve" if p["angle"].as_f64().is_some_and(|a| a > 360.0 - 1e-6) => {
                 let Some((name, &sk)) = p["sketch"].as_str().and_then(|s| Some((s, named.get(s)?))) else { continue };
@@ -358,19 +396,21 @@ pub fn choose(cmds: &[Value], b: &Brep, most: f64) -> Option<Vec<Value>> {
                         None => (1..m).collect(),
                     }),
                 };
-                steps.push(Step { cmd: k, sketch: sk, span: (0.0, 0.0), cut: p["operation"] == "cut", takes, turn: Some((o, d.map(|v| v / l))) });
+                steps.push(Step { cmd: k, sketch: sk, span: (0.0, 0.0), cut: p["operation"] == "cut", takes, sure: false, turn: Some((o, d.map(|v| v / l))) });
             }
             _ => {}
         }
     }
     // points through a region's depth: whether each is solid in the end
+    // (closer together for a drawing: a floor left between two other steps' cuts is thin)
+    let depths: Vec<f64> = if drawing { (0..20).map(|i| (i as f64 + 0.47) / 20.0).collect() } else { vec![0.07, 0.29, 0.5, 0.71, 0.93] };
     let sample = |s: &Sketch, r: usize, (lo, hi): (f64, f64), turn: Option<(V3, V3)>| -> Vec<V3> {
         let n = cross(s.x, s.y);
         let cells = &s.cells[r];
         let every = (cells.len() as f64 / 60.0).max(1.0);
         (0..60).map(|i| (i as f64 * every) as usize).take_while(|i| *i < cells.len()).flat_map(|i| {
             let q = s.middle(cells[i]);
-            [0.07, 0.29, 0.5, 0.71, 0.93].map(|f| {
+            let at = |f: f64| -> V3 {
                 if let Some((o, d)) = turn {
                     let v = sub([0, 1, 2].map(|k| s.o[k] + s.x[k] * q[0] + s.y[k] * q[1]), o);
                     let (h, a) = (dot(v, d), std::f64::consts::TAU * f);
@@ -380,14 +420,19 @@ pub fn choose(cmds: &[Value], b: &Brep, most: f64) -> Option<Vec<Value>> {
                 }
                 let t = lo + (hi - lo) * f;
                 [0, 1, 2].map(|k| s.o[k] + s.x[k] * q[0] + s.y[k] * q[1] + n[k] * t)
-            })
+            };
+            depths.iter().map(|f| at(*f)).collect::<Vec<_>>()
         }).collect()
     };
     let share = |pts: &[V3], ok: &dyn Fn(V3) -> bool| pts.iter().filter(|p| ok(**p)).count() as f64 / pts.len().max(1) as f64;
     let asked: Vec<usize> = (0..steps.len()).filter(|&i| steps[i].takes.is_none()).collect();
     // the cuts first: they say what a join may have lost since
     for cuts in [true, false] {
-        let these: Vec<usize> = asked.iter().copied().filter(|&i| steps[i].cut == cuts).collect();
+        let mut these: Vec<usize> = asked.iter().copied().filter(|&i| steps[i].cut == cuts).collect();
+        if drawing && cuts {
+            // (the deepest first: what it takes, a shallower one needn't)
+            these.sort_by(|&x, &y| (steps[y].span.1 - steps[y].span.0).total_cmp(&(steps[x].span.1 - steps[x].span.0)));
+        }
         for i in these {
             let s = &sketches[steps[i].sketch];
             let gone = |p: V3| steps[i + 1..].iter().filter(|c| c.cut).any(|c| {
@@ -431,14 +476,23 @@ pub fn choose(cmds: &[Value], b: &Brep, most: f64) -> Option<Vec<Value>> {
                     let m = s.middle(s.cells[r][0]);
                     eprintln!("  {}: region at ({:.2}, {:.2}) fits the finished part {:.0} %", cmds[steps[i].cmd]["params"]["name"].as_str().unwrap_or(""), m[0], m[1], q * 100.0);
                 }
+                if drawing && cuts && steps.iter().enumerate().any(|(j, c)| {
+                    j != i && c.cut && c.sure && c.takes.as_ref().is_some_and(|t| {
+                        share(&pts, &|p| c.over(&sketches[c.sketch], p).iter().any(|a| *a > 0 && t.contains(a))) > 0.95
+                    })
+                }) {
+                    return false;
+                }
                 // (rounds made since fill a cut's corners a little)
-                q > if cuts { 0.85 } else { most }
+                q > if cuts && drawing { 0.93 } else if cuts { 0.85 } else { most }
             }).collect();
             steps[i].takes = Some(fits);
+            steps[i].sure = true;
         }
     }
     let mut out = cmds.to_vec();
     let mut changed = false;
+    let mut spare: Vec<usize> = Vec::new();
     for i in asked {
         let s = &sketches[steps[i].sketch];
         let takes = steps[i].takes.clone().unwrap_or_default();
@@ -446,6 +500,13 @@ pub fn choose(cmds: &[Value], b: &Brep, most: f64) -> Option<Vec<Value>> {
         let new = out[steps[i].cmd]["params"]["operation"] == "new" && takes.len() > 1;
         if takes.is_empty() || !new && takes.len() == (1..s.cells.len()).filter(|&r| s.cells[r].len() >= 4).count() {
             continue;
+        }
+        // (regions side by side as one, the curves between them left out: SolidCraft can lose one of them)
+        let mut takes = takes;
+        if drawing && steps[i].turn.is_none() {
+            let (gone, one) = spare_curves(cmds, steps[i].cmd, s, &takes);
+            spare.extend(gone);
+            takes = one;
         }
         out[steps[i].cmd]["params"]["profiles"] = json!(takes.iter().map(|&r| {
             let q = s.middle(s.cells[r][0]);
@@ -456,7 +517,16 @@ pub fn choose(cmds: &[Value], b: &Brep, most: f64) -> Option<Vec<Value>> {
         }
         changed = true;
     }
-    changed.then_some(out)
+    if !changed {
+        return None;
+    }
+    spare.sort();
+    let mut k = 0;
+    out.retain(|_| {
+        k += 1;
+        spare.binary_search(&(k - 1)).is_err()
+    });
+    Some(out)
 }
 
 /// Each flat moved into the part that ends in an inside bend, cut down instead, bend and all:
@@ -554,4 +624,87 @@ fn cut_down(c: &Value, b: &Brep) -> Option<Vec<Value>> {
     out.push(json!({"command": "sketch.finish", "params": {}}));
     out.push(json!({"command": "solid.extrude", "params": {"sketch": sk, "direction": "positive", "distance": r9(t1 - t0 + 2.0 * past), "operation": "cut", "targets": [body], "name": name}}));
     Some(out)
+}
+
+/// The curves of a step's own sketch that run nowhere near the regions it takes, or only between two
+/// of them, by their place in the commands; and the regions left, those so joined given once. (One left in that ends in the open does no harm; one left out of a region's edge
+/// would open it, so what is near is kept.)
+fn spare_curves(cmds: &[Value], step: usize, s: &Sketch, takes: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    const NEAR: i64 = 6;
+    let name = &cmds[step]["params"]["sketch"];
+    if cmds.iter().enumerate().any(|(k, c)| k != step && c["params"]["sketch"] == *name) {
+        return (Vec::new(), takes.to_vec());
+    }
+    let Some(first) = cmds[..step].iter().rposition(|c| c["command"] == "sketch.create" && c["params"]["name"] == *name) else { return (Vec::new(), takes.to_vec()) };
+    // the cells near what is taken
+    let (w, h) = (s.size[0] as i64, s.size[1] as i64);
+    let mut near = vec![false; s.label.len()];
+    for &r in takes {
+        for &c in &s.cells[r] {
+            let (i, j) = (c as i64 % w, c as i64 / w);
+            // (a cell with its own kind all round it adds nothing its neighbours don't)
+            if i > 0 && j > 0 && i + 1 < w && j + 1 < h && [c - 1, c + 1, c - w as usize, c + w as usize].iter().all(|n| s.label[*n] == r) {
+                near[c] = true;
+                continue;
+            }
+            for y in (j - NEAR).max(0)..=(j + NEAR).min(h - 1) {
+                for x in (i - NEAR).max(0)..=(i + NEAR).min(w - 1) {
+                    near[(y * w + x) as usize] = true;
+                }
+            }
+        }
+    }
+    let by = |q: P2| {
+        let k = [0, 1].map(|k| ((q[k] - s.at[k]) / s.step).round());
+        k[0] >= 0.0 && k[1] >= 0.0 && k[0] < w as f64 && k[1] < h as f64 && near[k[1] as usize * s.size[0] + k[0] as usize]
+    };
+    // which region each is joined to
+    let mut with: HashMap<usize, usize> = takes.iter().map(|&r| (r, r)).collect();
+    fn root(with: &HashMap<usize, usize>, mut r: usize) -> usize {
+        while with[&r] != r {
+            r = with[&r];
+        }
+        r
+    }
+    let mut gone = Vec::new();
+    for k in first + 1..step {
+        let p = &cmds[k]["params"];
+        // (only lines: they are what a drawing has thousands of)
+        if cmds[k]["command"] != "sketch.line" {
+            continue;
+        }
+        let Some(pts) = p["points"].as_array().and_then(|a| a.iter().map(a2).collect::<Option<Vec<P2>>>()) else { continue };
+        let far = !pts.windows(2).any(|e| {
+            let n = ((e[1][0] - e[0][0]).hypot(e[1][1] - e[0][1]) / s.step).ceil().max(1.0);
+            (0..=n as usize).any(|i| by([0, 1].map(|k| e[0][k] + (e[1][k] - e[0][k]) * i as f64 / n)))
+        });
+        if far {
+            gone.push(k);
+            continue;
+        }
+        // (the regions on its two sides, all along it)
+        let mut sides: Option<(usize, usize)> = None;
+        let between = pts.windows(2).all(|e| {
+            let (d, l) = ([e[1][0] - e[0][0], e[1][1] - e[0][1]], (e[1][0] - e[0][0]).hypot(e[1][1] - e[0][1]));
+            if l < 1e-9 {
+                return true;
+            }
+            let n = (l / s.step).ceil().max(1.0);
+            (0..=n as usize).all(|i| {
+                let q = [0, 1].map(|k| e[0][k] + d[k] * i as f64 / n);
+                let by = |w: f64| s.region([q[0] - d[1] / l * w * s.step, q[1] + d[0] / l * w * s.step]);
+                let two = (by(1.5), by(-1.5));
+                let same = sides.is_none_or(|t| t == two);
+                sides = Some(two);
+                same && takes.contains(&two.0) && takes.contains(&two.1)
+            })
+        });
+        if let Some((a, b)) = sides.filter(|(a, b)| between && a != b) {
+            let (a, b) = (root(&with, a), root(&with, b));
+            with.insert(a.max(b), a.min(b));
+            gone.push(k);
+        }
+    }
+    let left = takes.iter().copied().filter(|r| with[r] == *r).collect();
+    (gone, left)
 }

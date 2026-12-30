@@ -717,7 +717,14 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
             let made = crate::replay::design(&cadir).ok_or_else(|| "no timeline".to_string()).and_then(|d| crate::replay::script(&d, body));
             crate::replay::OUTLINES.with(|x| x.set(false));
             match made {
-                Ok(cmds) => {
+                Ok(mut cmds) => {
+                    // (every region of a whole drawing is more than SolidCraft can build in the time,
+                    // and regions misread are known to be wrong: told by the finished part first)
+                    if crate::replay::MISTOLD.with(|t| t.get()) || crate::regions::takes_a_drawing(&cmds) {
+                        if let Some(told) = crate::regions::choose_first(&cmds, &orig) {
+                            cmds = told;
+                        }
+                    }
                     let script = json!({"commands": cmds});
                     let _ = std::fs::write(work.join("replay.json"), serde_json::to_vec_pretty(&script).unwrap_or_default());
                     drop(script);
@@ -1263,23 +1270,26 @@ fn build_check(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::Mea
 fn mend_rounds(o: &Options, work: &Path, mut cmds: Vec<Value>, way: usize) -> Vec<Value> {
     let s = |p: &Path| p.to_string_lossy().into_owned();
     let t0 = std::time::Instant::now();
-    let limit = Duration::from_secs(120);
+    // (two minutes, or eight builds of a part that is slow to build; the first is timed)
+    let limit = std::cell::Cell::new(Duration::from_secs(300));
     let sp = work.join("mend.json");
     let run = |c: &[Value]| -> Option<String> {
         if std::fs::write(&sp, serde_json::to_vec(&json!({"commands": c})).unwrap_or_default()).is_err() {
             return Some(String::new());
         }
-        let r = tools::run(&o.sc_cli, &["run", &s(&sp), "--quiet"], work, limit.saturating_sub(t0.elapsed()).max(Duration::from_secs(5)));
+        let r = tools::run(&o.sc_cli, &["run", &s(&sp), "--quiet"], work, limit.get().saturating_sub(t0.elapsed()).max(Duration::from_secs(5)));
         (!r.ok).then(|| r.text.lines().find(|l| l.contains("error")).unwrap_or("").to_string())
     };
     let is_solid = |c: &Value| c["command"].as_str().is_some_and(|x| x.starts_with("solid."));
     let is_sketch = |c: &Value| c["command"].as_str().is_some_and(|x| x.starts_with("sketch."));
     let nums = |t: &str| -> Vec<f64> { t.split(|c: char| !(c.is_ascii_digit() || c == '-' || c == '.')).filter_map(|x| x.trim_end_matches('.').parse().ok()).collect() };
     let mut err = run(&cmds);
+    let slow = t0.elapsed() > Duration::from_secs(20);
+    limit.set((t0.elapsed() * 8).clamp(Duration::from_secs(120), Duration::from_secs(600)));
     while let Some(e) = err {
         // ("step 15 (solid.fillet)", counted from one)
         let k = e.split("step ").nth(1).and_then(|x| x.split(' ').next()).and_then(|x| x.parse::<usize>().ok()).unwrap_or(0);
-        if k == 0 || k > cmds.len() || t0.elapsed() > limit || !matches!(cmds[k - 1]["command"].as_str(), Some("solid.fillet" | "solid.chamfer")) {
+        if k == 0 || k > cmds.len() || t0.elapsed() > limit.get() || !matches!(cmds[k - 1]["command"].as_str(), Some("solid.fillet" | "solid.chamfer")) {
             break;
         }
         let k = k - 1;
@@ -1338,7 +1348,7 @@ fn mend_rounds(o: &Options, work: &Path, mut cmds: Vec<Value>, way: usize) -> Ve
                     tries.push(("made as one with the round before it".into(), v, k + 1));
                     break;
                 };
-                let Some(Some(drop)) = gone(&e2, &c2).filter(|_| t0.elapsed() < limit) else { break };
+                let Some(Some(drop)) = gone(&e2, &c2).filter(|_| t0.elapsed() < limit.get()) else { break };
                 c2["params"]["edges"].as_array_mut().unwrap().remove(drop);
             }
         }
@@ -1405,7 +1415,9 @@ fn mend_rounds(o: &Options, work: &Path, mut cmds: Vec<Value>, way: usize) -> Ve
             if !some {
                 said("no such round on the finished part");
             }
-            if way > 0 {
+            // (a slow part has no time for the other places in the timeline first: a round too large
+            // for its faces is seldom smaller there)
+            if way > 0 || slow && e.contains("larger than the faces beside") {
                 tries.rotate_left(before);
             }
         }
@@ -1432,7 +1444,7 @@ fn mend_rounds(o: &Options, work: &Path, mut cmds: Vec<Value>, way: usize) -> Ve
             }
         }
         let mut last = String::new();
-        let Some((how, v, n)) = tries.into_iter().find(|(_, v, _)| t0.elapsed() < limit && run(v).map(|e| last = e).is_none()) else {
+        let Some((how, v, n)) = tries.into_iter().find(|(_, v, _)| t0.elapsed() < limit.get() && run(v).map(|e| last = e).is_none()) else {
             said(&format!("no other way built; the last: {last}"));
             break;
         };
@@ -1669,6 +1681,17 @@ fn bevel_as_cuts(c: &Value, b: &brep::Brep) -> Option<Vec<Value>> {
 }
 
 /// Whether a build stopped at a round or a chamfer.
+/// Marks a partial replay that has every step but these rounds, in the place of where it stopped.
+const WITHOUT: &str = "without ";
+
+/// What a partial replay kept, for the note: `of` names the design's half when it is one.
+fn kept_steps(n: usize, of: &str, rest: &str, why: &str) -> String {
+    match why.strip_prefix(WITHOUT) {
+        Some(rounds) => format!("Fusion's {n} step(s){of} kept as features, all but its rounds SolidCraft can't build ({rounds}): what those shaped imported as fixed pieces"),
+        None => format!("Fusion's first {n} step(s){of} kept as features, {rest} (the replay stopped at {why})"),
+    }
+}
+
 fn at_a_round(e: &str) -> bool {
     e.contains("(solid.fillet)") || e.contains("(solid.chamfer)")
 }
@@ -1738,7 +1761,7 @@ fn halves(o: &Options, work: &Path, isc: &Path, bodies: &[(String, verify::Measu
             Err(e) => match partial_replay(o, &dir.join("partial"), &step, &me.0, &me.1, full) {
                 Ok((cmds, n, stop, driving)) => {
                     let rest = if driving { "the rest of the shape imported as fixed pieces" } else { "kept for reference: the shape itself imported after them" };
-                    note = Some(format!("one of a mirrored pair: Fusion's first {n} step(s) of {} kept as features, {rest} (the replay stopped at {stop}); {}, its mirror image, left out", me.0, other.0));
+                    note = Some(format!("one of a mirrored pair: {}; {}, its mirror image, left out", kept_steps(n, &format!(" of {}", me.0), rest, &stop), other.0));
                     Ok(cmds)
                 }
                 Err(pe) => {
@@ -1867,9 +1890,28 @@ fn split_halves(o: &Options, work: &Path, isc: &Path, bodies: &[(String, verify:
 /// were kept and where the replay stopped.
 fn partial_replay(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::Measure, cadir: &Path) -> Result<(Vec<Value>, usize, String, bool), String> {
     let d = crate::replay::design(cadir).ok_or("no timeline")?;
-    let (pre, n, stop) = crate::replay::script_upto(&d, body)?;
+    let (mut pre, n, stop) = crate::replay::script_upto(&d, body)?;
+    // (as for the whole timeline: a drawing's regions, and those misread, told by the finished part)
+    if crate::replay::MISTOLD.with(|t| t.get()) || crate::regions::takes_a_drawing(&pre) {
+        if let Some(told) = crate::replay::SHAPE.with(|x| x.borrow().clone()).and_then(|b| crate::regions::choose_first(&pre, &b)) {
+            pre = told;
+        }
+    }
+    // (every step but the rounds SolidCraft refuses, what those did as fixed pieces, before the
+    // steps are cut back to the first of them)
+    if stop.is_none() {
+        match partial_from(o, work, step, body, orig_m, pre.clone(), n, String::new(), true) {
+            Ok((c, n, rounds, true)) => return Ok((c, n, format!("{WITHOUT}{rounds}"), true)),
+            Ok(_) => {}
+            Err(e) => {
+                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                    eprintln!("  partial replay without its refused rounds: {e}");
+                }
+            }
+        }
+    }
     let why = stop.unwrap_or_else(|| "the check".into());
-    let got = partial_from(o, work, step, body, orig_m, pre.clone(), n, why);
+    let got = partial_from(o, work, step, body, orig_m, pre.clone(), n, why, false);
     // (steps that need a second body beside the first, or a loft: those before it alone, when all
     // of them can't be used, or only for reference and those before it do shape the part)
     let second = format!("{body} (");
@@ -1886,15 +1928,16 @@ fn partial_replay(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &ve
     if made == 0 {
         return got;
     }
-    match partial_from(o, work, step, body, orig_m, first, made.min(n), why) {
+    match partial_from(o, work, step, body, orig_m, first, made.min(n), why, false) {
         Ok(p) if p.3 || got.is_err() => Ok(p),
         _ => got,
     }
 }
 
-/// `partial_replay` with the first `n` steps given, which stop because of `why`.
+/// `partial_replay` with the first `n` steps given, which stop because of `why`; or (`but_rounds`)
+/// with all of them but the rounds and chamfers SolidCraft refuses, `why` then naming those.
 #[allow(clippy::too_many_arguments)]
-fn partial_from(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::Measure, pre: Vec<Value>, n: usize, why: String) -> Result<(Vec<Value>, usize, String, bool), String> {
+fn partial_from(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::Measure, pre: Vec<Value>, n: usize, why: String, but_rounds: bool) -> Result<(Vec<Value>, usize, String, bool), String> {
     let s = |p: &Path| p.to_string_lossy().replace('\\', "/");
     let t = o.timeout;
     let _ = std::fs::create_dir_all(work);
@@ -1943,6 +1986,12 @@ fn partial_from(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &veri
         });
         match got {
             Ok(a) => break (w, a),
+            Err(e) if but_rounds => {
+                let k = e.split("error: step ").nth(1).and_then(|t| t.split(' ').next()).and_then(|t| t.parse::<usize>().ok()).and_then(|k| k.checked_sub(1));
+                let Some(k) = k.filter(|&k| pre.get(k).is_some_and(|c| matches!(c["command"].as_str(), Some("solid.fillet" | "solid.chamfer")))) else { return Err(e) };
+                let name = pre.remove(k)["params"]["name"].as_str().unwrap_or("a round").to_string();
+                why = if why.is_empty() { name } else { format!("{why}, {name}") };
+            }
             Err(e) => {
                 if !mended && at_a_round(&e) {
                     mended = true;
@@ -1972,6 +2021,9 @@ fn partial_from(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &veri
         }
     };
     let _ = &mut with_orig;
+    if but_rounds && why.is_empty() {
+        return Err("it builds, rounds and all, and isn't the part".into());
+    }
     let others: Vec<&String> = all.iter().map(|(n, _)| n).filter(|n| n.as_str() != body).collect();
     if others.len() != 1 || !all.iter().any(|(n, _)| n == body) {
         return Err(format!("the start and the original aren't one body each ({} bodies)", all.len()));
@@ -2013,6 +2065,7 @@ fn partial_from(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &veri
     };
     match patched() {
         Ok(fin) => Ok((fin, n, why, true)),
+        Err(e) if but_rounds => Err(e),
         Err(e) => {
             if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
                 eprintln!("  partial replay with fixed pieces: {e}");
@@ -2330,8 +2383,9 @@ fn native(o: &Options, work: &Path, src: &Path, step: &Path, isc: &Path, bodies:
                 match partial_replay(o, &work.join("partial"), step, &bodies[0].0, &bodies[0].1, &full) {
                     Ok((cmds, n, why, driving)) => {
                         let rest = if driving { "the rest of the shape imported as fixed pieces" } else { "kept for reference: the shape itself imported after them" };
-                        let note = format!("Fusion's first {n} step(s) kept as features, {rest} (the replay stopped at {why}); not rebuilt: {}", e.lines().next().unwrap_or(""));
-                        log(format!("  partial replay: Fusion's first {n} step(s) kept as features, {rest} (stopped at {why})"));
+                        let kept = kept_steps(n, "", rest, &why);
+                        let note = format!("{kept}; not rebuilt: {}", e.lines().next().unwrap_or(""));
+                        log(format!("  partial replay: {kept}"));
                         let script_p = work.join("final.json");
                         std::fs::write(&script_p, serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap()).map_err(|e| e.to_string())?;
                         let sc = work.join("native.sc");
