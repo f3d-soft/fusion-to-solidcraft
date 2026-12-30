@@ -654,6 +654,7 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
     crate::replay::PLANAR.with(|p| *p.borrow_mut() = orig.faces.iter().filter_map(|f| f.plane_normal().map(|(po, n)| crate::text::PFace { o: po, n, tris: f.tris.clone(), area: f.area })).collect());
     crate::replay::ROUNDS.with(|p| *p.borrow_mut() = orig.faces.iter().filter_map(|f| match f.surf { brep::Surf::Cyl { o, a, r } if !f.tris.is_empty() => Some((o, a, r, f.tris.clone())), _ => None }).collect());
     crate::replay::WORK.with(|w| *w.borrow_mut() = Some(work.to_path_buf()));
+    crate::replay::TOLD.with(|x| x.set(false));
     SC_CLI.with(|c| *c.borrow_mut() = Some(o.sc_cli.clone()));
     crate::text::MEASURE.with(|m| m.set(Some(measure_text)));
     // (a body nothing could measure gets its box from its faces' boxes)
@@ -733,8 +734,30 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
                     let began = std::time::Instant::now();
                     let mut made;
                     (made, cmds) = build_regions(o, work, &orig, orig_m, &plan, cmds);
+                    // (or as the design's history tells it, where that says more: kept when it gets further)
+                    let mut other: Option<Vec<Value>> = None;
+                    if made.is_err() && began.elapsed() < Duration::from_secs(60) {
+                        crate::replay::OUTLINES.with(|x| x.set(outlined));
+                        crate::replay::TOLD.with(|x| x.set(true));
+                        let told = crate::replay::design(&cadir).and_then(|d| crate::replay::script(&d, body).ok());
+                        crate::replay::TOLD.with(|x| x.set(false));
+                        crate::replay::OUTLINES.with(|x| x.set(false));
+                        if let Some(told) = told.filter(|f| *f != cmds) {
+                            let (by, told) = build_regions(o, work, &orig, orig_m, &plan, told);
+                            if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                                eprintln!("  told by the history: {}", by.as_ref().err().map_or("built and checked", |e| e.lines().next().unwrap_or("")));
+                            }
+                            if steps_left(&told, &by) < steps_left(&cmds, &made) {
+                                let _ = std::fs::write(work.join("replay.json"), serde_json::to_vec_pretty(&json!({"commands": told})).unwrap_or_default());
+                                (made, cmds) = (by, told);
+                            } else if by.as_ref().is_err_and(|e| at_a_round(e)) {
+                                other = Some(told);
+                            }
+                        }
+                    }
                     // (a step whose sketch regions Fusion doesn't name: those the part bears out)
                     let mut ways = vec![cmds.clone()];
+                    ways.extend(other);
                     // (rounding the sketches can also part what Fusion has touching: again without)
                     if made.is_err() && began.elapsed() < Duration::from_secs(60) {
                         crate::replay::OUTLINES.with(|x| x.set(outlined));
@@ -782,12 +805,33 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
                             }
                         }
                     }
+                    // (a side drawn in two pieces makes two faces in SolidCraft, one in Fusion)
+                    if let Some(whole) = made.as_ref().err().filter(|e| e.contains("a smooth edge")).and_then(|_| sides_in_one(&cmds)) {
+                        made = build_check(o, work, &orig, orig_m, &plan, &json!({"commands": whole}));
+                        cmds = whole.clone();
+                        ways = vec![whole];
+                    }
+                    // (a loft bent through its sections as Fusion bends it)
+                    if made.is_err() && cmds.iter().any(|c| c["command"] == "solid.loft" && c["params"]["sections"].as_array().is_some_and(|s| s.len() > 2)) {
+                        crate::replay::LOFT_BETWEEN.with(|x| x.set(true));
+                        let bent = crate::replay::design(&cadir).and_then(|d| crate::replay::script(&d, body).ok());
+                        crate::replay::LOFT_BETWEEN.with(|x| x.set(false));
+                        if let Some(bent) = bent.filter(|b| !ways.contains(b)) {
+                            made = build_check(o, work, &orig, orig_m, &plan, &json!({"commands": bent}));
+                            cmds = bent.clone();
+                            ways = vec![bent];
+                        }
+                    }
                     if made.as_ref().is_err_and(|e| at_a_round(e)) {
                         let chosen = ways.len() > 1;
                         let t0 = std::time::Instant::now();
                         let mut seen: Vec<Vec<Value>> = ways.clone();
                         'ways: for first in ways {
-                            for way in 0..4 {
+                            let mut stuck = false;
+                            for way in std::iter::once(AT_BOSSES).filter(|_| meets_bosses(&first, &orig)).chain([0, AS_LEFT, 1, 2, 3]) {
+                                if stuck && way != AS_LEFT {
+                                    break;
+                                }
                                 let mended = mend_rounds(o, work, first.clone(), way);
                                 if seen.contains(&mended) {
                                     continue;
@@ -806,9 +850,8 @@ fn one_body(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &verify::
                                     }
                                 }
                                 // (with nothing else to choose, one that still doesn't build won't another way)
-                                if !chosen && made.as_ref().is_err_and(|e| !e.starts_with("check failed")) {
-                                    break;
-                                }
+                                // (but for the one that goes by the history)
+                                stuck |= !chosen && way != AT_BOSSES && made.as_ref().is_err_and(|e| !e.starts_with("check failed"));
                                 if t0.elapsed() > Duration::from_secs(120) {
                                     break 'ways;
                                 }
@@ -911,6 +954,8 @@ fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::M
     let mut tried: Vec<Vec<Value>> = Vec::new();
     // (time put into rounds SolidCraft refuses, for all the ways together)
     let mut mending = Duration::ZERO;
+    // (and into regions told by the finished part)
+    let mut telling = Duration::ZERO;
     for cand in crate::replay::body_candidates(d) {
         crate::replay::ONE_OF.with(|x| *x.borrow_mut() = Some(cand.clone()));
         let made = crate::replay::script(d, body);
@@ -930,6 +975,7 @@ fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::M
             let _ = std::fs::write(work.join(format!("replay-{}.json", tried.len())), serde_json::to_vec_pretty(&json!({"commands": cmds})).unwrap_or_default());
         }
         let plan = replay_allowance(orig);
+        let asked = cmds.clone();
         let (mut checked, mut cmds) = build_regions(o, work, orig, orig_m, &plan, cmds);
         // (several bodies made by one extrude, a region each: this one's regions alone)
         if checked.is_err() {
@@ -938,12 +984,34 @@ fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::M
                 cmds = own;
             }
         }
+        // (the regions of a sketch the file only names as a whole, told by the finished part)
+        if checked.is_err() && telling < Duration::from_secs(60) {
+            let t0 = std::time::Instant::now();
+            let mut alts: Vec<Vec<Value>> = Vec::new();
+            for most in [0.97, 0.9] {
+                alts.extend(crate::regions::choose(&asked, orig, most).filter(|a| !tried.contains(a) && !alts.contains(a)));
+            }
+            for alt in alts {
+                let (made, now) = build_regions(o, work, orig, orig_m, &plan, alt);
+                if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
+                    eprintln!("  told by the finished part: {}", made.as_ref().err().map_or("built and checked", |e| e.lines().next().unwrap_or("")));
+                }
+                let end = made.is_ok() || at_a_round(made.as_ref().err().map_or("", |e| e));
+                if end || !at_a_round(checked.as_ref().err().map_or("", |e| e)) {
+                    (checked, cmds) = (made, now);
+                }
+                if end || t0.elapsed() > Duration::from_secs(60) {
+                    break;
+                }
+            }
+            telling += t0.elapsed();
+        }
         // (its rounds put another way, as for a design of one body)
         if checked.as_ref().is_err_and(|e| at_a_round(e)) && mending < Duration::from_secs(120) {
             let t0 = std::time::Instant::now();
             let first = cmds.clone();
             let mut seen: Vec<Vec<Value>> = vec![first.clone()];
-            for way in 0..4 {
+            for way in [0, 4, 1, 2, 3] {
                 let mended = mend_rounds(o, work, first.clone(), way);
                 if !seen.contains(&mended) {
                     seen.push(mended.clone());
@@ -952,7 +1020,7 @@ fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::M
                     if let (Err(e), true) = (&checked, std::env::var_os("F3DCONVERT_DEBUG").is_some()) {
                         eprintln!("  mended ({way}): {}", e.lines().next().unwrap_or(""));
                     }
-                    if checked.is_ok() || checked.as_ref().is_err_and(|e| !e.starts_with("check failed")) {
+                    if checked.is_ok() || way != 0 && checked.as_ref().is_err_and(|e| !e.starts_with("check failed")) {
                         break;
                     }
                 }
@@ -961,6 +1029,13 @@ fn replay_one_of(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::M
                 }
             }
             mending += t0.elapsed();
+        }
+        // (hole edges broken where they run into a round: as the cones Fusion left)
+        if checked.as_ref().is_err_and(|e| e.starts_with("check failed")) {
+            if let Some(alt) = bevels_as_cones(&cmds, orig) {
+                checked = build_check(o, work, orig, orig_m, &plan, &json!({"commands": alt}));
+                cmds = alt;
+            }
         }
         match checked {
             Ok(()) => {
@@ -1002,20 +1077,67 @@ fn one_point_each(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::
     (kept.len() < pts.len()).then_some(out)
 }
 
+/// The commands with a split SolidCraft can't keep its piece of (its own error, naming the step)
+/// made as a plain split into bodies, the piece on the kept side told by a point of the finished
+/// part, and the others taken away. None for any other error, or when no such point tells it.
+fn plain_split(o: &Options, work: &Path, orig: &brep::Brep, cmds: &[Value], err: &str) -> Option<Vec<Value>> {
+    if !err.contains("trim piece can no longer be identified") {
+        return None;
+    }
+    let k = err.split("error: step ").nth(1)?.split(' ').next()?.parse::<usize>().ok()?.checked_sub(1)?;
+    let step = cmds.get(k).filter(|c| c["command"] == "solid.split_body")?;
+    let (body, name) = (step["params"]["body"].as_str()?, step["params"]["name"].as_str()?);
+    let plane = step["params"]["trim_planes"].as_array().filter(|p| p.len() == 1)?[0].clone();
+    let keep = step["params"]["trim_piece"]["sides"][0].as_bool()?;
+    let get = |v: &Value| -> Option<[f64; 3]> { Some([v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?]) };
+    let (po, pn) = (get(&plane["origin"])?, get(&plane["normal"])?);
+    let side = |p: &[f64; 3]| (0..3).map(|i| (p[i] - po[i]) * pn[i]).sum::<f64>() * if keep { 1.0 } else { -1.0 };
+    // (corners of the finished part well to the kept side, spread over it, the farthest first)
+    let mut at: Vec<[f64; 3]> = orig.faces.iter().flat_map(|f| f.verts.iter().chain(f.tris.iter().flatten())).copied().filter(|p| side(p) > 1e-2).collect();
+    at.sort_by(|a, b| side(b).total_cmp(&side(a)));
+    let step_by = (at.len() / 8).max(1);
+    for q in at.iter().step_by(step_by).take(8) {
+        let mut c = cmds[..k].to_vec();
+        c.push(json!({"command": "solid.split_body", "params": {"body": body, "plane": plane, "keep_name_at": q, "name": name}}));
+        let (sp, mj) = (work.join("split.json"), work.join("split.measure.json"));
+        let _ = std::fs::remove_file(&mj);
+        std::fs::write(&sp, serde_json::to_vec(&json!({"commands": c})).ok()?).ok()?;
+        let s = |p: &Path| p.to_string_lossy().into_owned();
+        let r = tools::run(&o.sc_cli, &["run", &s(&sp), "--json-out", &s(&mj), "--quiet"], work, o.timeout);
+        if !r.ok {
+            // (a point on no piece, or on two: the next; a split that can't be made, none)
+            if r.text.contains("keep_name_at") || r.text.contains("piece") {
+                continue;
+            }
+            return None;
+        }
+        let made = bodies_of(&read_json(&mj)?);
+        let on_side = |m: &verify::Measure| (0..8).all(|i| side(&std::array::from_fn(|j| m.bbox[if i >> j & 1 == 0 { j } else { j + 3 }])) > -1e-3);
+        let others: Vec<&String> = made.iter().map(|b| &b.0).filter(|b| *b != body && b.starts_with(body)).collect();
+        if others.is_empty() || !made.iter().any(|(b, m)| b == body && on_side(m)) {
+            continue;
+        }
+        c.push(json!({"command": "solid.remove", "params": {"bodies": others, "name": format!("{name} (the other side)")}}));
+        c.extend_from_slice(&cmds[k + 1..]);
+        return Some(c);
+    }
+    None
+}
+
 /// A replay built and checked, its sketch regions SolidCraft can't find by their curves left to the
 /// sketch or, when that doesn't check, picked by points; and the commands that were built last.
 fn build_regions(o: &Options, work: &Path, orig: &brep::Brep, orig_m: &verify::Measure, plan: &crate::recognise::Plan, cmds: Vec<Value>) -> (Result<(), String>, Vec<Value>) {
     let first = build_check(o, work, orig, orig_m, plan, &json!({"commands": cmds}));
     let (mut made, mut now) = (first.clone(), cmds.clone());
     for _ in 0..4 {
-        let Some(whole) = made.as_ref().err().and_then(|e| crate::replay::whole_sketch(&now, e)) else { break };
+        let Some(whole) = made.as_ref().err().and_then(|e| crate::replay::whole_sketch(&now, e).or_else(|| plain_split(o, work, orig, &now, e))) else { break };
         made = build_check(o, work, orig, orig_m, plan, &json!({"commands": whole}));
         now = whole;
     }
     if made.is_err() {
         let (mut by, mut at) = (first, cmds);
         for _ in 0..8 {
-            let Some(p) = by.as_ref().err().and_then(|e| crate::replay::regions_by_points(&at, e)) else { break };
+            let Some(p) = by.as_ref().err().and_then(|e| crate::replay::regions_by_points(&at, e).or_else(|| plain_split(o, work, orig, &at, e))) else { break };
             by = build_check(o, work, orig, orig_m, plan, &json!({"commands": p}));
             at = p;
             if std::env::var_os("F3DCONVERT_DEBUG").is_some() {
@@ -1389,24 +1511,57 @@ fn mend_rounds(o: &Options, work: &Path, mut cmds: Vec<Value>, way: usize) -> Ve
         let mut v = cmds[..k].to_vec();
         v.push(c2);
         tries.push(("made without following its edges on".into(), v, k + 1));
+        // (several edges SolidCraft can't round in one go: one after another, worked out when it
+        // comes to that)
+        let several = c["command"] == "solid.fillet" && c["params"]["edges"].as_array().is_some_and(|a| a.len() > 1 && a.len() <= 16);
+        if several {
+            tries.push(("made an edge at a time".into(), Vec::new(), k + 1));
+        }
+        let apart = || -> Option<Vec<Value>> {
+            let mut v = cmds[..k].to_vec();
+            let mut made = 0;
+            for e in c["params"]["edges"].as_array()? {
+                let mut one = c.clone();
+                one["params"]["edges"] = json!([e]);
+                if made > 0 {
+                    one["params"]["name"] = json!(format!("{name} ({})", made + 1));
+                }
+                v.push(one.clone());
+                match run(&v) {
+                    None => made += 1,
+                    // (rounded already, along with one before it)
+                    Some(e) if made > 0 && gone(&e, &one).is_some() => {
+                        v.pop();
+                    }
+                    Some(_) => return None,
+                }
+            }
+            (made > 1).then_some(v)
+        };
         // (last, as cuts of the round's own shape)
         if c["command"] == "solid.fillet" {
             let shape = crate::replay::SHAPE.with(|x| x.borrow().clone());
             let mut some = false;
             let mut cutters = vec![(0.3, 0.0), (0.0, 0.0), (0.3, 0.3)];
-            if way > 0 {
+            if way == AS_LEFT {
+                cutters.truncate(1);
+            } else if (1..4).contains(&way) {
                 cutters.rotate_left(3 - way);
             }
+            // (at last as the step itself left it, before later ones shortened it)
+            let left = if way == AS_LEFT { REPLAY_FROM.with(|x| x.borrow().clone()).and_then(|p| crate::replay::design(&p)).map(|d| crate::replay::rounds_left(&d, &name, c["params"]["radius"].as_f64().unwrap_or(0.0))) } else { None };
             let before = tries.len();
             for (past, ends) in cutters {
-                let Some(cuts) = shape.as_ref().and_then(|b| round_as_cuts(&c, b, past, ends)) else { break };
+                let Some(cuts) = shape.as_ref().and_then(|b| round_as_cuts(&c, b, past, ends, left.as_deref(), way == AT_BOSSES)) else { break };
+                let cuts = if way == AT_BOSSES { clear_of_bosses(&cuts, &cmds[..k]).unwrap_or(cuts) } else { cuts };
                 some = true;
                 // (the straight ones first and the turned ones after, if the order they come in won't do)
                 let blocks: Vec<&[Value]> = cuts.split_inclusive(|c| c["command"].as_str().is_some_and(|x| x.starts_with("solid."))).collect();
                 let turned = |b: &&[Value]| b.last().is_some_and(|c| c["command"] == "solid.revolve");
                 let (last, first): (Vec<&[Value]>, Vec<&[Value]>) = blocks.iter().copied().partition(turned);
                 let other: Vec<Value> = first.into_iter().chain(last).flatten().cloned().collect();
-                for cuts in if other == cuts { vec![cuts] } else { vec![cuts.clone(), other] } {
+                let parted = cuts.iter().any(|c| c["command"] == "solid.combine");
+                for cuts in if other == cuts || parted { vec![cuts] } else { vec![cuts.clone(), other] } {
                     let mut v = cmds[..k].to_vec();
                     v.extend(cuts);
                     tries.push(("made as cuts of its own shape".into(), v, k + 1));
@@ -1417,8 +1572,13 @@ fn mend_rounds(o: &Options, work: &Path, mut cmds: Vec<Value>, way: usize) -> Ve
             }
             // (a slow part has no time for the other places in the timeline first: a round too large
             // for its faces is seldom smaller there)
-            if way > 0 || slow && e.contains("larger than the faces beside") {
+            if (1..4).contains(&way) || slow && e.contains("larger than the faces beside") {
                 tries.rotate_left(before);
+            }
+            if let Some((how, cuts)) = shape.as_ref().filter(|_| way == AT_BOSSES).and_then(|b| round_at_bosses(&c, b, &cmds[..k])) {
+                let mut v = cmds[..k].to_vec();
+                v.extend(cuts);
+                tries.insert(0, (how.into(), v, k + 1));
             }
         }
         // (a chamfer as cuts straight along its edge; where the edge only touches the body it stands
@@ -1444,7 +1604,14 @@ fn mend_rounds(o: &Options, work: &Path, mut cmds: Vec<Value>, way: usize) -> Ve
             }
         }
         let mut last = String::new();
-        let Some((how, v, n)) = tries.into_iter().find(|(_, v, _)| t0.elapsed() < limit.get() && run(v).map(|e| last = e).is_none()) else {
+        let found = tries.into_iter().find_map(|(how, v, n)| {
+            if t0.elapsed() >= limit.get() {
+                return None;
+            }
+            let v = if v.is_empty() { apart()? } else { v };
+            run(&v).map(|e| last = e).is_none().then_some((how, v, n))
+        });
+        let Some((how, v, n)) = found else {
             said(&format!("no other way built; the last: {last}"));
             break;
         };
@@ -1463,8 +1630,12 @@ fn mend_rounds(o: &Options, work: &Path, mut cmds: Vec<Value>, way: usize) -> Ve
 /// axis. The arc is the face's own, from end to end: a round larger than the face beside it stops
 /// at that face's far edge. `past`: how far the tool runs on past the part's faces (surfaces that
 /// nearly coincide stop SolidCraft's booleans), `ends`: and past a straight round's ends. The check
-/// has the last word.
-fn round_as_cuts(c: &Value, b: &brep::Brep, past: f64, ends: f64) -> Option<Vec<Value>> {
+/// has the last word. `left`: the straight rounds as the step left them (a point on the axis, its
+/// direction, from where to where along it), to run as long as they did; and then the tool keeps to
+/// the face where the round stops at its far edge, since the part may go on past it there. `whole`:
+/// a turned round between a flat and a wall square to it takes its whole quarter, though a boss
+/// standing in it hides part.
+fn round_as_cuts(c: &Value, b: &brep::Brep, past: f64, ends: f64, left: Option<&[([f64; 3], [f64; 3], f64, f64)]>, whole: bool) -> Option<Vec<Value>> {
     use brep::Surf;
     type V = [f64; 3];
     let dot = |a: V, b: V| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -1514,7 +1685,15 @@ fn round_as_cuts(c: &Value, b: &brep::Brep, past: f64, ends: f64) -> Option<Vec<
         let mid = m[1].atan2(m[0]);
         let turn = |q: &[f64; 2]| (q[1].atan2(q[0]) - mid + 3.0 * std::f64::consts::PI).rem_euclid(2.0 * std::f64::consts::PI) - std::f64::consts::PI;
         let (a0, a1) = flat.iter().map(turn).fold((f64::INFINITY, f64::NEG_INFINITY), |z, t| (z.0.min(t), z.1.max(t)));
-        (a1 - a0 > 0.05 && a1 - a0 < 3.0).then_some(Sec { x, y, a0: a0 + mid, a1: a1 + mid, pts })
+        let (mut a0, mut a1) = (a0 + mid, a1 + mid);
+        if whole && matches!(f.surf, Surf::Torus { .. }) {
+            let q = std::f64::consts::FRAC_PI_2;
+            let k = ((a0 + a1) / 2.0 / q).floor() * q;
+            if a0 > k - 0.02 && a1 < k + q + 0.02 && ((a0 - k).abs() < 0.02) != ((a1 - k - q).abs() < 0.02) {
+                (a0, a1) = (k, k + q);
+            }
+        }
+        (a1 - a0 > 0.05 && a1 - a0 < 3.0).then_some(Sec { x, y, a0, a1, pts })
     };
     // a point in a round's section
     let at = |i: usize, z: &Sec, p: V| -> [f64; 2] {
@@ -1595,18 +1774,32 @@ fn round_as_cuts(c: &Value, b: &brep::Brep, past: f64, ends: f64) -> Option<Vec<
         let mut lp: Vec<[f64; 2]> = vec![p1];
         if past > 0.0 {
             let l = q[0].hypot(q[1]);
-            lp.extend([lean(p1), [q[0] * (1.0 + 1.5 * past / l), q[1] * (1.0 + 1.5 * past / l)], lean(p0)]);
+            let beyond = [q[0] * (1.0 + 1.5 * past / l), q[1] * (1.0 + 1.5 * past / l)];
+            // (the round meets that side's face smoothly, not at its far edge)
+            let smooth = |p: [f64; 2]| ((q[0] - p[0]) * p[0] + (q[1] - p[1]) * p[1]).abs() < 0.02 * r * (q[0] - p[0]).hypot(q[1] - p[1]);
+            let out = |p: [f64; 2]| [q[0] + p[0] * past / r, q[1] + p[1] * past / r];
+            match (left.is_none() || smooth(p1), left.is_none() || smooth(p0)) {
+                (true, true) => lp.extend([lean(p1), beyond, lean(p0)]),
+                (true, false) => lp.extend([lean(p1), out(p1), q]),
+                (false, true) => lp.extend([q, out(p0), lean(p0)]),
+                (false, false) => lp.push(q),
+            }
         } else {
             lp.push(q);
         }
         lp.push(p0);
+        let mut between: Vec<Value> = Vec::new();
         let (org, x, y, step) = match f.surf {
             Surf::Cyl { o, a, .. } => {
                 let line = (0..b.faces.len()).filter(|&j| j == i || same_line(i, j)).filter_map(|j| secs[j].as_ref()).flat_map(|z| z.pts.iter());
                 let (t0, t1) = line.map(|p| dot(sub(*p, o), a)).fold((f64::INFINITY, f64::NEG_INFINITY), |z, t| (z.0.min(t), z.1.max(t)));
+                let (t0, t1) = left.into_iter().flatten().filter(|(p, d, ..)| { let v = sub(*p, o); dot(*d, a).abs() > 1.0 - 1e-6 && norm(add(v, a, -dot(v, a))) < 0.01 }).fold((t0, t1), |z, (p, d, u0, u1)| {
+                    let at = |u: f64| dot(sub(add(*p, *d, u), o), a);
+                    (z.0.min(at(*u0)).min(at(*u1)), z.1.max(at(*u0)).max(at(*u1)))
+                });
                 (add(o, a, t0 - ends), z.x, z.y, json!({"command": "solid.extrude", "params": {"direction": "positive", "distance": r6(t1 - t0 + 2.0 * ends), "operation": op, "targets": [body], "sketch": format!("{nm} profile"), "name": nm}}))
             }
-            Surf::Torus { c, a, major, .. } => {
+            Surf::Torus { c, a, major, minor } => {
                 // (not past the axis)
                 for q in lp.iter_mut() {
                     q[0] = q[0].max(-major);
@@ -1620,11 +1813,28 @@ fn round_as_cuts(c: &Value, b: &brep::Brep, past: f64, ends: f64) -> Option<Vec<
                 // (from its far end: SolidCraft turns a profile the way its sketch faces, whichever way
                 // the axis points, and this one faces back)
                 let (t, turn) = if gap > 0.6 { (an[k] + tau - gap, (tau - gap).to_degrees()) } else { (0.0, 360.0) };
+                let (mut t, mut turn) = (t, turn);
+                // (ending on flat walls that don't run through its axis: all the way round, but only
+                // what of it lies between them)
+                let part = format!("{nm} part");
+                if op == "cut" && gap > 0.6 {
+                    between = between_walls(b, i, &z.pts, (c, a, z.x), major + 2.0 * minor, &part, &nm);
+                }
+                if !between.is_empty() {
+                    (t, turn) = (0.0, 360.0);
+                }
                 let u = add(z.x.map(|k| k * t.cos()), w, t.sin());
                 (add(c, u, major), u, a, json!({"command": "solid.revolve", "params": {"axis": {"origin": v6(c), "dir": v6(a)}, "angle": r6(turn), "operation": op, "targets": [body], "sketch": format!("{nm} profile"), "name": nm}}))
             }
             _ => return None,
         };
+        let mut step = step;
+        let parted = !between.is_empty();
+        if parted {
+            step["params"]["operation"] = json!("intersect");
+            step["params"]["targets"] = json!([format!("{nm} part")]);
+            out.append(&mut between);
+        }
         let j2 = |q: [f64; 2]| json!([r6(q[0]), r6(q[1])]);
         out.push(json!({"command": "sketch.create", "params": {"name": format!("{nm} profile"), "plane": {"origin": v6(org), "x_dir": v6(x), "y_dir": v6(y)}}}));
         for w in lp.windows(2) {
@@ -1633,8 +1843,411 @@ fn round_as_cuts(c: &Value, b: &brep::Brep, past: f64, ends: f64) -> Option<Vec<
         out.push(json!({"command": "sketch.arc.three_point", "params": {"start": j2(p0), "through": j2(pm), "end": j2(p1)}}));
         out.push(json!({"command": "sketch.finish", "params": {}}));
         out.push(step);
+        if parted {
+            out.push(json!({"command": "solid.combine", "params": {"target": body, "tools": [format!("{nm} part")], "operation": "cut", "name": format!("{nm} cut")}}));
+        }
     }
     (!out.is_empty() && out.len() < 600).then_some(out)
+}
+
+/// The commands with lines drawn end to end as one, where nothing else meets them, in the sketches
+/// of steps that take every region or name them by points. None when there are none.
+fn sides_in_one(cmds: &[Value]) -> Option<Vec<Value>> {
+    let xy = |v: &Value| Some([v[0].as_f64()?, v[1].as_f64()?]);
+    let ends = |c: &Value| -> Vec<[f64; 2]> {
+        let p = &c["params"];
+        match c["command"].as_str().unwrap_or("") {
+            "sketch.arc.three_point" => [&p["start"], &p["end"]].into_iter().filter_map(xy).collect(),
+            _ => p["points"].as_array().into_iter().flat_map(|a| a.first().into_iter().chain(a.last())).filter_map(xy).collect(),
+        }
+    };
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 2e-6;
+    let mut out = cmds.to_vec();
+    let mut some = false;
+    let mut j = 0;
+    while let Some(from) = (j..out.len()).find(|&k| out[k]["command"] == "sketch.create") {
+        let Some(k) = (from..out.len()).find(|&k| out[k]["command"].as_str().is_some_and(|x| x.starts_with("solid."))) else { break };
+        j = k + 1;
+        let p = &out[k]["params"];
+        if p["profiles"].as_array().is_some_and(|a| a.iter().any(|x| x["point"].is_null())) || !matches!(out[k]["command"].as_str(), Some("solid.extrude" | "solid.revolve")) {
+            continue;
+        }
+        let two = |c: &Value| c["command"] == "sketch.line" && c["params"]["points"].as_array().is_some_and(|a| a.len() == 2) && c["params"]["closed"] != true;
+        let axis = |c: &Value| c["params"]["axis"].as_str().and_then(|a| a.strip_prefix('l')).and_then(|a| a.parse::<usize>().ok());
+        'again: loop {
+            let k = j - 1;
+            let lines: Vec<usize> = (from..k).filter(|&i| two(&out[i])).collect();
+            if (from..k).filter(|&i| out[i]["command"] == "sketch.line").count() != lines.len() {
+                break;
+            }
+            for (na, &a) in lines.iter().enumerate() {
+                for (nb, &b) in lines.iter().enumerate().skip(na + 1) {
+                    if [na, nb].iter().any(|n| axis(&out[k]) == Some(n + 1)) {
+                        continue;
+                    }
+                    let (ea, eb) = (ends(&out[a]), ends(&out[b]));
+                    let Some((x, y)) = [(0, 0), (0, 1), (1, 0), (1, 1)].into_iter().find(|&(x, y)| near(ea[x], eb[y])) else { continue };
+                    let (m, p, q) = (ea[x], ea[1 - x], eb[1 - y]);
+                    let (u, v) = ([p[0] - m[0], p[1] - m[1]], [q[0] - m[0], q[1] - m[1]]);
+                    let (lu, lv) = (u[0].hypot(u[1]), v[0].hypot(v[1]));
+                    if u[0] * v[0] + u[1] * v[1] > 0.0 || (u[0] * v[1] - u[1] * v[0]).abs() > 2e-6 * lu.max(lv) || (from..k).any(|i| i != a && i != b && ends(&out[i]).into_iter().any(|e| near(e, m))) {
+                        continue;
+                    }
+                    out[a]["params"]["points"] = json!([p, q]);
+                    out.remove(b);
+                    if let Some(l) = axis(&out[k - 1]).filter(|l| *l > nb + 1) {
+                        out[k - 1]["params"]["axis"] = json!(format!("l{}", l - 1));
+                    }
+                    j -= 1;
+                    some = true;
+                    continue 'again;
+                }
+            }
+            break;
+        }
+    }
+    some.then_some(out)
+}
+
+/// The `way` of `mend_rounds` that makes a round where bosses stand as `round_at_bosses` does.
+const AT_BOSSES: usize = 5;
+
+/// The `way` of `mend_rounds` that makes a round's cuts as long as its own step left it.
+const AS_LEFT: usize = 4;
+
+/// Whether any round of a replay meets a boss as `round_at_bosses` can make it.
+fn meets_bosses(cmds: &[Value], b: &brep::Brep) -> bool {
+    (0..cmds.len()).any(|k| cmds[k]["command"] == "solid.fillet" && round_at_bosses(&cmds[k], b, &cmds[..k]).is_some())
+}
+
+/// A round of one straight edge between two square flats where a boss stands at the edge, as Fusion
+/// makes it, its shape cut away: a boss standing beyond the round goes with it, all of it (the
+/// design's history says so), and one standing on a flat the round eats into is kept, reaching down
+/// to the round. None when there is no such boss. And how it was made, for the log.
+fn round_at_bosses(c: &Value, b: &brep::Brep, before: &[Value]) -> Option<(&'static str, Vec<Value>)> {
+    use brep::{cross, dot, sub, Surf};
+    type V = [f64; 3];
+    let r9 = |x: f64| (x * 1e9).round() / 1e9 + 0.0;
+    let v9 = |a: V| json!([r9(a[0]), r9(a[1]), r9(a[2])]);
+    let v3 = |v: &Value| Some([v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?]);
+    let add = |a: V, b: V, k: f64| [a[0] + b[0] * k, a[1] + b[1] * k, a[2] + b[2] * k];
+    let r = c["params"]["radius"].as_f64()?;
+    let (body, name) = (c["params"]["body"].as_str()?, c["params"]["name"].as_str()?);
+    let [e] = c["params"]["edges"].as_array()?.as_slice() else { return None };
+    let e = v3(e)?;
+    // the round on the finished part, and the ways out of the two flats
+    let (o, a, u, w) = b.faces.iter().filter(|f| !f.reversed).find_map(|f| {
+        let Surf::Cyl { o, a, r: x } = f.surf else { return None };
+        let v = sub(e, o);
+        let q = add(v, a, -dot(v, a));
+        if (x - r).abs() > 2e-3 || (dot(q, q).sqrt() - r * std::f64::consts::SQRT_2).abs() > 0.01 {
+            return None;
+        }
+        let n = q.map(|k| k / dot(q, q).sqrt());
+        let t = cross(a, n);
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let (u, w) = (add(n.map(|k| k * h), t, -h), add(n.map(|k| k * h), t, h));
+        let flat = |n: V| b.faces.iter().filter_map(|g| g.plane_normal()).any(|(p, m)| dot(m, n) > 1.0 - 1e-6 && (dot(sub(p, o), n) - r).abs() < 0.01);
+        (flat(u) && flat(w)).then_some((o, a, u, w))
+    })?;
+    let on = |p: &V| { let v = sub(*p, o); (dot(v, u), dot(v, w)) };
+    let line: Vec<f64> = b.faces.iter().filter(|f| match f.surf {
+        Surf::Cyl { o: p, a: d, r: x } => (x - r).abs() < 2e-3 && dot(a, d).abs() > 1.0 - 1e-6 && { let (x, y) = on(&p); x.hypot(y) < 0.01 },
+        _ => false,
+    }).flat_map(|f| f.verts.iter().chain(f.tris.iter().flatten())).map(|p| dot(sub(*p, o), a)).collect();
+    let (t0, t1) = line.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |z, t| (z.0.min(*t), z.1.max(*t)));
+    if !(t1 - t0 > 1e-3) || !t0.is_finite() {
+        return None;
+    }
+    let profile = |far: f64, from: f64| -> Vec<Value> {
+        let k = r * std::f64::consts::FRAC_1_SQRT_2;
+        let lp = [[r, 0.0], [far, 0.0], [far, far], [0.0, far], [0.0, r]];
+        vec![
+            json!({"command": "sketch.create", "params": {"name": format!("{name} profile"), "plane": {"origin": v9(add(o, a, from)), "x_dir": v9(u), "y_dir": v9(w)}}}),
+            json!({"command": "sketch.line", "params": {"points": lp.iter().map(|p| json!([r9(p[0]), r9(p[1])])).collect::<Vec<_>>()}}),
+            json!({"command": "sketch.arc.three_point", "params": {"start": [r9(r), 0.0], "through": [r9(k), r9(k)], "end": [0.0, r9(r)]}}),
+            json!({"command": "sketch.finish", "params": {}}),
+        ]
+    };
+    // (the sketch faces along the axis: `u`, `w` and it are right-handed)
+    let points = || b.faces.iter().flat_map(|f| f.verts.iter().chain(f.tris.iter().flatten()));
+    let clear = !points().any(|p| { let (x, y) = on(p); x > 0.01 && y > 0.01 && x.hypot(y) > r + 0.05 });
+    if clear && REPLAY_FROM.with(|x| x.borrow().clone()).and_then(|p| crate::replay::design(&p)).is_some_and(|d| crate::replay::took_beyond(&d, name, o, u, w, r)) {
+        let size = (0..3).map(|k| (b.faces.iter().map(|f| f.bbox[k + 3]).fold(f64::NEG_INFINITY, f64::max) - b.faces.iter().map(|f| f.bbox[k]).fold(f64::INFINITY, f64::min)).powi(2)).sum::<f64>().sqrt();
+        if !size.is_finite() {
+            return None;
+        }
+        let mut out = profile(r + size, t0 - size);
+        out.push(json!({"command": "solid.extrude", "params": {"name": name, "sketch": format!("{name} profile"), "direction": "positive", "distance": r9(t1 - t0 + 2.0 * size), "operation": "cut", "targets": [body]}}));
+        return Some(("cut away with all that stood beyond it", out));
+    }
+    // the bosses on either flat that reach over the round: their outlines, as they were drawn
+    let mut bosses: Vec<Vec<Value>> = Vec::new();
+    for k in 0..before.len() {
+        let p = &before[k]["params"];
+        if before[k]["command"] != "solid.extrude" || p["operation"] != "join" || p["direction"] == "symmetric" || !p["start_offset"].is_null() || !p["from"].is_null() || !p["taper"].is_null() {
+            continue;
+        }
+        let Some(j) = before[..k].iter().rposition(|x| x["command"] == "sketch.create") else { continue };
+        let pl = &before[j]["params"]["plane"];
+        let (Some(so), Some(sx), Some(sy)) = (v3(&pl["origin"]), v3(&pl["x_dir"]), v3(&pl["y_dir"])) else { continue };
+        let n = cross(sx, sy).map(|k| if p["direction"] == "negative" { -k } else { k });
+        let Some((_, n2)) = [(u, w), (w, u)].into_iter().find(|(m, _)| dot(*m, n) > 1.0 - 1e-6 && (dot(sub(so, o), *m) - r).abs() < 0.01) else { continue };
+        // (round ones: the widest circle is the outside)
+        let drawn: Vec<&Value> = before[j + 1..k].iter().filter(|x| x["command"] != "sketch.finish").collect();
+        if drawn.is_empty() || drawn.iter().any(|x| x["command"] != "sketch.circle.center") {
+            continue;
+        }
+        let wide = drawn.into_iter().max_by(|x, y| x["params"]["radius"].as_f64().unwrap_or(0.0).total_cmp(&y["params"]["radius"].as_f64().unwrap_or(0.0)))?;
+        let (cx, cy, cr) = (wide["params"]["center"][0].as_f64()?, wide["params"]["center"][1].as_f64()?, wide["params"]["radius"].as_f64()?);
+        let m = add(add(so, sx, cx), sy, cy);
+        let along = dot(sub(m, o), a);
+        if dot(sub(m, o), n2) + cr < 0.01 || dot(sub(m, o), n2) - cr > r || along + cr < t0 || along - cr > t1 {
+            continue;
+        }
+        let nm = format!("{name} round {}", p["name"].as_str().unwrap_or("a boss"));
+        let mut sk = before[j].clone();
+        sk["params"]["name"] = json!(format!("{nm} profile"));
+        bosses.push(vec![sk, wide.clone(), json!({"command": "sketch.finish", "params": {}}), json!({"command": "solid.extrude", "params": {"name": nm, "sketch": format!("{nm} profile"), "direction": "symmetric", "distance": r9(3.0 * r), "operation": "cut", "targets": [format!("{name} tool")]}})]);
+    }
+    if bosses.is_empty() {
+        return None;
+    }
+    // (past the flats, and the bosses out of it on both sides of theirs: no faces that coincide)
+    let mut out = profile(r + 0.3, t0);
+    out.push(json!({"command": "solid.extrude", "params": {"name": format!("{name} shape"), "sketch": format!("{name} profile"), "direction": "positive", "distance": r9(t1 - t0), "operation": "new", "body_name": format!("{name} tool")}}));
+    out.extend(bosses.into_iter().flatten());
+    out.push(json!({"command": "solid.combine", "params": {"target": body, "tools": [format!("{name} tool")], "operation": "cut", "name": name}}));
+    Some(("cut away round the bosses that stand on it", out))
+}
+
+/// The cuts that make a round (`round_as_cuts`), those that would run into a round boss made before
+/// it kept clear of the boss: Fusion's round stops at one. None when none does.
+fn clear_of_bosses(cuts: &[Value], before: &[Value]) -> Option<Vec<Value>> {
+    use brep::{cross, dot, sub};
+    type V = [f64; 3];
+    let v3 = |v: &Value| Some([v[0].as_f64()?, v[1].as_f64()?, v[2].as_f64()?]);
+    let frame = |c: &Value| -> Option<(V, V, V, V)> {
+        let pl = &c["params"]["plane"];
+        let (o, x, y) = (v3(&pl["origin"])?, v3(&pl["x_dir"])?, v3(&pl["y_dir"])?);
+        Some((o, x, y, cross(x, y)))
+    };
+    let up = |f: &(V, V, V, V), p: [f64; 2]| -> V { std::array::from_fn(|k| f.0[k] + f.1[k] * p[0] + f.2[k] * p[1]) };
+    // each boss: its commands, its middle, the way along it, its radius and its ends
+    let mut bosses: Vec<(&[Value], V, V, f64, f64, f64)> = Vec::new();
+    for k in 3..before.len() {
+        let p = &before[k]["params"];
+        if before[k]["command"] != "solid.extrude" || p["operation"] != "join" || before[k - 3]["command"] != "sketch.create" || before[k - 2]["command"] != "sketch.circle.center" || !["start_offset", "from", "taper", "through_all", "to"].iter().all(|q| p[*q].is_null()) {
+            continue;
+        }
+        let circle = &before[k - 2]["params"];
+        let (Some(f), Some(d), Some(r), Some(x), Some(y)) = (frame(&before[k - 3]), p["distance"].as_f64(), circle["radius"].as_f64(), circle["center"][0].as_f64(), circle["center"][1].as_f64()) else { continue };
+        let (lo, hi) = match p["direction"].as_str() {
+            Some("symmetric") => (-d / 2.0, d / 2.0),
+            Some("negative") => (-d, p["distance2"].as_f64().unwrap_or(0.0)),
+            _ => (-p["distance2"].as_f64().unwrap_or(0.0), d),
+        };
+        bosses.push((&before[k - 3..=k], up(&f, [x, y]), f.3, r, lo, hi));
+    }
+    if bosses.is_empty() {
+        return None;
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let mut some = false;
+    for block in cuts.split_inclusive(|c| c["command"].as_str().is_some_and(|x| x.starts_with("solid."))) {
+        let step = block.last()?;
+        let f = frame(&block[0])?;
+        // points all through the cut: its outline's, carried along it
+        let xy = |v: &Value| Some([v[0].as_f64()?, v[1].as_f64()?]);
+        let mut flat: Vec<[f64; 2]> = Vec::new();
+        for c in block {
+            match c["command"].as_str() {
+                Some("sketch.line") => {
+                    let (a, b) = (xy(&c["params"]["points"][0])?, xy(&c["params"]["points"][1])?);
+                    flat.extend((0..8).map(|i| [0, 1].map(|k| a[k] + (b[k] - a[k]) * i as f64 / 8.0)));
+                }
+                Some("sketch.arc.three_point") => flat.extend(xy(&c["params"]["through"])),
+                _ => {}
+            }
+        }
+        let place = |p: V, i: usize| -> Option<V> {
+            let t = i as f64 / 64.0;
+            if step["command"] == "solid.extrude" {
+                let d = step["params"]["distance"].as_f64()? * t;
+                return Some(std::array::from_fn(|k| p[k] + f.3[k] * d));
+            }
+            // (turned the way its sketch faces)
+            let (c, a) = (v3(&step["params"]["axis"]["origin"])?, v3(&step["params"]["axis"]["dir"])?);
+            let v = sub(p, c);
+            let a = if dot(cross(a, v), f.3) < 0.0 { a.map(|k| -k) } else { a };
+            let (s, z) = (step["params"]["angle"].as_f64()?.to_radians() * t).sin_cos();
+            let (w, h) = (cross(a, v), dot(a, v));
+            Some(std::array::from_fn(|k| c[k] + v[k] * z + w[k] * s + a[k] * h * (1.0 - z)))
+        };
+        let mut all: Vec<V> = Vec::new();
+        for p in &flat {
+            for i in 0..=64 {
+                all.push(place(up(&f, *p), i)?);
+            }
+        }
+        let hit: Vec<_> = bosses.iter().filter(|(_, m, a, r, lo, hi)| all.iter().any(|p| {
+            let v = sub(*p, *m);
+            let t = dot(v, *a);
+            t > *lo && t < *hi && dot(v, v) - t * t < (r - 0.01).max(0.0).powi(2)
+        })).collect();
+        if hit.is_empty() || step["params"]["operation"] != "cut" {
+            out.extend_from_slice(block);
+            continue;
+        }
+        some = true;
+        let name = step["params"]["name"].as_str()?;
+        let tool = format!("{name} tool");
+        let mut b = block.to_vec();
+        let p = b.last_mut()?["params"].as_object_mut()?;
+        p.remove("targets");
+        p.insert("operation".into(), json!("new"));
+        p.insert("body_name".into(), json!(tool));
+        p.insert("name".into(), json!(format!("{name} shape")));
+        out.extend(b);
+        for (boss, ..) in hit {
+            let mut b = boss.to_vec();
+            let nm = format!("{name} round {}", b[3]["params"]["name"].as_str()?);
+            b[0]["params"]["name"] = json!(format!("{nm} profile"));
+            let p = b[3]["params"].as_object_mut()?;
+            p.retain(|k, _| ["distance", "distance2", "direction"].contains(&k.as_str()));
+            p.insert("name".into(), json!(nm));
+            p.insert("sketch".into(), json!(format!("{nm} profile")));
+            p.insert("operation".into(), json!("cut"));
+            p.insert("targets".into(), json!([tool]));
+            out.extend(b);
+        }
+        out.push(json!({"command": "solid.combine", "params": {"target": step["params"]["targets"][0], "tools": [tool], "operation": "cut", "name": name}}));
+    }
+    some.then_some(out)
+}
+
+/// The space beside a turned round `i` between the two flat walls it ends on, as a body of its own:
+/// nothing when it doesn't end on two walls along its axis, or both run through the axis (a turn of
+/// less than all the way round ends as well there). `frame`: the round's middle, its axis and a way
+/// square to it; `reach`: how far out from the axis it goes.
+fn between_walls(b: &brep::Brep, i: usize, pts: &[[f64; 3]], frame: ([f64; 3], [f64; 3], [f64; 3]), reach: f64, part: &str, name: &str) -> Vec<Value> {
+    type V = [f64; 3];
+    let dot = |a: V, b: V| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let sub = |a: V, b: V| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let r6 = |x: f64| (x * 1e9).round() / 1e9 + 0.0;
+    let (c, a, x) = frame;
+    let y = [a[1] * x[2] - a[2] * x[1], a[2] * x[0] - a[0] * x[2], a[0] * x[1] - a[1] * x[0]];
+    // each wall across the axis: which way in, and how far from the axis
+    let mut walls: Vec<([f64; 2], f64)> = Vec::new();
+    for &j in &b.faces[i].neighbours {
+        let brep::Surf::Plane { o, n } = b.faces[j].surf else { continue };
+        if dot(n, a).abs() > 1e-6 || pts.is_empty() {
+            continue;
+        }
+        let side = pts.iter().map(|p| dot(sub(*p, o), n)).sum::<f64>();
+        let n = if side < 0.0 { n.map(|k| -k) } else { n };
+        let w = ([dot(n, x), dot(n, y)], dot(sub(o, c), n));
+        if !walls.iter().any(|v| (v.0[0] - w.0[0]).hypot(v.0[1] - w.0[1]) < 1e-6 && (v.1 - w.1).abs() < 1e-6) {
+            walls.push(w);
+        }
+    }
+    if walls.len() != 2 || walls.iter().all(|w| w.1.abs() < 1e-3) {
+        return Vec::new();
+    }
+    // a square round the axis cut back to the walls
+    let far = 1.5 * reach;
+    let mut shape: Vec<[f64; 2]> = vec![[-far, -far], [far, -far], [far, far], [-far, far]];
+    for (n, h) in &walls {
+        let over = |p: &[f64; 2]| p[0] * n[0] + p[1] * n[1] - h;
+        let mut cut = Vec::new();
+        for k in 0..shape.len() {
+            let (p, q) = (shape[k], shape[(k + 1) % shape.len()]);
+            let (u, v) = (over(&p), over(&q));
+            if u >= 0.0 {
+                cut.push(p);
+            }
+            if (u > 0.0) != (v > 0.0) && (u - v).abs() > 1e-9 {
+                let t = u / (u - v);
+                cut.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]);
+            }
+        }
+        shape = cut;
+    }
+    shape.dedup_by(|p, q| (p[0] - q[0]).hypot(p[1] - q[1]) < 1e-6);
+    if shape.len() < 3 {
+        return Vec::new();
+    }
+    let v6 = |p: V| json!(p.map(r6));
+    let low: V = std::array::from_fn(|k| c[k] - far * a[k]);
+    let mut out = vec![json!({"command": "sketch.create", "params": {"name": format!("{name} walls"), "plane": {"origin": v6(low), "x_dir": v6(x), "y_dir": v6(y)}}})];
+    let ring: Vec<Value> = shape.iter().map(|p| json!([r6(p[0]), r6(p[1])])).collect();
+    out.push(json!({"command": "sketch.line", "params": {"points": ring, "closed": true}}));
+    out.push(json!({"command": "sketch.finish", "params": {}}));
+    out.push(json!({"command": "solid.extrude", "params": {"sketch": format!("{name} walls"), "distance": r6(2.0 * far), "direction": "positive", "operation": "new", "body_name": part, "name": format!("{name} between walls")}}));
+    out
+}
+
+/// The commands with each even chamfer all of whose edges are round holes' rims cut as the cones the
+/// finished part has there (SolidCraft's own takes too much where the rim runs close to a round).
+/// None when there is no such chamfer.
+fn bevels_as_cones(cmds: &[Value], b: &brep::Brep) -> Option<Vec<Value>> {
+    type V = [f64; 3];
+    let dot = |a: V, b: V| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    let sub = |a: V, b: V| [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    let r6 = |x: f64| (x * 1e9).round() / 1e9 + 0.0;
+    let v6 = |a: V| json!(a.map(r6));
+    // the cone a rim was cut to: a point on its axis level with the rim, the way out of the hole,
+    // the way to the rim's point, and the rim's radius
+    let cone = |p: V, d: f64| -> Option<(V, V, V, f64)> {
+        b.faces.iter().find_map(|f| {
+            let brep::Surf::Cone { o, a, .. } = f.surf else { return None };
+            let h = dot(sub(p, o), a);
+            let c: V = std::array::from_fn(|k| o[k] + h * a[k]);
+            let out = sub(p, c);
+            let r = dot(out, out).sqrt();
+            let x = out.map(|k| k / r.max(1e-9));
+            // (its two ends, by its corners: at the rim's level so much wider, and so deep at the
+            // hole's own radius)
+            let at = |v: &V| {
+                let w = sub(*v, c);
+                let t = dot(w, a);
+                (t, (dot(w, w) - t * t).max(0.0).sqrt())
+            };
+            let pts: Vec<(f64, f64)> = f.tris.iter().flatten().map(at).collect();
+            let up = if pts.iter().map(|q| q.0).sum::<f64>() < 0.0 { a } else { a.map(|k| -k) };
+            let deep = |q: &(f64, f64)| q.0.abs();
+            (r > 1e-3 && pts.len() > 2 && pts.iter().all(|q| (deep(q) + q.1 - r - d).abs() < 0.02 * d && q.1 > r - 0.02 * d && q.1 < r + 1.02 * d) && pts.iter().any(|q| (q.1 - r).abs() < 0.02 * d)).then_some((c, up, x, r))
+        })
+    };
+    let mut out: Vec<Value> = Vec::new();
+    let mut some = false;
+    for c in cmds {
+        let p = &c["params"];
+        let made = (|| {
+            if c["command"] != "solid.chamfer" || !p["angle"].is_null() || !p["distance2"].is_null() {
+                return None;
+            }
+            let (d, body, name) = (p["distance"].as_f64()?, p["body"].as_str()?, p["name"].as_str()?);
+            let edges = p["edges"].as_array().filter(|e| !e.is_empty())?;
+            let mut steps: Vec<Value> = Vec::new();
+            for (n, e) in edges.iter().enumerate() {
+                let (c, up, x, r) = cone([e[0].as_f64()?, e[1].as_f64()?, e[2].as_f64()?], d)?;
+                let nm = if edges.len() == 1 { name.to_string() } else { format!("{name} {}", n + 1) };
+                steps.push(json!({"command": "sketch.create", "params": {"name": format!("{nm} profile"), "plane": {"origin": v6(c), "x_dir": v6(x), "y_dir": v6(up)}}}));
+                let ring: Vec<Value> = [[0.5 * r, -d], [r, -d], [r + 1.1 * d, 0.1 * d], [0.5 * r, 0.1 * d]].iter().map(|q| json!(q.map(r6))).collect();
+                steps.push(json!({"command": "sketch.line", "params": {"points": ring, "closed": true}}));
+                steps.push(json!({"command": "sketch.finish", "params": {}}));
+                steps.push(json!({"command": "solid.revolve", "params": {"axis": {"origin": v6(c), "dir": v6(up)}, "angle": 360.0, "operation": "cut", "targets": [body], "sketch": format!("{nm} profile"), "name": nm}}));
+            }
+            Some(steps)
+        })();
+        some |= made.is_some();
+        match made {
+            Some(m) => out.extend(m),
+            None => out.push(c.clone()),
+        }
+    }
+    some.then_some(out)
 }
 
 /// An even chamfer between flat faces SolidCraft can't make, as Fusion left it on the finished
@@ -1690,6 +2303,16 @@ fn kept_steps(n: usize, of: &str, rest: &str, why: &str) -> String {
         Some(rounds) => format!("Fusion's {n} step(s){of} kept as features, all but its rounds SolidCraft can't build ({rounds}): what those shaped imported as fixed pieces"),
         None => format!("Fusion's first {n} step(s){of} kept as features, {rest} (the replay stopped at {why})"),
     }
+}
+
+/// How many of a script's solid-making steps were still to come when its build stopped.
+fn steps_left(cmds: &[Value], made: &Result<(), String>) -> usize {
+    let at = match made {
+        Ok(()) => return 0,
+        Err(e) if e.starts_with("check failed") => return 1,
+        Err(e) => e.split("step ").nth(1).and_then(|x| x.split(' ').next()).and_then(|x| x.parse::<usize>().ok()).unwrap_or(1),
+    };
+    1 + cmds.iter().skip(at.max(1) - 1).filter(|c| c["command"].as_str().is_some_and(|x| x.starts_with("solid."))).count()
 }
 
 fn at_a_round(e: &str) -> bool {
@@ -1946,6 +2569,9 @@ fn partial_from(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &veri
     let ins = |p: &Path, name: &str| json!({"command": "file.insert_step", "params": {"path": s(p), "link": false, "flatten": true, "name": name}});
     // (the bodies a script leaves, by name)
     let k = std::cell::Cell::new(0);
+    // (how long the last build took: a boolean of two shapes all but the same may never end in
+    // SolidCraft, so the pieces get no more than a good many times that)
+    let took = std::cell::Cell::new(std::time::Duration::ZERO);
     // (the pieces are worked out without SolidCraft's full check, which refuses a boolean with an
     // original that fails it, as a modelled thread's faces can; the finished part is checked)
     let names_v = |cmds: &[Value], lax: bool| -> Result<Vec<(String, f64)>, String> {
@@ -1958,7 +2584,12 @@ fn partial_from(o: &Options, work: &Path, step: &Path, body: &str, orig_m: &veri
         if lax {
             args.extend(["--validation", "off"]);
         }
+        let t = if lax { t.min((took.get() * 20).max(std::time::Duration::from_secs(120))) } else { t };
+        let t0 = std::time::Instant::now();
         let r = tools::run(&o.sc_cli, &args, work, t);
+        if !lax {
+            took.set(t0.elapsed());
+        }
         if !(r.ok || unmeasured_only(&r)) {
             return Err(format!("SolidCraft refused it: {}", r.text.lines().find(|l| l.contains("error")).unwrap_or("").trim()));
         }

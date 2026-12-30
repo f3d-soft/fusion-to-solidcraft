@@ -353,15 +353,17 @@ fn chosen(cmds: &[Value], b: &Brep, most: f64, drawing: bool) -> Option<Vec<Valu
                 if !p["from"].is_null() || !p["to"].is_null() {
                     continue;
                 }
+                let both = p["direction"] == "symmetric" && p["through_all"] != true && p["distance2"].is_null();
                 let back = match p["direction"].as_str() {
                     Some("positive") => false,
                     Some("negative") => true,
+                    _ if both => false,
                     _ => continue,
                 };
                 let far = if p["through_all"] == true { 1e4 } else if let Some(d) = p["distance"].as_f64() { d } else { continue };
                 let off = p["start_offset"].as_f64().unwrap_or(0.0);
                 let d2 = p["distance2"].as_f64().unwrap_or(0.0);
-                let span = if back { (off - far, off + d2) } else { (off - d2, off + far) };
+                let span = if both { (off - far / 2.0, off + far / 2.0) } else if back { (off - far, off + d2) } else { (off - d2, off + far) };
                 let n = sketches[sk].cells.len();
                 let takes = match p["profiles"].as_array() {
                     None if n <= 2 => Some((1..n).collect()),
@@ -424,6 +426,13 @@ fn chosen(cmds: &[Value], b: &Brep, most: f64, drawing: bool) -> Option<Vec<Valu
             depths.iter().map(|f| at(*f)).collect::<Vec<_>>()
         }).collect()
     };
+    // (what a later split takes away tells nothing: only the kept side does)
+    let splits: Vec<(usize, V3, V3)> = cmds.iter().enumerate().filter(|(_, c)| c["command"] == "solid.split_body").filter_map(|(k, c)| {
+        let p = &c["params"];
+        let (o, n) = (a3(&p["trim_planes"][0]["origin"])?, a3(&p["trim_planes"][0]["normal"])?);
+        Some((k, o, if p["trim_piece"]["sides"][0].as_bool()? { n } else { n.map(|v| -v) }))
+    }).collect();
+    let kept = |cmd: usize, pts: Vec<V3>| -> Vec<V3> { pts.into_iter().filter(|p| splits.iter().all(|(k, o, n)| *k < cmd || dot(sub(*p, *o), *n) > 0.0)).collect() };
     let share = |pts: &[V3], ok: &dyn Fn(V3) -> bool| pts.iter().filter(|p| ok(**p)).count() as f64 / pts.len().max(1) as f64;
     let asked: Vec<usize> = (0..steps.len()).filter(|&i| steps[i].takes.is_none()).collect();
     // the cuts first: they say what a join may have lost since
@@ -467,8 +476,9 @@ fn chosen(cmds: &[Value], b: &Brep, most: f64, drawing: bool) -> Option<Vec<Valu
                     span = (span.0.max(lo), span.1.min(hi));
                 }
             }
-            let fits: Vec<usize> = (1..s.cells.len()).filter(|&r| s.cells[r].len() >= 4).filter(|&r| {
-                let pts = sample(s, r, span, steps[i].turn);
+            let mut shares: Vec<(usize, f64)> = Vec::new();
+            let mut fits: Vec<usize> = (1..s.cells.len()).filter(|&r| s.cells[r].len() >= 4).filter(|&r| {
+                let pts = kept(steps[i].cmd, sample(s, r, span, steps[i].turn));
                 let left = share(&pts, &|p| solid_at(&tris, p));
                 // (a join nothing is left of wasn't one)
                 let q = if cuts { 1.0 - left } else if left < 0.1 { left } else { share(&pts, &|p| solid_at(&tris, p) || gone(p) || moved(p) || rounded(p)) };
@@ -483,9 +493,18 @@ fn chosen(cmds: &[Value], b: &Brep, most: f64, drawing: bool) -> Option<Vec<Valu
                 }) {
                     return false;
                 }
+                shares.push((r, q));
                 // (rounds made since fill a cut's corners a little)
                 q > if cuts && drawing { 0.93 } else if cuts { 0.85 } else { most }
             }).collect();
+            // (a join none of them is all of, one there but for a part and the rest not at all: a rod
+            // whose end a thread was cut in)
+            if !cuts && fits.is_empty() {
+                let (some, none): (Vec<(usize, f64)>, Vec<(usize, f64)>) = shares.iter().partition(|x| x.1 > 0.7);
+                if some.len() == 1 && !none.is_empty() && none.iter().all(|x| x.1 < 0.1) {
+                    fits.push(some[0].0);
+                }
+            }
             steps[i].takes = Some(fits);
             steps[i].sure = true;
         }
